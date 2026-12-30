@@ -6,6 +6,202 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Security
+
+- **The install script closes the settings file on Linux** (#249). `/etc/alephgrid/alephgrid.env` can hold
+  secrets, and every user of the server could read it. Now only root can. Run the script again to close
+  an existing file. If other people use that server, change the secrets that were in it.
+- **The install script no longer trusts a settings file that somebody else could have written** (#314).
+  When you ran it again on Linux, it made the folders named in `/etc/alephgrid/alephgrid.env` and changed
+  their owner and mode as root, before it checked the file. Now it stops, and changes nothing, when the
+  file does not belong to root or other users can write to it, or when it is a link into a folder that
+  others than root can change. This is so only if somebody changed it by hand. Then read the file, correct
+  what is not yours, and do what the message says. Look also at the owner and mode of the folders that
+  were named in it. When it keeps your settings, the script also leaves the owner and mode of data and
+  backup folders that exist, and warns when one belongs to another user than the service. It writes the
+  settings through a temporary file whose name cannot be prepared by others.
+
+### Fixed
+
+- **A copy made while a change was running could be incomplete or empty** (#166). This could happen to a
+  duplicated workbook, a named version and a backup, scheduled backups too, in 0.6.0 and earlier.
+  The change could also report "commit failed" although it was saved. A copy is now complete before
+  anything uses it, and a change that runs meanwhile does not touch it. Open the duplicates and versions
+  that matter to you, and make a new backup. `alephgrid backup verify DIR --deep` finds such a copy in
+  an old backup. The check without `--deep` does not.
+- Two copies of one workbook that start in the same millisecond no longer fail.
+- **Running the install script again keeps your settings on Linux** (#248). It wrote the settings file new
+  from the options of that run, and lines added by hand were lost. Now it changes only the settings you
+  name with an option, and says which.
+- **Upgrading with the install script restarts the service on Linux** (#251). A service that was already
+  running kept the old version until someone restarted it by hand.
+- **The log says why a sign-in behind an HTTPS proxy is refused** (#250). Without `--public-url`, or with
+  `http://` in it, people saw only "Requests from other sites are refused". The log now has a warning
+  with the address that came, the addresses the server accepts, and the option. A refused host name
+  gets one too. The message in the browser points to the log and names no address.
+- **A total over a filtered Table is right after an edit made under another filter** (#281). A sheet
+  formula over a Table could show a wrong total, with no warning: after a cell was changed while another
+  filter or sort was on, or none, going back to the first filter showed its earlier total moved by that
+  change, or not moved when it should have been (201 where the rows add up to 200). Now each total goes
+  by its own rows, and is read again when that cannot be told.
+- **After one cell edit, the totals your formulas show are updated without reading the Table again**
+  (#278). With 100 `SUMIFS` that depend on an input cell, totals of earlier inputs could take their
+  places, and with more than 150 formulas the rest was always read again. On a Table of 20 million rows
+  that took about two seconds after every edit. This is for sums, counts and averages of whole columns.
+  `MIN`, `MAX`, lookups, ranges of some rows and totals of calculated columns are still read again.
+- The same holds for Tables with capital letters in their names. Their totals were read again after every
+  edit.
+- **Totals follow a row that left the filter but is still shown.** Such a row stays in the grid until the
+  filter is set again or the workbook is opened again. A change of its amount did not reach the totals, and
+  after the filter was set again a total could still count the row.
+- **A total is right after a very large number is corrected** (#285). Next to a number such as
+  5,000,000,000,000,000 the last digits of a total are lost. After that number was changed to 50, a total
+  could show 1285 for 1284.56. Now a total that may have lost digits is added up from the rows again.
+- **A total of a column that looks up another Table follows a change in that Table and back** (#286). When
+  a Table's column looks up a Table whose own columns read the first one, directly or through more Tables,
+  an edit could leave the total at its earlier value.
+- **Totals go by the rows the grid shows, also when the grid is built again** (#287). A row that left the
+  filter stays in the grid until the filter is set again. It also went when the Table was not looked at for
+  a while, when the workbook was opened again, or when a calculated column of a large Table was worked out
+  again, and the totals still counted it. Now an idle grid keeps such rows while a formula reads them by
+  address. In the other two cases they go, and those formulas are marked as waiting until they are worked
+  out again.
+- **Looking at a Table during a change no longer makes the next open calculate again** (#308). When a
+  sorted or filtered Table was read while a change was saved, the workbook noted that its totals could be
+  out of date, although no row had moved. The next open then worked the formulas over that Table out once
+  more, with the same results, and changed the file. This could happen at the second open after an upgrade
+  from 0.6.0. Now a read at that moment makes no difference to the note.
+- **Totals that 0.6.0 or earlier saved wrong are put right once.** The first open of a file last changed by
+  an earlier version works out every formula over a Table again, from the rows. They are marked as waiting
+  until then. Later opens calculate nothing new.
+  This is not done again when a file that this version has opened is changed by an earlier version and then
+  opened here. A total left wrong that way has no mark and stays wrong until a value in the column it adds
+  up is changed. A total by address is also put right when the filter is cleared, or changed to another one
+  and back. Opening the file again, waiting, changing another column or a plain cell, "Calculate now" and
+  setting the same filter again do not put it right.
+- One edit adjusts at most about 1,000 totals while others wait to write. The cells of the rest are marked
+  as waiting, and are worked out in the background. A change reads each formula's text once, so an edit
+  beside thousands of formulas takes less time.
+- **A time with an offset from UTC keeps its moment.** `2027-01-04T14:30:00+05:30` is stored as
+  09:00:00, its UTC time, when it is typed into a Table's column of dates with times, or written
+  there by an agent as a cell or in an added row. Before, the offset was dropped and 14:30:00 was
+  stored. An offset that cannot be read is refused. `GMT`, `UT` and `Etc/UTC` mean UTC, as `UTC` and
+  `Z` do; midnight with one of these names, `2027-01-04 00:00 UTC`, can now be typed into a column of
+  days and is that day. **SQL changes** (`UPDATE ... SET moment = '2027-01-04T14:30:00+05:30'`) **still drop the
+  offset for now.** Values that are already stored are not repaired (#162).
+- **A filter reads a date as a cell does.** `4/1/27` in a filter on a Table's date column is 1 April
+  2027, or 4 January where the column is shown day first. Before, it was a day in the year 4. **A
+  saved filter on such text now selects the rows of the intended day.** So do the charts, reports,
+  pivot tables and formulas that go by it, and they follow when the column's language changes.
+  Formulas and pivot tables that 0.6.0 saved are worked out again when the workbook is opened. Until
+  then they are marked as out of date, and so stays a pivot table over more than a million rows
+  until someone refreshes it. This is done again each time 0.6.0 changed the file in between, so a
+  total by address over a Table with such a filter does not stay wrong as described above. Text that
+  begins with a year of four digits is read as before (#163).
+- **An offset in a filter counts.** `moment equals 2027-01-04T14:30:00+05:30` now means 09:00:00
+  UTC. It no longer matches cells where an earlier version stored 14:30:00 without the offset
+  (#163).
+- **A new filter of a Table or a view on text that is no date is refused**, with the words that refuse
+  it in a cell: `13/1/27` in a column shown month first, or a time with a named zone such as
+  `Asia/Kolkata`. Filters in reports and charts, and an agent's read of a Table with masked columns,
+  are not refused yet: with such text they can come back empty without a message. A filter that a Table
+  or a saved view already has still opens, and a download with such a filter has the same rows. With
+  `not equals` it keeps every row, the blank ones too.
+  With `equals` and the four that ask for less or more it keeps none, so the download is empty, where
+  an earlier version could read `13/1/27` as a day in the year 13 (#163).
+- **A cell with the format Text keeps what is typed or pasted** (#145). `007` became 7, `15%` became 0.15,
+  `4/1/27` became a date, and long numbers lost digits. They now stay as they are, and so do `TRUE` and
+  phone numbers that begin with `+`. Text that begins with `=` is still a formula, and a checkbox is still
+  TRUE or FALSE. A number that was in the cell before it got the format stays a number until someone
+  types in the cell. Typing a number again in such a cell makes it text. A rule for numbers or dates now
+  refuses what is typed there, because it would be text.
+  - Replace leaves text in such a cell text: `ID-007` without `ID-` is `007`, as the preview shows. A result
+    that begins with `=` is text there too. In other cells it becomes a formula, as before.
+  - Replace works on the text itself, not on the apostrophe that marks a text such as `'007`, in cells of any
+    format. The apostrophe no longer ends up inside the text, `^00` in a regular expression matches, and a
+    cell whose whole text is taken away is empty.
+  - Dragging one such cell repeats a text that reads as a number, a date, a time or a truth value: `007`,
+    `-5`, `3.14`, `15%`, `$5`, `1e3`, `4/1/27`, `31/12/27`, `14:30`, `26:24`, `TRUE`, `+4712345678`. Dates
+    such as `4/1/27` counted on by days before, and times by minutes. Other text that ends in digits still
+    counts on: `ID-007`, `ID-008`, and also `1.2.3` and `+1+1`. A text such as `1.2.10` reads as a date,
+    so it repeats.
+  - Dragging two or more such cells continues plain numbers with one constant step, as text: `1, 2` gives
+    `3, 4`, and `007, 008` gives `009, 010`. Pairs of dates or times, percentages, money, and
+    numbers without a constant step repeat.
+  - A rule now checks a pasted value as the paste writes it: a cell pasted as text is checked as text,
+    `14:30` as a time, and a date in the format it is pasted with. The apostrophe of a pasted `'007` is a
+    character of the text in a cell with the format Text, so that text has four characters. An empty cell
+    pasted as text leaves its cell empty; before, it stored an empty text. Numbers that were
+    stored as text in the source are now refused by a paste where a rule wants a number. A rule by formula
+    reads a typed `14:30` as a time too. A summary placed over cells with such a rule is checked the same
+    way: a group label `14:30` is refused where the rule wants text.
+  - Pasting a table with its formats into cells with the format Text replaces that format. So `007`
+    becomes 7 there, and `14:30` a time, unless the cell in the table has the format Text itself: that
+    text stays text. *Paste special*, *Values* keeps the format and the text.
+  - A number that an agent writes into such a cell is text too. One that it sends as a number, not as a text,
+    is kept as it is usually written: `0.10` becomes `0.1`.
+  - A number that was in the cell before it got the format Text becomes the text in its editor when it is
+    entered again.
+  - A change by an agent that has waited since before this version, and puts such values into cells with the
+    format Text, is not applied. It has to be proposed again.
+  - A waiting change by an agent is no longer applied with another value when the format of its cell has
+    changed since. This holds for every format: `26:24` proposed for a cell with `[h]:mm` that is General by
+    now, or `4/1/27` where the day comes first by now. It has to be proposed again. A time such as `14:30`
+    that both formats read alike is still applied; a date is proposed again whenever its cell's date format
+    changed. Changes that have waited since before this version with a date or
+    time that its cell does not show in full, or a date in a day-first format, have to be proposed again too.
+    A change that turns the text `26:24` into the time counts that cell, though both look the same.
+- **A time over 24 hours stays a time when you edit it** (#152). In a cell with a format such as `[h]:mm`,
+  `26:24` turned into text at Enter, and sums left it out. It is now read as the same number. You can also
+  type or paste such times there: `25:00`, `100:00`, or `36:30:15` with seconds. A time that you enter
+  without a change keeps the seconds that the cell does not show: `14:30` over a time that shows 14:30 but
+  holds more seconds changes nothing, and `14:30:00` clears them.
+  - A paste that brings a number format is read by that format, not by the one the cell had: `26:24` pasted
+    with `[h]:mm` into a General cell is the time, and pasted with `mm:ss` over a cell of `[h]:mm` it is
+    text. The order of day and month in `4/1/27` follows the same rule.
+  - Dragging one cell with `26:24` in the format `[h]:mm` goes on by days: `50:24`, `74:24`. Before, the cell
+    held text, and dragging gave the texts `26:25`, `26:26`.
+- **Split text to columns writes what its preview shows** (#190). The preview showed `014`, and the cell got
+  14. A part with zeros at its start now stays text, in cells of any format. A part that lands in a cell with
+  the format Text stays text too: `2026`, `15%`, `4/1/27`. In other cells the other parts become numbers and
+  dates as before. The preview shows them all as the cells will. A part such as `+A1` is no longer a formula.
+- An agent that reads a narrow range far to the right of a sheet, such as `CV1:CV5000`, gets every
+  cell. Before, the rows past a point came back empty and the answer still called itself exact. This
+  applies to `read_sheet` and `read_range`. (#294)
+- Sheet cells an agent read with `read_range` count as evidence of what it proposes, as with
+  `read_sheet`. If they change, the proposal is refused or goes stale, and nothing is written. Before,
+  the reviewer was told that the evidence held. The reviewer now sees which range was read. An ordinary
+  cell read together with a Table's rows in one range is not checked yet; read it on its own if a
+  proposal rests on it. (#295)
+- After the upgrade, evidence from an earlier wide read that came back with empty rows (#294) counts as
+  changed. A proposal that rests on it goes stale; the agent can read again and propose again.
+- An agent that reads a formula cell while its new result is worked out is told so. `read_sheet` and
+  `read_range` say `"exact": false` and how many cells waited (`waiting_cells`), and list those among
+  the rows they show in `stale`, as `[row, column]` counted from 0. Each page of `fetch_result` lists
+  its own. The receipt, the ledger entry and `verify_result` give the number. Before, the answer gave
+  the earlier value and called itself exact. A read with no waiting cell is answered as before. (#292)
+- A proposal made while cells it rests on still wait holds until their new results arrive. The review
+  says how many cells waited when it was checked. (#292)
+- `read_range` and `preview_table` say `"exact": false` when a Table is sorted or filtered by formula
+  results that are out of date. `details.outdated` says why, and whether reading again helps. A Table
+  column whose formula reads a sheet cell that still waits is not marked yet (#321). (#292)
+- An area read lists the cells that still wait for a new result, as the grid does (`cells.stale` in
+  `area_read`). The picture of a workbook on the home screen leaves such a cell empty. A
+  workbook that was closed while cells waited shows no picture until it is opened again. Before, both
+  gave the earlier value and said nothing. Copying in the browser is unchanged: it still takes the
+  earlier value and says nothing. (#291)
+- An agent connection that only reads, used with its own key, sees only the tools it can call. Its tool
+  list is about 60% smaller. (#326)
+
+### New: a plugin for agents
+
+- **A plugin for Claude Code** connects your own Alephgrid and the public documentation server, and adds
+  a skill that teaches the agent to work in a workbook: describe it first, read little, and say when a
+  change waits for you. You set the address and the key in Claude Code, not in a file. See
+  plugins/alephgrid/README.md, which also has an `.mcp.json` example for other clients.
+
+## 0.6.0 - 2026-12-27
+
 This release fills in the everyday spreadsheet tools: pivot tables on a sheet, printing, what-if
 tools, more charts, protection, links to share and named versions. It also fixes the leads of a new
 security review. docs/SHEET_TOOLS.md describes each tool with its limits.
@@ -530,6 +726,65 @@ review did not cover the whole code.
   docs/OPERATIONS.md describes.
 - Shared links, the commenter role, hidden formulas, versions and templates are new. They had a separate
   security review, by reading, and every finding is fixed. Nobody outside the project has reviewed them.
+
+### Known issues
+
+These faults are known in this release. Each has an issue, and a fix is planned.
+
+#### Typing right after a command
+
+- A word typed with a pause can be cut in two after a refused insert, or after Cmd+Z during a slow sort.
+  The second half replaces the cell's value; Undo brings it back. (#134)
+- An arrow key pressed just after a click on a moving row makes the next word be dropped. (#135)
+- After keys were dropped, a click in the formula bar does not let you type again. Click a cell or press
+  Escape. (#136)
+- After keys were dropped, toolbar commands do nothing until you click a cell or press Escape, and only
+  the first one is named. (#137)
+- After closing a message with its x, the next typed word goes nowhere. Click a cell first. (#138)
+- After closing the File menu with Escape, or cancelling Data > Sort…, typing goes nowhere. Click a cell
+  first. (#139)
+- The fill handle and column resizing do nothing while a sort or insert is still running. (#140)
+- A right click followed by Escape during a sort still opens the menu. (#141)
+- *Correct* in the not-saved note keeps only the first dropped entry. The message lists them all. (#142)
+- Leaving while a save is slow can ask twice, and does not name the typed text. (#143)
+- Typing quickly on a row brought back by Undo of a delete can be dropped, with a message. (#144)
+
+#### Dates and typed values
+
+- A cell with the Text format does not keep typed text: `007` becomes 7 and long numbers lose digits.
+  (#145)
+- A filter condition on a Table's date column does not understand `4/1/27`. Use `2027-01-04`. (#163)
+- Converting a text column to dates can read `4/1/27` as the year 4. Check the preview. (#146)
+- SQL changes and webhook `update` rules store date text as it is, so `4/1/27` can become the year 4.
+  Send `2027-01-04`. (#147)
+- The format `hh:mm d/m/yy` shows the month as 0. (#148)
+- Undo of *Split text to columns* may leave a date format on an empty cell. (#149)
+- A formula that gives a date shows as a plain number in a file added to a workbook that has sheets.
+  (#151)
+- A time over 24 hours (`[h]:mm`) becomes text if you open the cell and press Enter. (#152)
+- Cells with no date format read typed dates month first. There is no region setting yet. (#153)
+- A time zone other than UTC is dropped from a date and time written to a Table:
+  `2027-01-04T14:30:00+05:30` is stored as 14:30. Send the time in UTC. (#162)
+
+#### Other
+
+- *Replace* can match a formatted number such as `$1,234.50` and change nothing. (#150)
+- In a short window the filter panel's *Apply* button can be out of reach. Typing in its search box
+  brings it back. (#164)
+- Sorting with only a filled formula column selected does nothing. Select one cell instead. (#154)
+- A pivot heading can lose its first letter in a narrow column. (#155)
+- The find bar's match count may not follow a change made in another window. (#156)
+- Very fast entry on a busy machine once gave "too many requests in flight" and lost three formulas.
+  (#157)
+- Some messages say "Pasted 1 cells." or "Moved 1 cells.". (#127)
+- On the toolbar, the Right arrow key stops at Undo while Redo is off. (#129)
+- Merging from the command palette and typing at once on a slow connection can refuse the second word.
+  (#158)
+- An emoji from an emoji picker is lost when it is the first character typed on a selected cell. (#159)
+- When the server stops, an open browser is sometimes not told why its workbook closed. No data is lost.
+  (#161)
+- A change made at the very moment a copy of the workbook is taken (a backup, a version, a duplicate)
+  can fail with an error, rarely. The copy is complete. Make the change again. (#166)
 
 ## 0.5.1 - 2026-12-24
 

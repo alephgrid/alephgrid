@@ -67,14 +67,32 @@ pub struct Workbook {
     pub(crate) deriving: bool,
     /// Table cells that show an earlier result, with their tickets (see `recalc.rs`).
     pub(crate) waiting: crate::recalc::Waiting,
+    /// Whether a Table has a filter whose date is read otherwise than up to 0.6.0, as of the last
+    /// time the links were brought up to date (see `links.rs`).
+    pub(crate) dates_anew: bool,
     /// See [`Workbook::put_off_results`].
     pub(crate) put_off_above: Option<u64>,
+    /// See [`Workbook::plan_sums_plainly`] and [`Workbook::remember_formulas`].
+    pub(crate) plainly: bool,
+    pub(crate) remembers: bool,
     /// Results stored in a row that made others wait, without a change by anyone between.
     pub(crate) chained: usize,
+    /// The change in progress replaces grids (see [`Workbook::replace_grids`]).
+    pub(crate) replacing: bool,
     /// The tables' data revisions before the change in progress.
     pub(crate) revisions_before: HashMap<String, u64>,
     /// Values read before the change in progress that hold after it.
     pub(crate) carried: crate::formula_route::Carried,
+    /// The sorted or filtered Tables whose shown rows formulas in use read.
+    pub(crate) rows_read: crate::catalog::RowsRead,
+    /// Those of them noted in the file (see [`Workbook::note_shown_rows`]); `None` without a note.
+    pub(crate) shown_rows: Option<std::collections::BTreeSet<String>>,
+    /// Tables, in lower case, that were noted when their grids went: the formulas that read their
+    /// shown rows are marked as waiting by the next change.
+    pub(crate) doubted: std::collections::BTreeSet<String>,
+    /// Cells that must wait although the file could not be told so (see
+    /// [`Workbook::doubt_shown_rows`]). They are shown as out of date.
+    pub(crate) unsaved: std::collections::BTreeSet<u32>,
     report: OpenReport,
     /// Who changes made without an explicit [`Mutation`] (imports, refreshes) are recorded as.
     pub(crate) actor: Option<String>,
@@ -186,6 +204,20 @@ pub struct Reader {
     pub(crate) hiding: std::cell::Cell<crate::sheetlocks::Hiding>,
 }
 
+/// For measuring only (`tools/bench/README.md`): with `ALEPHGRID_SQL_PROFILE` set, the engine
+/// prints every statement of this connection with its plan and times. Values in the SQL
+/// are printed too, so no build that people use has this feature.
+#[cfg(all(feature = "sql-profile", not(debug_assertions)))]
+compile_error!("the `sql-profile` feature prints the values in every statement: it is for debug builds only and must not be built into a release");
+
+#[cfg(feature = "sql-profile")]
+fn profile_statements(conn: &Connection) -> Result<()> {
+    if std::env::var_os("ALEPHGRID_SQL_PROFILE").is_some() {
+        conn.execute_batch("SET enable_profiling = 'json'; SET profiling_coverage = 'ALL';")?;
+    }
+    Ok(())
+}
+
 impl Workbook {
     /// Open a workbook file, migrating it from an older format if needed (see
     /// `storage.rs`). Fails for files written by a newer format.
@@ -198,6 +230,8 @@ impl Workbook {
     /// (SEC.01). The server opens every workbook this way.
     pub fn open_locked(path: &Path, lock: &storage::Lockdown) -> Result<Workbook> {
         let (conn, report) = storage::open_with(path, Some(lock))?;
+        #[cfg(feature = "sql-profile")]
+        profile_statements(&conn)?;
         Self::init(conn, report)
     }
 
@@ -213,12 +247,13 @@ impl Workbook {
         conn.set_query_progress_tracking(true)?;
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
         let sheets = stored_sheets(&conn)?;
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), put_off_above: None, chained: 0, revisions_before: Default::default(), carried: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
         wb.sheets().follow_clock(crate::clock::zone())?;
         wb.load_waiting();
+        wb.doubt_shown_rows();
         Ok(wb)
     }
 
@@ -236,6 +271,8 @@ impl Workbook {
     /// A new reader connection sharing this workbook's views.
     pub fn reader(&self) -> Result<Reader> {
         let conn = self.conn.try_clone()?;
+        #[cfg(feature = "sql-profile")]
+        profile_statements(&conn)?;
         let _ = conn.execute_batch("SET TimeZone = 'UTC';");
         conn.set_query_progress_tracking(true)?;
         Ok(Reader { conn, shared: self.shared.clone(), hiding: Default::default() })
@@ -410,6 +447,7 @@ impl Workbook {
             let entry = self.shared.view(v)?;
             self.db().materialize(&entry)?;
         }
+        let _parsed = self.remembers.then(crate::table_formula::Remember::formulas);
         let epoch = self.sheet_epoch;
         self.after_commit.clear();
         self.linked.clear();
@@ -420,7 +458,13 @@ impl Workbook {
         self.note_routes()?;
         self.revisions_before = storage::data_revisions(&self.conn)?;
         let calculating = m.op == crate::recalc::OP;
-        self.chained = if calculating { self.chained + 1 } else { 0 };
+        let marking = m.op == crate::recalc::MARK;
+        self.chained = match calculating {
+            // New rows for a grid are nobody's result, and can come as often as there are Tables.
+            true if self.replacing => self.chained,
+            true => self.chained + 1,
+            false => 0,
+        };
         self.conn.execute_batch("BEGIN TRANSACTION;")?;
         self.txn_depth = 1;
         self.txn_actor = m.actor.map(str::to_string);
@@ -432,6 +476,8 @@ impl Workbook {
                 return Err(e);
             }
         };
+        let rows_read = self.rows_read.clone();
+        self.shared.set_rows_read(None);
         self.begin_step();
         self.txn_summary = None;
         // Readers wait for this transaction once it changes the sheet model; the guard is
@@ -450,20 +496,25 @@ impl Workbook {
         });
         let ran = ran.and_then(|out| self.expect_tabs(kept_tabs?).map(|_| out));
         // Table cells follow whatever the change did to the tables they read.
+        let follow = |wb: &mut Self| if marking { Ok(()) } else { wb.sync_links().and_then(|_| wb.sync_pivots()) };
         let result = ran
             .and_then(|out| match &before { Some(b) => crate::tools::refuse_new_violations(&self.conn, b).map(|_| out), None => Ok(out) })
-            .and_then(|out| self.sync_links().map(|_| out)).and_then(|out| self.sync_pivots().map(|_| out)).and_then(|out| {
+            .and_then(|out| follow(self).map(|_| out)).and_then(|out| {
             if self.sheet_epoch != epoch {
                 self.settle_data_tables()?;
             }
             self.check_table_locks(m.op)?;
             self.finish_step(m.op)?;
             // Results that no Table reads change no input: not a revision.
-            if calculating && storage::changing_tables(&self.conn)?.is_empty() {
+            if (calculating || marking) && storage::changing_tables(&self.conn)?.is_empty() {
+                self.note_dates_read(self.txn_revision - 1)?;
                 return Ok((self.txn_revision - 1, out));
             }
             let encoded = encode(&out);
             let rev = storage::record(&self.conn, m.id, m.op, m.actor, self.txn_summary.as_deref().unwrap_or(&m.summary), encoded.as_deref().unwrap_or(""))?;
+            self.note_dates_read(rev)?;
+            let changed = storage::data_revisions(&self.conn)?;
+            self.shared.data_changed(changed.into_iter().filter(|(_, r)| *r == rev).map(|(t, _)| t), rev);
             faults::check("commit")?;
             if let Some(stop) = &self.stop {
                 stop.check_commit()?;
@@ -478,12 +529,21 @@ impl Workbook {
         match result {
             Ok(out) => {
                 self.apply_after_commit();
-                let carried = std::mem::take(&mut self.carried);
+                // Marking follows no formula: what waits in memory only is for the next change.
+                if !marking {
+                    self.doubts_settled();
+                }
+                self.shared.set_rows_read(Some(self.rows_read.clone()));
+                let mut carried = std::mem::take(&mut self.carried);
+                carried.keep_rows(&self.shared, out.0);
                 self.shared.routed.lock().unwrap_or_else(|e| e.into_inner()).keep_carried(&carried, out.0);
                 Ok(out)
             }
             Err(e) => {
                 take_back_change(&self.conn);
+                self.shared.set_rows_read(Some(rows_read.clone()));
+                self.rows_read = rows_read;
+                self.shown_rows = crate::recalc::shown_rows(&self.conn);
                 self.after_commit.clear();
                 self.routed = None;
                 self.searched = None;
@@ -2342,6 +2402,11 @@ impl Workbook {
 
 fn open_view(db: &Db, spec: ViewSpec) -> Result<ViewInfo> {
     db.validate_spec(&spec)?;
+    db.expect_dates(&spec, &[])?;
+    register_view(db, spec)
+}
+
+fn register_view(db: &Db, spec: ViewSpec) -> Result<ViewInfo> {
     let entry = db.shared.register_view(spec)?;
     match db.view_info(entry.id) {
         Ok(info) => Ok(info),
@@ -2358,6 +2423,8 @@ fn update_view(db: &Db, id: u64, spec: ViewSpec) -> Result<ViewInfo> {
         bail!("this is the view everyone sees the table with; change it with table_view_set");
     }
     db.validate_spec(&spec)?;
+    let had = entry.spec.lock().unwrap_or_else(|e| e.into_inner()).filters.clone();
+    db.expect_dates(&spec, &had)?;
     *entry.spec.lock().unwrap_or_else(|e| e.into_inner()) = spec;
     db.view_info(id)
 }
@@ -2428,6 +2495,13 @@ impl Reader {
 
     pub fn open_view(&self, spec: ViewSpec) -> Result<ViewInfo> {
         open_view(&self.db(), spec)
+    }
+
+    /// [`Self::open_view`] for a view that was open before, to download it: a filter on text that
+    /// is no date any more, because the column is shown otherwise now, is not refused.
+    pub fn open_view_again(&self, spec: ViewSpec) -> Result<ViewInfo> {
+        self.db().validate_spec(&spec)?;
+        register_view(&self.db(), spec)
     }
 
     pub fn update_view(&self, id: u64, spec: ViewSpec) -> Result<ViewInfo> {
@@ -2558,10 +2632,17 @@ impl Reader {
 /// transaction open, and every later statement fails with "Current transaction is aborted". So it
 /// is tried again. Outside a transaction it fails with "no transaction is active".
 pub(crate) fn take_back(conn: &Connection) -> Result<bool> {
+    // The change may have stopped while its sums were planned without the optimizer (see
+    // `formula_route::Plainly`).
+    let optimize_again = || crate::formula_route::optimize(conn);
     let mut tries = 0;
     loop {
-        let Err(e) = faults::check("rollback").and_then(|_| Ok(conn.execute_batch("ROLLBACK;")?)) else { return Ok(true) };
+        let Err(e) = faults::check("rollback").and_then(|_| Ok(conn.execute_batch("ROLLBACK;")?)) else {
+            optimize_again();
+            return Ok(true);
+        };
         if e.to_string().contains("no transaction is active") {
+            optimize_again();
             return Ok(false);
         }
         tries += 1;
@@ -2579,39 +2660,60 @@ pub(crate) fn take_back_change(conn: &Connection) {
     }
 }
 
-/// `COPY FROM DATABASE` runs in one transaction, so the copy is one consistent revision.
+/// Names of copies being made: two of one workbook can start in the same millisecond.
+static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn backup_to(conn: &Connection, path: &Path) -> Result<u64> {
+    backup_as(conn, path, &format!("rf_backup_{}", COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// `COPY FROM DATABASE` runs in one transaction, so the copy is one consistent revision.
+///
+/// When this returns, the file holds the whole copy and the engine does not write to it again.
+/// `DETACH` alone does not give that. While another connection's transaction uses the copy, it
+/// returns with the copy still in the `.wal`, and the engine writes the copy out when that
+/// transaction ends, whatever the file is by then; if that fails, so does the transaction (#166).
+/// A transaction uses every attached database once it lists the tables, as changes do. So the
+/// copy is attached hidden, which such lists skip, and written out before it is detached.
+pub(crate) fn backup_as(conn: &Connection, path: &Path, alias: &str) -> Result<u64> {
     if path.exists() {
         bail!("{} already exists", path.display());
     }
-    let alias = format!("rf_backup_{}", storage::now_ms());
-    conn.execute_batch(&format!("ATTACH {} AS {};", lit(&path.to_string_lossy()), ident(&alias)))?;
+    conn.execute_batch(&format!("ATTACH {} AS {} (HIDDEN true);", lit(&path.to_string_lossy()), ident(alias)))?;
     let result = (|| -> Result<u64> {
         conn.execute_batch("BEGIN TRANSACTION;")?;
         let out = (|| -> Result<u64> {
             let revision = storage::revision(conn)?;
             let db: String = conn.query_row("SELECT current_database()", [], |r| r.get(0))?;
             faults::check("backup")?;
-            conn.execute_batch(&format!("COPY FROM DATABASE {} TO {};", ident(&db), ident(&alias)))?;
+            conn.execute_batch(&format!("COPY FROM DATABASE {} TO {};", ident(&db), ident(alias)))?;
             Ok(revision)
         })();
-        match out {
+        let revision = match out {
             Ok(r) => match conn.execute_batch("COMMIT;") {
-                Ok(()) => Ok(r),
+                Ok(()) => r,
                 Err(e) => {
                     let _ = conn.execute_batch("ROLLBACK;");
-                    Err(e.into())
+                    return Err(e.into());
                 }
             },
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK;");
-                Err(e)
+                return Err(e);
             }
-        }
+        };
+        faults::check("backup_copied")?;
+        conn.execute_batch(&format!("CHECKPOINT {};", ident(alias)))?;
+        Ok(revision)
     })();
-    let detached = conn.execute_batch(&format!("DETACH {};", ident(&alias)));
+    let detached = conn.execute_batch(&format!("DETACH {};", ident(alias)));
     let revision = result?;
     detached?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push(".wal");
+    if Path::new(&wal).exists() {
+        bail!("the copy {} is not complete: the engine left a part of it in its log", path.display());
+    }
     #[cfg(windows)]
     crate::storage::sync_when_closed(path)?;
     #[cfg(not(windows))]

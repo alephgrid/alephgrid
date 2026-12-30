@@ -17,6 +17,7 @@
 //! hit another job.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -133,7 +134,7 @@ impl LaneState {
     fn pop_round_robin(&mut self, class: usize) -> Option<Waiting> {
         let q = &mut self.queues[class];
         let after = self.last[class];
-        let session = q.range(after + 1..).find(|(_, d)| !d.is_empty()).or_else(|| q.iter().find(|(_, d)| !d.is_empty())).map(|(s, _)| *s)?;
+        let session = q.range((Bound::Excluded(after), Bound::Unbounded)).find(|(_, d)| !d.is_empty()).or_else(|| q.iter().find(|(_, d)| !d.is_empty())).map(|(s, _)| *s)?;
         let d = q.get_mut(&session)?;
         let w = d.pop_front();
         if d.is_empty() {

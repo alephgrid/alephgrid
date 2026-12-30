@@ -165,7 +165,8 @@ counts, metrics, and recent log lines.
 It never holds passwords, tokens, the SSO client secret or client id, the metrics token,
 session cookies or emails. Outside the log lines it holds no workbook, space, user or file
 names or ids, cell values, SQL text or paths. Log lines are copied as written (never request
-bodies, headers or query strings) with configured secrets, `agt_`/`agc_` tokens, cookies,
+bodies, headers or query strings; the address in a warning about a refused `Host` or `Origin`
+reads `[address]`) with configured secrets, `agt_`/`agc_` tokens, cookies,
 bearer credentials, emails and the data directory's path cut out. They keep request paths and
 workbook ids, which match your own log; a line can name a file given to `alephgrid` on its
 command line, and an engine error quoted in a warning can name a value (see [Logs](#logs)).
@@ -180,9 +181,9 @@ Two ways for a server you run yourself: the install script (a service on the hos
 checks its SHA-256, installs the binary and runs it as a service:
 
 ```bash
-sh tools/install.sh --version 0.5.1                      # Linux: accounts on 127.0.0.1:7878
-sh tools/install.sh --version 0.5.1 --host 0.0.0.0 --public-url https://grid.example.com
-sh tools/install.sh --version 0.5.1 --dry-run            # print every step, change nothing
+sh tools/install.sh --version 0.6.0                      # Linux: accounts on 127.0.0.1:7878
+sh tools/install.sh --version 0.6.0 --host 0.0.0.0 --public-url https://grid.example.com
+sh tools/install.sh --version 0.6.0 --dry-run            # print every step, change nothing
 ```
 
 - **Linux** (systemd): the system user `alephgrid`, data in `/var/lib/alephgrid`, backups in
@@ -198,8 +199,28 @@ sh tools/install.sh --version 0.5.1 --dry-run            # print every step, cha
 
 Options: `--auth`, `--host`, `--port`, `--public-url`, `--data-dir`, `--backup-dir`,
 `--backup-every` (`off` for none), `--backup-keep`, `--prefix`, `--user`, `--no-service`.
-Run it again with a newer `--version` to upgrade: it replaces the binary and restarts the
-service.
+
+**Upgrade with the script.** Run it again with a newer `--version`. It replaces the binary. Then:
+
+- **Linux:** it keeps `/etc/alephgrid/alephgrid.env`, with your comments and the lines you added. An
+  option you give changes only its own setting, or adds it if it is missing. `--backup-every off`
+  and `--public-url ""` remove theirs. The script says which settings it changed. The unit file is
+  written new, so give `--user` and `--prefix` again if you used them. Data and backup folders that
+  exist keep their owner and mode, and the script says so. It warns when such a folder belongs to
+  another user than the service, and shows the command that gives it to the service. The service is restarted.
+- **macOS:** the settings are in the plist, which is written new from the options of this run. Give
+  all your options again. The service is restarted.
+
+**The settings file** on Linux can hold secrets, so only root can read it (owner root, mode 600).
+systemd reads it as root before it starts the service as `alephgrid`. If other users could read the
+file, as versions up to 0.6.0 left it, running the script again closes it and says so. If other
+people use that server, change the secrets that were in it. If the file does not belong to root, or
+other users can write to it, the script stops before it changes anything: somebody else could have
+chosen the folders in it. Read the file, correct what is not yours, then
+`sudo chown root:root /etc/alephgrid/alephgrid.env && sudo chmod 600 /etc/alephgrid/alephgrid.env`,
+and run the script again. It stops too when the file is a link into a folder that others than root
+can change. Edit it with
+`sudoedit /etc/alephgrid/alephgrid.env`, one setting on each line, and restart the service.
 
 The script refuses a download whose SHA-256 does not match, or a binary that reports another
 version; nothing from the archive runs before the check. It expects these release artifacts
@@ -217,8 +238,8 @@ as [tools/release/package.sh](../tools/release/package.sh) writes them:
 
 ```bash
 cargo build --release -p alephgrid-server
-tools/release/package.sh 0.5.1 aarch64-apple-darwin target/release/alephgrid dist
-sh tools/install.sh --version 0.5.1 --archive dist/alephgrid-0.5.1-aarch64-apple-darwin.tar.gz
+tools/release/package.sh 0.6.0 aarch64-apple-darwin target/release/alephgrid dist
+sh tools/install.sh --version 0.6.0 --archive dist/alephgrid-0.6.0-aarch64-apple-darwin.tar.gz
 ```
 
 To remove it: Linux `sudo systemctl disable --now alephgrid` and delete the unit, the env file
@@ -968,3 +989,6 @@ Results (`--out`, default `bench-results/<time>`):
 A smoke run checks that the tool and the server work; its numbers are not capacity figures.
 Published capacity limits (9.05, 9.15) need full runs of a release build on a dedicated
 machine, recorded here with their `summary.json`. None are published yet.
+
+`tools/agent-bench` measures something else: what an AI agent gains from the MCP tools, against the
+same agent with the data file. See its [README](../tools/agent-bench/README.md).

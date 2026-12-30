@@ -548,6 +548,7 @@ impl Reader {
             row += page.rows.len() as u32;
             cells.rows.extend(page.rows);
             cells.styles.extend(page.styles);
+            cells.stale.extend(page.stale);
         }
         // Read here, not on their own, so they belong to the same revision as the cells.
         let numbers = if cells.rows.is_empty() || range.columns == 0 {

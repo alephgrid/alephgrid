@@ -608,3 +608,64 @@ async fn an_owner_sees_and_ends_the_assistant_of_one_person() {
     drop((o, e));
     server.stop().await;
 }
+
+#[path = "common/waiting.rs"]
+mod waiting;
+
+/// The assistant reads with the same tools as any agent: a cell that waits for a new result is
+/// named, or its new value is given (issue #292).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_assistant_is_told_which_cells_wait_for_a_new_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::start().await;
+    let (server, wb, mut ws) = local(dir.path(), &fake).await;
+    key(&server).await;
+    ws.ok("sheet_create", json!({ "name": "Report" })).await;
+    let sheets = ws.ok("sheets", json!({})).await;
+    let report = sheets.as_array().unwrap().iter().find(|s| s["name"] == "Report").unwrap()["index"].as_u64().unwrap();
+    let view = sheets.as_array().unwrap().iter().find_map(|s| s["tables"].as_array().into_iter().flatten().find(|t| t["name"] == "orders").map(|t| t["view_id"].as_u64().unwrap())).unwrap();
+    // The largest amount is 3000; it becomes 9000.
+    ws.ok("sheet_set", json!({ "sheet": report, "inputs": [{ "row": 0, "column": 0, "value": "=MAX(orders[amount])" }, { "row": 1, "column": 0, "value": "=A1*2" }] })).await;
+    waiting::settled(&mut ws, report).await;
+    let mut held = Some(waiting::change_and_hold(&server, &wb, view, "amount", "9000", true).await);
+    assert_eq!(waiting::stale(&mut ws, report, 5, 5).await, std::collections::BTreeSet::from([(0, 0), (1, 0)]));
+
+    let cells = |sheet: &str| json!({ "sheet": sheet, "range": "A1:A2" });
+    fake.plays([Play::Say(vec![tool("t2", "read_range", cells("Report"))]), Play::Say(vec![text("Done.")])]);
+    waiting::patient(&mut held, ask(&mut ws, "What is the largest amount?")).await;
+    let results = fake.results();
+    assert_eq!(results.len(), 1, "{results:?}");
+    for (failed, said) in results {
+        assert!(!failed, "{said}");
+        let answer: Value = serde_json::from_str(&said).unwrap();
+        waiting::agent_was_told("the assistant's read", &answer, (0, 0), &[((0, 0), "9000"), ((1, 0), "18000")]);
+    }
+    drop(held);
+    server.stop().await;
+}
+
+/// The same with `read_range` alone, the tool the assistant is offered for sheet cells.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_assistants_read_range_names_the_cells_that_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::start().await;
+    let (server, wb, mut ws) = local(dir.path(), &fake).await;
+    key(&server).await;
+    ws.ok("sheet_create", json!({ "name": "Report" })).await;
+    let sheets = ws.ok("sheets", json!({})).await;
+    let report = sheets.as_array().unwrap().iter().find(|s| s["name"] == "Report").unwrap()["index"].as_u64().unwrap();
+    let view = sheets.as_array().unwrap().iter().find_map(|s| s["tables"].as_array().into_iter().flatten().find(|t| t["name"] == "orders").map(|t| t["view_id"].as_u64().unwrap())).unwrap();
+    ws.ok("sheet_set", json!({ "sheet": report, "inputs": [{ "row": 0, "column": 0, "value": "=MAX(orders[amount])" }, { "row": 1, "column": 0, "value": "=A1*2" }] })).await;
+    waiting::settled(&mut ws, report).await;
+    let held = waiting::change_and_hold(&server, &wb, view, "amount", "9000", true).await;
+    fake.plays([Play::Say(vec![tool("t1", "read_range", json!({ "sheet": "Report", "range": "A1:A2" }))]), Play::Say(vec![text("Done.")])]);
+    ask(&mut ws, "What is the largest amount?").await;
+    let results = fake.results();
+    assert_eq!(results.len(), 1, "{results:?}");
+    let (failed, said) = &results[0];
+    assert!(!failed, "{said}");
+    let answer: Value = serde_json::from_str(said).unwrap();
+    assert_eq!((&answer["stale"], &answer["exact"]), (&json!([[0, 0], [1, 0]]), &json!(false)), "{answer}");
+    drop(held);
+    server.stop().await;
+}

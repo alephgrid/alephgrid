@@ -6,7 +6,9 @@
 //! All SQL that could fail at run time (casts, date arithmetic, string slicing) is guarded:
 //! invalid inputs produce a spreadsheet error value, never a failed query.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use super::parse::{parse, parse_cell, RangeForm, RangeRef, BinaryOp, CellRef, ErrorCode, Expr, ExprKind, FormulaError, Span, UnaryOp};
 use crate::sql::{ident, lit};
@@ -1411,10 +1413,67 @@ pub fn unqualify_cells(formula: &str, home: &str) -> String {
 /// sheet cells, so it also reads what only a cell may hold (ranges, array constants): that a
 /// formula has references does not mean a column accepts it; [`parse`] and [`compile`] say that.
 pub fn references(formula: &str) -> Result<Vec<Reference>, FormulaError> {
-    let mut refs = references_of(&parse_cell(formula, None)?);
+    parsed(formula).map(|p| p.refs.clone())
+}
+
+/// A formula as [`parse_cell`] reads it without a sheet of its own, and what it refers to.
+pub(crate) struct Parsed {
+    pub ast: Expr,
+    refs: Vec<Reference>,
+}
+
+thread_local! {
+    /// By their text, while a [`Remember`] is held on this thread.
+    static PARSED: RefCell<Option<HashMap<String, Rc<Parsed>>>> = const { RefCell::new(None) };
+}
+
+/// The most formulas remembered at a time.
+const MAX_PARSED: usize = 50_000;
+
+/// While it is held, a formula this thread reads again is not parsed again: a change asks for
+/// the same formulas many times over. What a formula parses to depends on its text alone.
+pub(crate) struct Remember {
+    outer: bool,
+}
+
+impl Remember {
+    pub(crate) fn formulas() -> Remember {
+        PARSED.with(|p| {
+            let outer = p.borrow().is_none();
+            if outer {
+                *p.borrow_mut() = Some(HashMap::new());
+            }
+            Remember { outer }
+        })
+    }
+}
+
+impl Drop for Remember {
+    fn drop(&mut self) {
+        if self.outer {
+            PARSED.with(|p| p.borrow_mut().take());
+        }
+    }
+}
+
+pub(crate) fn parsed(formula: &str) -> Result<Rc<Parsed>, FormulaError> {
+    if let Some(known) = PARSED.with(|p| p.borrow().as_ref().and_then(|m| m.get(formula).cloned())) {
+        return Ok(known);
+    }
+    let ast = parse_cell(formula, None)?;
+    let mut refs = references_of(&ast);
     let chars: Vec<char> = formula.chars().collect();
     refs.iter_mut().for_each(|r| r.trim(&chars));
-    Ok(refs)
+    let new = Rc::new(Parsed { ast, refs });
+    PARSED.with(|p| {
+        if let Some(m) = p.borrow_mut().as_mut() {
+            if m.len() >= MAX_PARSED {
+                m.clear();
+            }
+            m.insert(formula.to_string(), new.clone());
+        }
+    });
+    Ok(new)
 }
 
 impl Reference {

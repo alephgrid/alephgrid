@@ -37,6 +37,22 @@ below, and [GUARANTEES.md](GUARANTEES.md)).
    }
    ```
 
+### The plugin for Claude Code
+
+The repository offers a plugin that sets up three things at once: your own Alephgrid, the public
+documentation server at `https://alephgrid.dev/mcp`, and a skill that teaches the agent to work in a
+workbook. In Claude Code:
+
+```text
+/plugin marketplace add alephgrid/alephgrid
+/plugin install alephgrid@alephgrid
+```
+
+It asks for the address and the key. [plugins/alephgrid](../plugins/alephgrid/README.md) has the details,
+and an `.mcp.json` example for other clients.
+
+### After connecting
+
 Revoking a connection ends its access at once, results included. **Activity** lists the tool
 calls (the latest 2,000 per connection): what the agent asked for, how many rows it got, the result handle, or the error.
 
@@ -67,6 +83,25 @@ and `proposal_status` show only with `--features governance`.
 Resources: `alephgrid://guide` and `alephgrid://workbooks/{id}` (the schema cards).
 
 Replies show the first 100 rows with the row count, a truncation flag and a **handle**.
+
+After a change, a formula cell can wait for its new result. Until then it shows its earlier value, or
+nothing if it is new. `read_sheet` and `read_range` do not wait for it. They list such cells among
+the rows they show in `stale`, and say `"exact": false`. One read during a large calculation can still
+take some seconds (#322):
+
+```json
+{ "rows": [["Largest", "96"], ["Plain", "7"]], "exact": false, "waiting_cells": 1, "stale": [[0, 1]], "truncated": false }
+```
+
+Each entry is `[row, column]` in the sheet, counted from 0: `[0, 1]` is B1. Read the range again to
+get the new values. `waiting_cells` is the number of such cells in the whole result, and `stale` lists
+those among the rows shown. Each page of `fetch_result` lists the cells among its own rows, and says
+`"exact": false` even if it has none. Both are absent when no cell waited. The receipt, the ledger
+entry and `verify_result` give only the number: `"exact": false, "waiting_cells": 1`.
+
+`exact` is true when no cell waited, the result was not cut short (`truncated`), and no Table in it was
+sorted or filtered by formula results that are out of date. In that last case `details.outdated` says why,
+and whether reading again helps; the pages and `verify_result` say `"exact": false` too.
 
 ## Changing a workbook
 
@@ -271,8 +306,14 @@ means no limit.
 - `GET /mcp` returns 405: the server sends no messages of its own.
 - A tool call that needs a scope the connection lacks (`propose` on a read-only connection) is
   refused with HTTP 403 and `WWW-Authenticate: Bearer error="insufficient_scope",
-  scope="read propose"`, so an OAuth client can ask the person for more. `tools/list` still
-  lists every tool.
+  scope="read propose"`, so an OAuth client can ask the person for more.
+- `tools/list` depends on how the client signed in. A connection used with its own key (`agc_`)
+  sees only the tools its scopes open: with `read` alone, the tools that read. It is also told that
+  it only reads, in the instructions of `initialize` and in the resource `alephgrid://guide`. A
+  request with an OAuth access token sees every tool the server shows: a client that signed in
+  through the browser can then ask the person for more. An agent that signed in with a client key
+  or an exchanged identity cannot ask, and still sees every tool (#329). A call without the scope
+  is refused as above in every case.
 
 ## Tested clients
 
@@ -307,7 +348,7 @@ Known limits:
 
 A server started with `--features governance` also shows the `propose_…` tools and
 `request_approval`. Without it an agent sees one way to write, the tools under "Changing a
-workbook". The other tools below are always there. A connection has scopes: `read`,
+workbook". The other tools below do not need that feature. A connection has scopes: `read`,
 and `propose` for every tool that changes something or asks to. Proposal tools preview the real change (it runs and is rolled back) and record a
 **changeset** that a person approves or rejects at its `review_link`:
 
@@ -331,12 +372,16 @@ and `propose` for every tool that changes something or asks to. Proposal tools p
   server asks the source and settles it within minutes (to `applied`, or back to `pending` if
   nothing reached the source). Check `changeset_status` again later.
 - Evidence (premise pins): every read a run makes (`run_query`, `run_saved_query`,
-  `preview_table`, `read_sheet`, `run_analysis`) becomes a premise of what the run proposes
-  next; its reply names it (`premise`). The server keeps the request, the tables and their
+  `preview_table`, `read_sheet`, `read_range`, `run_analysis`) becomes a premise of what the run
+  proposes next; its reply names it (`premise`). The server keeps the request, the tables and their
   revisions, the row count and a keyed digest of what came back, never the values. A changeset
   carries its run's premises for that workbook (the newest 25) in `premises`. If a premise's
   data moves before a person approves, the changeset goes `stale` and `reason` names the read,
-  the table and the revision that moved it; a proposal whose evidence already moved is refused. Read
+  the table and the revision that moved it; a proposal whose evidence already moved is refused. Sheet
+  cells are read again and compared. A `read_range` that holds a Table's rows goes by the Table's data
+  alone: sorting or filtering the Table does not move it, and an ordinary cell in the same range is not
+  checked. While cells wait for a new result, their earlier values are compared, and `check.reason`
+  says how many cells wait. Read
   again (a new read of the same request replaces the old one) and propose again with
   `supersedes`. Give `run_query` or `run_saved_query` a `tolerance` (a fraction: 0.02 is 2%)
   when a one-row numeric result may move a little without changing the proposal. Runs live in

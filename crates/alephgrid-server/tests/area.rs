@@ -150,3 +150,109 @@ async fn results_over_a_large_table_arrive_after_the_edit() {
     assert_eq!((&done["rows"][0][4][0], &done["stale"]), (&json!("2000000"), &Value::Null));
     server.stop().await;
 }
+
+/// A large Table filtered by a looked-up column: the change of a name takes rows out of the
+/// filter once the column is calculated again. The grid and a total of the rows it shows change
+/// together, and nobody has to edit the Table for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rows_and_their_total_follow_new_results_of_a_calculated_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("looked-up").await;
+    let mut a = server.ws(&wb).await;
+    a.ok("create_table_from_query", json!({ "name": "names", "sql": "SELECT * FROM (VALUES (0, 'keep'), (1, 'keep'), (2, 'other')) v(id, name)" })).await;
+    // Enough records for the results of its calculated columns to be stored.
+    a.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT CASE WHEN i < 2 THEN i ELSE 2 END AS kind, i + 10 AS n FROM range(210000) r(i)" })).await;
+    a.ok("add_formula_column", json!({ "table": "t", "name": "who", "formula": "=XLOOKUP([@kind],names[id],names[name])", "language": "sheet" })).await;
+    let (sheet, t) = placed(&mut a).await;
+    a.ok("table_view_set", json!({ "table": "t", "sort": [], "filters": [{ "column": "who", "op": "eq", "value": "keep" }], "base_view_rev": t["view_rev"] })).await;
+    a.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 5, "value": "=SUM(B2:B50)" }] })).await;
+    let area = json!({ "sheet": sheet, "range": { "row": 0, "column": 0, "rows": 10, "columns": 6 } });
+    let names = a.ok("open_view", json!({ "spec": { "table": "names" } })).await["view_id"].clone();
+    let read = |v: &Value| (v["tables"][0]["records"]["rows"].as_array().unwrap().len(), v["cells"]["rows"][0][5][0].clone());
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let v = a.ok("area_read", area.clone()).await;
+        if read(&v) == (2, json!("21")) { break; }
+        assert!(std::time::Instant::now() < limit, "before: {v}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    a.ok("edit", json!({ "view_id": names, "edits": [{ "row": 1, "column": "name", "value": "other" }] })).await;
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let v = a.ok("area_read", area.clone()).await;
+        if read(&v) == (1, json!("10")) { break; }
+        assert!(std::time::Instant::now() < limit, "after: {v}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    server.stop().await;
+}
+
+/// While the writer is busy every read of a grid with newer results asks to have it replaced.
+/// One request is enough: more would fill the queue that requests over HTTP, agents and
+/// recalculations share.
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_beside_a_busy_writer_queue_one_replacement() {
+    use alephgrid_server::sched::{Class, Lane};
+    use alephgrid_server::state::{Job, Work};
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("busy").await;
+    let mut a = server.ws(&wb).await;
+    a.ok("create_table_from_query", json!({ "name": "names", "sql": "SELECT * FROM (VALUES (0, 'keep'), (1, 'keep'), (2, 'other')) v(id, name)" })).await;
+    a.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT CASE WHEN i < 2 THEN i ELSE 2 END AS kind, i + 10 AS n FROM range(210000) r(i)" })).await;
+    a.ok("add_formula_column", json!({ "table": "t", "name": "who", "formula": "=XLOOKUP([@kind],names[id],names[name])", "language": "sheet" })).await;
+    let (sheet, t) = placed(&mut a).await;
+    a.ok("table_view_set", json!({ "table": "t", "sort": [], "filters": [{ "column": "who", "op": "eq", "value": "keep" }], "base_view_rev": t["view_rev"] })).await;
+    a.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 5, "value": "=SUM(B2:B50)" }] })).await;
+    let area = json!({ "sheet": sheet, "range": { "row": 0, "column": 0, "rows": 10, "columns": 6 } });
+    let names = a.ok("open_view", json!({ "spec": { "table": "names" } })).await["view_id"].clone();
+    let read = |v: &Value| (v["tables"][0]["records"]["rows"].as_array().unwrap().len(), v["cells"]["rows"][0][5][0].clone());
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while read(&a.ok("area_read", area.clone()).await) != (2, json!("21")) {
+        assert!(std::time::Instant::now() < limit, "before");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let h = server.state.controller.handle(&wb).unwrap();
+    eventually("nothing runs", || h.sched.load() == 0).await;
+
+    // The edit runs between two holds of the writer, so nothing else gets it afterwards.
+    let hold = |n: u64| h.sched.submit((1 << 50, n), Lane::Write, Class::Interactive).unwrap();
+    let mut first = hold(1);
+    first.granted().await;
+    let edited = a.send("edit", json!({ "view_id": names, "edits": [{ "row": 1, "column": "name", "value": "other" }] })).await;
+    eventually("the edit waits", || h.sched.waiting().1 == 1).await;
+    let mut second = hold(2);
+    drop(first);
+    assert_eq!(a.reply(edited).await.unwrap()["ok"], true);
+    second.granted().await;
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while h.sched.waiting().1 == 0 {
+        a.ok("area_read", area.clone()).await;
+        assert!(std::time::Instant::now() < limit, "no read asked for a replacement");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    for _ in 0..40 {
+        assert_eq!(read(&a.ok("area_read", area.clone()).await), (2, json!("21")), "the rows and their total stay together");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let queued = h.sched.waiting().1;
+    // Requests over HTTP and recalculations share a queue with the replacements.
+    let spec = json!({ "table": "names" }).to_string();
+    let exported = server.request(Method::GET, &format!("/api/workbooks/{wb}/export")).query(&[("format", "csv"), ("spec", spec.as_str())]).send().await.unwrap().status().as_u16();
+    // As `recalculate_later` does it; a refusal would be stored as the reason why it failed.
+    let ticket = h.with_reader(|r| Ok(r.shared().results_queued("t"))).unwrap();
+    let job = Job { key: (0, 1 << 50), class: Class::Bulk, deadline: std::time::Instant::now() + std::time::Duration::from_secs(60) };
+    let recalculated = h.run(job, None, None, Work::Read(Box::new(move |r: &alephgrid_core::Reader| r.recalculate("t", Some(ticket))))).await;
+    let refused = recalculated.err().map(|e| e.to_string());
+    assert_eq!((queued, exported, refused), (1, 200, None), "(replacements queued, the export, why the recalculation was refused)");
+
+    drop(second);
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while read(&a.ok("area_read", area.clone()).await) != (1, json!("10")) {
+        assert!(std::time::Instant::now() < limit, "after");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    server.stop().await;
+}

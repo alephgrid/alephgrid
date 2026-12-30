@@ -3,9 +3,12 @@
 
 use std::borrow::Cow;
 
+use super::series::{civil_from_serial, serial_from_civil};
+
 use ironcalc::base::formatter::dates::{date_to_serial_number, from_excel_date};
 use ironcalc::base::formatter::format;
 use ironcalc::base::formatter::parser::{ParsePart, Parser, TextToken};
+use ironcalc::base::{cell::CellValue, UserModel};
 
 /// The number a typed time makes, and the format it is shown in: `14:30`, `2:30 pm`,
 /// `14:30:15`, and each of them after a date. Everything else is not a time. `day_first`: the
@@ -72,6 +75,49 @@ pub(crate) fn typed_time(text: &str, day_first: bool) -> Option<(f64, String)> {
     Some((value, shown))
 }
 
+/// The number that `text` makes in a cell that counts hours past 24, as `[h]:mm` does; `None` when
+/// [`typed_time`] reads it, or nothing does. The text that the cell's editor shows is the number it
+/// holds: seconds that are not shown stay, and so does the sign. The editor of a formula shows the
+/// formula, which is no time however often it is entered.
+pub(crate) fn counted_time(m: &UserModel, index: u32, row: u32, column: u32, text: &str) -> Option<f64> {
+    if text.starts_with('=') || !text.contains(':') {
+        return None;
+    }
+    let (row, column) = (row as i32 + 1, column as i32 + 1);
+    let code = m.get_cell_style(index, row, column).ok()?.num_fmt;
+    if !counts_hours(&code) {
+        return None;
+    }
+    if let Ok(CellValue::Number(n)) = m.get_model().get_cell_value_by_index(index, row, column) {
+        if m.get_cell_content(index, row, column).is_ok_and(|shown| shown == text) {
+            return Some(n);
+        }
+    }
+    counted_in(text, &code)
+}
+
+/// Whether a number format counts hours past 24.
+fn counts_hours(code: &str) -> bool {
+    let mut parser = Parser::new(code);
+    parser.parse();
+    matches!(parser.parts.first(), Some(ParsePart::Date(format)) if format.tokens.iter().any(|t| matches!(t, TextToken::ElapsedHour | TextToken::ElapsedHourPadded)))
+}
+
+/// [`counted_time`] for a cell of the number format `code`, whatever it holds.
+pub(crate) fn counted_in(text: &str, code: &str) -> Option<f64> {
+    if !text.contains(':') || !counts_hours(code) {
+        return None;
+    }
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    let digits = |p: &str, most: usize| (1..=most).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    if !(2..=3).contains(&parts.len()) || !digits(parts[0], 7) || parts[1..].iter().any(|p| p.len() != 2 || !digits(p, 2)) {
+        return None;
+    }
+    let n = |i: usize| parts.get(i).map_or(Some(0), |p| p.parse::<u32>().ok());
+    let (h, m, s) = (n(0)?, n(1)?, n(2)?);
+    (h > 23 && m < 60 && s < 60).then(|| (f64::from(h) * 3600.0 + f64::from(m * 60 + s)) / 86_400.0)
+}
+
 /// The date, or date and time, that `text` makes in a cell of the number format `code`; `None` when
 /// it makes none there.
 pub(crate) fn date_in(text: &str, code: &str) -> Option<f64> {
@@ -101,16 +147,94 @@ pub(crate) fn year_first(text: &str) -> bool {
     digits >= 4 && text[digits..].starts_with(['-', '/']) || endless(text)
 }
 
+/// `2027 01 04 14:30` or `2027\01\04`, which the database reads too, with hyphens in the day.
+/// `None` for other text.
+fn hyphens(text: &str) -> Option<String> {
+    let digits = |t: &str| t.bytes().take_while(u8::is_ascii_digit).count();
+    let year = digits(text);
+    let between = text[year..].chars().next().filter(|c| year >= 4 && matches!(c, ' ' | '\\'))?;
+    let (month, rest) = text[year + 1..].split_once(between)?;
+    let day = digits(rest);
+    ((1..=2).contains(&month.len()) && digits(month) == month.len() && (1..=2).contains(&day)).then(|| format!("{}-{month}-{rest}", &text[..year]))
+}
+
+/// The date in a filter on a Table's column, as text for the database: read as a date that is
+/// typed there ([`table_date`]), and `None` when it is none. Text that begins with the year is
+/// left to the database where the column holds days: it leaves out a time.
+pub(crate) fn filter_date(text: &str, day_first: bool, time: bool) -> Option<String> {
+    let hyphens = hyphens(text.trim());
+    if !time && (hyphens.is_some() || year_first(text)) {
+        return Some(text.to_string());
+    }
+    table_date(hyphens.as_deref().unwrap_or(text), day_first, time)
+}
+
+/// `14:30` of `14:30 GMT`: a time with a name of UTC that the database may not know. It knows
+/// `UTC` and `Z`.
+fn without_utc(time: &str) -> Option<&str> {
+    let lower = time.to_ascii_lowercase();
+    let name = ["etc/utc", "gmt", "ut"].into_iter().find(|name| lower.ends_with(name))?;
+    let clock = time[..time.len() - name.len()].trim_end();
+    (clock.contains(':') && clock.bytes().all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))).then_some(clock)
+}
+
 /// Whether `time`, which stands after a day, is its first moment: `00:00`, `00:00:00.000Z`.
 /// In another time zone it could be another day.
 fn midnight(time: &str) -> bool {
-    let clock = ["Z", "z", "+00:00", "-00:00", "+00"].iter().find_map(|zone| time.strip_suffix(zone)).unwrap_or(time).trim_end();
+    let clock = ["Z", "z", "UTC", "utc", "+00:00", "-00:00", "+00"].iter().find_map(|zone| time.strip_suffix(zone)).unwrap_or(time).trim_end();
     clock.contains(':') && clock.bytes().all(|b| matches!(b, b'0' | b':' | b'.'))
+}
+
+/// A `day` and a `time` that ends in an offset from UTC, `14:30:00.25+05:30`, as the UTC time they
+/// are, with the fraction as it was written. The offset is `+hh`, `+hhmm`, `+hh:mm` or
+/// `+hh:mm:ss`; `None` when it, the time or the day cannot be read.
+fn in_utc(day: &str, time: &str) -> Option<String> {
+    let number = |t: &str, most: usize| if (1..=most).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()) { t.parse::<i64>().ok() } else { None };
+    let (clock, zone) = time.split_at(time.rfind(['+', '-'])?);
+    let parts: Vec<&str> = match &zone[1..] {
+        z if z.len() == 4 && z.is_ascii() => vec![&z[..2], &z[2..]],
+        z => z.split(':').collect(),
+    };
+    if parts.len() > 3 || parts.iter().any(|p| p.len() != 2) {
+        return None;
+    }
+    let part = |i: usize| parts.get(i).map_or(Some(0), |p| number(p, 2));
+    let (h, m, s) = (part(0)?, part(1)?, part(2)?);
+    if h > 15 || m > 59 || s > 59 {
+        return None;
+    }
+    let offset = (h * 3600 + m * 60 + s) * if zone.starts_with('-') { -1 } else { 1 };
+
+    let (whole, fraction) = clock.trim_end().split_once('.').unwrap_or((clock.trim_end(), ""));
+    let parts: Vec<&str> = whole.split(':').collect();
+    if !(2..=3).contains(&parts.len()) || parts.len() == 2 && !fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (h, m, s) = (number(parts[0], 2)?, number(parts[1], 2)?, parts.get(2).map_or(Some(0), |p| number(p, 2))?);
+    if h > 23 || m > 59 || s > 59 {
+        return None;
+    }
+
+    let mut parts = day.split(['-', '/']);
+    let (year, month, date) = (number(parts.next()?, 6)?, number(parts.next()?, 2)? as u32, number(parts.next()?, 2)? as u32);
+    let serial = serial_from_civil(year, month, date);
+    if parts.next().is_some() || civil_from_serial(serial) != (year, month, date) {
+        return None;
+    }
+    let seconds = h * 3600 + m * 60 + s - offset;
+    let (year, month, date) = civil_from_serial(serial + seconds.div_euclid(86_400));
+    if year < 1 {
+        return None;
+    }
+    let s = seconds.rem_euclid(86_400);
+    let point = if fraction.is_empty() { "" } else { "." };
+    Some(format!("{year:04}-{month:02}-{date:02} {:02}:{:02}:{:02}{point}{fraction}", s / 3600, s / 60 % 60, s % 60))
 }
 
 /// A date typed into a Table's column, as the database reads it: `2027-04-01`, or
 /// `2027-04-01 14:30:00` where the column holds times too (`time`). It is read as in a cell of a
-/// sheet. `None` when it is no date there, or has a time that the column cannot hold.
+/// sheet. `None` when it is no date there, or has a time that the column cannot hold. A time with
+/// an offset from UTC is its UTC time.
 pub(crate) fn table_date(text: &str, day_first: bool, time: bool) -> Option<String> {
     if endless(text) {
         return Some(text.to_string());
@@ -119,13 +243,21 @@ pub(crate) fn table_date(text: &str, day_first: bool, time: bool) -> Option<Stri
     let mut read = Cow::Borrowed(text);
     let year = year_first(text);
     if year {
-        let (day, after) = text.split_once([' ', 'T', 't']).unwrap_or((text, ""));
-        let (after, lower) = (after.trim(), after.trim().to_ascii_lowercase());
+        let (day, after) = text.split_once(|c: char| c.is_whitespace() || matches!(c, 'T' | 't')).unwrap_or((text, ""));
+        let (mut text, mut after) = (Cow::Borrowed(text), after.trim());
+        if let Some(clock) = without_utc(after) {
+            (text, after) = (Cow::Owned(format!("{day} {clock}")), clock);
+        }
+        let lower = after.to_ascii_lowercase();
         // The database reads a zone and `(BC)`. It would leave out other words, such as `pm`.
         let rest = lower.replacen("(bc)", "", 1);
         let rest = rest.strip_suffix("utc").or(rest.strip_suffix('z')).unwrap_or(&rest);
         if after.is_empty() || lower == "(bc)" || time && !rest.contains(char::is_alphabetic) {
-            return Some(text.to_string());
+            // The database would leave out the offset. One of zero changes nothing.
+            return match after.rfind(['+', '-']) {
+                Some(i) if after[i..].contains(|c| matches!(c, '1'..='9')) => in_utc(day, after),
+                _ => Some(text.to_string()),
+            };
         }
         // The database would leave out what stands after a day: `2027-01-04 14:30`.
         if !time && midnight(after) {
@@ -305,6 +437,41 @@ mod tests {
         assert_eq!(at("12:00am"), Some((0, "h:mm AM/PM".into())));
         assert_eq!(at("2026-12-24 14:30").map(|x| x.1), Some("yyyy-mm-dd hh:mm".into()));
         for text in ["24:00", "14:60", "13:00 pm", "1:2", "3:1 mix", "a 14:30", "7 14:30", "'14:30", "14:30h", "A1:B2", "=A1:B2", "12:30:15:10", "http://x", ":30", "14:"] {
+            assert_eq!(at(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_time_with_an_offset_is_its_utc_time() {
+        let at = |t: &str| table_date(t, false, true);
+        for (text, want) in [
+            ("2027-01-04T14:30:00.250+05:30", "2027-01-04 09:00:00.250"),
+            ("2027/1/4 14:30+0530", "2027-01-04 09:00:00"),
+            ("2027-01-04 14:30:00 -05", "2027-01-04 19:30:00"),
+            ("2027-12-31T23:00:00-05:00", "2028-01-01 04:00:00"),
+            ("2028-03-01T00:15:00+00:30", "2028-02-29 23:45:00"),
+            ("1900-01-01 00:00:00+05:53:28", "1899-12-31 18:06:32"),
+            // An offset of zero stays as it was written.
+            ("2027-01-04T14:30:00+00:00", "2027-01-04T14:30:00+00:00"),
+            ("2027-01-04T14:30:00Z", "2027-01-04T14:30:00Z"),
+            // Any space may stand before the time.
+            ("2027-01-04\t14:30:00+05:30", "2027-01-04 09:00:00"),
+            ("2027-01-04\n14:30:00+05:30", "2027-01-04 09:00:00"),
+            ("2027-01-04 \t 14:30:00+05:30", "2027-01-04 09:00:00"),
+            // Other names of UTC.
+            ("2027-01-04 14:30:00 GMT", "2027-01-04 14:30:00"),
+            ("2027-01-04T14:30:00.25gmt", "2027-01-04 14:30:00.25"),
+            ("2027-01-04 14:30 ut", "2027-01-04 14:30"),
+            ("2027-01-04 14:30:00 Etc/UTC", "2027-01-04 14:30:00"),
+        ] {
+            assert_eq!(at(text).as_deref(), Some(want), "{text}");
+        }
+        for text in [
+            "2027-01-04T14:30:00+5", "2027-01-04T14:30:00+99:00", "2027-01-04T14:30:00+05:60", "2027-01-04T14:30:00+05:30Z", "2027-01-04T14:30:00+05:30 UTC",
+            "2027-01-04 +05:30", "2027-01-04 14:30.5+05:30", "2027-01-04 25:00+05:30", "2027-02-30T14:30:00+05:30", "0001-01-01T00:00:00+05:30",
+            "0044-03-15 (BC) 14:30:00+05:30", "2027-01-04T14:30:00+05:30 (BC)",
+            "2027-01-04T14:30:00+05:30 GMT", "2027-01-04 14:30:00 Etc/GMT+5", "2027-01-04 14:30:00 Asia/Kolkata",
+        ] {
             assert_eq!(at(text), None, "{text}");
         }
     }

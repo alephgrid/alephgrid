@@ -16,6 +16,8 @@ path = "src/main.rs"
 [features]
 # More than one usable realm (EA.8): a paid module (decision 0001 Q7).
 realms = []
+# Prints every statement of the engine, for tools/bench. Never in a release.
+sql-profile = ["alephgrid-core/sql-profile"]
 
 [dependencies]
 anyhow.workspace = true
