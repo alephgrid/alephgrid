@@ -321,6 +321,8 @@ async fn issue_290_calculate_works_wrong_totals_in_the_file_out_from_the_rows() 
     let right = ["1284.56", "1250.56", "1284.56"];
     let server = TestServer::start(dir.path()).await;
     let mut ws = server.ws(&wb).await;
+    let block = ws.ok("sheet_fetch", cells.clone()).await;
+    assert_eq!((shown(&block), block["stale"].is_null()), (["1285", "1251", "1285"].map(String::from).to_vec(), true), "opening does not repair them");
     ws.ok("calculate", json!({})).await;
     let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -340,6 +342,59 @@ async fn issue_290_calculate_works_wrong_totals_in_the_file_out_from_the_rows() 
     let mut ws = server.ws(&wb).await;
     let block = ws.ok("sheet_fetch", cells).await;
     assert_eq!((shown(&block), block["stale"].is_null()), (right.map(String::from).to_vec(), true), "after a restart");
+    ws.close().await;
+    server.stop().await;
+}
+
+/// The command again and again, with every result put off as for a large Table: each time it is
+/// taken, and the total arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_290_the_calculate_command_can_be_used_again_and_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("again").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT * FROM (VALUES (1.0::DOUBLE), (2.0)) v(amount)" })).await;
+    let (sheet, _) = placed(&mut ws).await;
+    ws.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 6, "value": "=SUM(t[amount])" }] })).await;
+    server.state.controller.handle(&wb).unwrap().with_engine(|wb| { wb.put_off_results(Some(0)); Ok(()) }).unwrap();
+    let cell = json!({ "sheet": sheet, "row_start": 0, "row_count": 1, "column_start": 6, "column_count": 1 });
+    for time in 1..=4 {
+        if let Err(e) = ws.call("calculate", json!({})).await {
+            panic!("calculate number {time} was refused: {e}");
+        }
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let block = ws.ok("sheet_fetch", cell.clone()).await;
+            if block["stale"].is_null() {
+                assert_eq!(block["rows"][0][0][0], "3", "time {time}");
+                break;
+            }
+            assert!(std::time::Instant::now() < limit, "still waiting: {block}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    ws.close().await;
+    server.stop().await;
+}
+
+/// Calculate now, then an ordinary edit, then Undo: the edit is taken back.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_290_an_edit_right_after_the_calculate_command_can_be_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("undo").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("sheet_create", json!({ "name": "Plain" })).await;
+    let set = |value: &str| json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 0, "value": value }] });
+    ws.ok("sheet_set", set("1")).await;
+    ws.ok("calculate", json!({})).await;
+    ws.ok("sheet_set", set("2")).await;
+    if let Err(e) = ws.call("step_undo", json!({})).await {
+        panic!("the edit after calculate cannot be undone: {e}");
+    }
+    let block = ws.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 1, "column_count": 1 })).await;
+    assert_eq!(block["rows"][0][0][0], "1");
     ws.close().await;
     server.stop().await;
 }

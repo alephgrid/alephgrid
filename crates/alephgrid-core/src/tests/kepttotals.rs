@@ -2593,3 +2593,236 @@ fn issue_290_by_hand_what_reads_a_corrected_total_follows_at_once() {
         assert_eq!(b.t.wb.sheets().calculation(), state);
     }
 }
+
+// ------------------------------------------------------- #290: Calculate now as the server does it
+//
+// The server runs each command inside a change named after it (`op_name` of its `ws.rs`), so
+// `Workbook::calculate` is part of a change with this name, and not one of its own.
+
+/// What the server calls the change of Calculate now.
+const CALCULATE_NOW: &str = "calculate";
+const ADA: &str = "user:ada";
+
+/// Run a change by Ada the way the server does.
+fn by_ada(t: &mut TempWb, op: &str, f: impl FnOnce(&mut Workbook) -> anyhow::Result<()>) -> anyhow::Result<u64> {
+    let m = crate::Mutation { id: None, op, actor: Some(ADA), summary: op.into() };
+    Ok(t.wb.with_role("owner", |wb| wb.mutate(m, None, |wb| wb.guarding_sources(f).map(|_| Value::Null)))?.revision)
+}
+
+/// Calculate now, or Calculate sheet, by the server. Gives the revision the server is told.
+fn server_calculates(t: &mut TempWb, sheet: Option<u32>) -> anyhow::Result<u64> {
+    by_ada(t, CALCULATE_NOW, |wb| wb.calculate(sheet).map(|_| ()))
+}
+
+fn ada_sets(b: &mut Book, record: i64, column: &str, value: &str) {
+    let one = CellEdit { row: 0, column: column.into(), value: Some(value.into()), record: Some(record), base: None };
+    let whole = b.whole;
+    by_ada(&mut b.t, "edit", |wb| wb.edit(whole, &[one]).map(|_| ())).unwrap();
+}
+
+fn ada_undoes(b: &mut Book) -> anyhow::Result<()> {
+    by_ada(&mut b.t, "step_undo", |wb| {
+        let done = wb.undo_step(None, false)?;
+        anyhow::ensure!(done.is_some(), "there was nothing to undo");
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// The revision, how many lines the history has, and how many steps the undo log.
+fn recorded(t: &TempWb) -> (u64, usize, usize) {
+    (t.wb.revision().unwrap(), t.wb.history(0, 10_000).unwrap().len(), t.wb.steps(10_000).unwrap().steps.len())
+}
+
+/// Calculate now, and again once the results are there: nothing goes round in a circle.
+#[test]
+fn issue_290_calculate_now_can_be_used_again_and_again() {
+    let all = ["=SUM(sales[amount])", "=MAX(sales[amount])", "=SUM(B2:B50)"];
+    let mut failed = Vec::new();
+    for (count, times) in [(1, 4), (3, 6)] {
+        let mut b = Book::new(ROWS);
+        b.enter(&all[..count]);
+        b.t.wb.put_off_results(Some(0));
+        for time in 1..=times {
+            if let Err(e) = server_calculates(&mut b.t, None) {
+                failed.push(format!("formulas {count}, Calculate now number {time}: {e:#}"));
+                break;
+            }
+            right_or_waiting(&mut b.t, b.sheet, COLUMN, &[522.0, 300.0, 522.0][..count], &format!("formulas {count}, time {time}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Results are read after Calculate now, and an edit commits before they are stored: they are of
+/// the rows before it. The largest amount cannot be moved by the edit, so its cell waits for a
+/// result of the new rows.
+#[test]
+fn issue_290_an_edit_after_calculate_now_is_in_the_largest_amount() {
+    let mut b = Book::new(ROWS);
+    b.enter(&["=MAX(sales[amount])"]);
+    b.t.wb.put_off_results(Some(0));
+    server_calculates(&mut b.t, None).unwrap();
+    assert_eq!(b.t.wb.waiting_cells(), 1, "Calculate now put the result off");
+    let read = b.t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+    change(&mut b, 0, "amount", "900");
+    b.t.wb.store_results(read).unwrap();
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[900.0], "a result of the rows before the edit was stored");
+}
+
+/// The same for a sum. The sum of a looked-up column is never moved by an edit. A plain one is,
+/// once it is kept in memory; an edit that commits while the rows are still being added up finds
+/// none there. Taking it out after the read stands for that.
+#[test]
+fn issue_290_an_edit_after_calculate_now_is_in_the_sum() {
+    let (mut t, s) = three_tables(&["=SUM(orders[ctotal])"], None);
+    t.wb.put_off_results(Some(0));
+    server_calculates(&mut t, None).unwrap();
+    let read = t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+    set_in(&mut t, "orders", 2, "amount", "40");
+    t.wb.store_results(read).unwrap();
+    let looked_up = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| right_or_waiting(&mut t, s, 12, &[344.0], "the looked-up column")));
+
+    let mut b = Book::new(ROWS);
+    b.enter(&["=SUM(sales[amount])"]);
+    b.t.wb.put_off_results(Some(0));
+    server_calculates(&mut b.t, None).unwrap();
+    let read = b.t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+    *b.t.wb.shared().routed.lock().unwrap() = Default::default();
+    change(&mut b, 0, "amount", "900");
+    b.t.wb.store_results(read).unwrap();
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1412.0], "a sum read before the edit was stored");
+    assert!(looked_up.is_ok(), "the sum of the looked-up column is of the rows before the edit, and does not wait");
+}
+
+/// Edit, Calculate now, Undo: the edit goes. Within the change and put off.
+#[test]
+fn issue_290_undo_after_the_servers_calculate_now_takes_the_edit_back() {
+    for put_off in [None, Some(0)] {
+        let mut b = Book::new(ROWS);
+        b.enter(&["=SUM(sales[amount])"]);
+        b.t.wb.put_off_results(put_off);
+        ada_sets(&mut b, 0, "amount", "900");
+        settle(&mut b.t);
+        for _ in 0..2 {
+            server_calculates(&mut b.t, None).unwrap();
+            settle(&mut b.t);
+        }
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1412.0], "edited");
+        ada_undoes(&mut b).unwrap();
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[522.0], &format!("undone, put off {put_off:?}"));
+    }
+}
+
+/// Calculate now, edit, Undo: the edit goes too, though it is the change right after.
+#[test]
+fn issue_290_an_edit_right_after_the_servers_calculate_now_can_be_undone() {
+    let mut b = Book::new(ROWS);
+    b.enter(&["=SUM(sales[amount])"]);
+    server_calculates(&mut b.t, None).unwrap();
+    ada_sets(&mut b, 0, "amount", "900");
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1412.0], "edited");
+    if let Err(e) = ada_undoes(&mut b) {
+        panic!("the edit after Calculate now cannot be undone: {e:#}");
+    }
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[522.0], "undone");
+}
+
+/// Where nothing is wrong, the server's Calculate now leaves the stored values. Storing what was
+/// put off is the engine's own work: no revision, no line of history, no step, and it goes on
+/// counting towards a circle that nothing else can see.
+#[test]
+fn issue_290_storing_results_after_calculate_now_records_nothing() {
+    let mut b = Book::with_formulas(ROWS);
+    b.show(kind("b"));
+    b.t.wb.put_off_results(Some(0));
+    let had = results_saved(&b.t);
+    server_calculates(&mut b.t, None).unwrap();
+    assert_eq!(b.t.wb.waiting_cells(), FORMULAS.len());
+    assert_eq!(results_saved(&b.t), had, "the earlier numbers stay while the cells wait");
+    let (before, chained) = (recorded(&b.t), b.t.wb.chained);
+    let read = b.t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+    b.t.wb.store_results(read).unwrap();
+    assert_eq!(b.t.wb.waiting_cells(), 0);
+    assert_eq!(recorded(&b.t), before, "revision, lines of history, steps");
+    assert_eq!(b.t.wb.chained, chained + 1);
+    assert_eq!(results_saved(&b.t), had);
+    b.check("nothing was wrong");
+}
+
+/// A Table on a locked sheet has a column that reads a total. Nobody changes the locked sheet by
+/// calculating, so Calculate now is not refused.
+#[test]
+fn issue_290_the_servers_calculate_now_is_not_refused_for_a_locked_sheet() {
+    let mut b = Book::new(ROWS);
+    b.enter(&["=SUM(sales[amount])"]);
+    b.t.wb.create_table_from_query("rates", "SELECT * FROM (VALUES (1), (2)) v(x)").unwrap();
+    let home = b.t.wb.sheets().name_of(b.sheet).unwrap();
+    b.t.wb.add_formula_column_as("rates", "y", &format!("=[@x]*'{home}'!I1"), FormulaLanguage::Sheet).unwrap();
+    let locked = b.t.wb.sheet_table("rates").unwrap().unwrap().sheet;
+    assert_ne!(locked, b.sheet);
+    b.t.wb.set_sheet_locks(locked, serde_json::from_value(json!({ "sheet": true })).unwrap()).unwrap();
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    if let Err(e) = server_calculates(&mut b.t, None) {
+        panic!("Calculate now was refused: {e:#}");
+    }
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1522.0], "the total");
+    assert_eq!(scalar(&b.t.wb, "SELECT sum(y) FROM rates").as_f64(), Some(4566.0));
+}
+
+/// The workbook is closed while cells wait after Calculate now: the file has the earlier number
+/// and says that it waits.
+#[test]
+fn issue_290_a_workbook_closed_before_the_results_arrive_goes_on_when_opened() {
+    let mut b = Book::new(ROWS);
+    b.enter(&["=SUM(sales[amount])", "=MAX(sales[amount])"]);
+    for row in 0..2 {
+        save_wrong(&mut b.t, COLUMN, row, 1285.0);
+    }
+    b.t.wb.put_off_results(Some(0));
+    server_calculates(&mut b.t, None).unwrap();
+    let waits = [(Some(1285.0), true); 2];
+    assert_eq!(numbers_shown(&b.t, b.sheet, COLUMN, 2), waits, "after Calculate now");
+    b.rebuild(Rebuilt::Opened);
+    assert_eq!(numbers_shown(&b.t, b.sheet, COLUMN, 2), waits, "opened");
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[522.0, 300.0], "worked out");
+    b.rebuild(Rebuilt::Opened);
+    assert_eq!(numbers_shown(&b.t, b.sheet, COLUMN, 2), [(Some(522.0), false), (Some(300.0), false)], "opened again");
+}
+
+/// One formula reads two Tables: it is put right whichever of them its total is wrong about.
+#[test]
+fn issue_290_calculate_now_reads_both_tables_of_a_formula() {
+    for put_off in [None, Some(0)] {
+        let mut b = Book::new(ROWS);
+        b.t.wb.create_table_from_query("rates", "SELECT * FROM (VALUES (1.0::DOUBLE), (2.0)) v(x)").unwrap();
+        b.enter(&["=SUM(sales[amount])+SUM(rates[x])"]);
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[525.0], "entered");
+        b.t.wb.put_off_results(put_off);
+        for (sql, want) in [("UPDATE main.rates SET x = 12 WHERE x = 2", 535.0), ("UPDATE main.sales SET amount = 1300 WHERE amount = 300", 1535.0)] {
+            behind_the_totals(&b.t, sql);
+            server_calculates(&mut b.t, None).unwrap();
+            right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], &format!("{sql}, put off {put_off:?}"));
+        }
+    }
+}
+
+/// Calculate sheet for a sheet that is not there is refused, and leaves nothing for a later
+/// change: that one neither fails nor calculates.
+#[test]
+fn issue_290_calculate_sheet_of_a_missing_sheet_leaves_nothing_behind() {
+    let mut b = Book::new(ROWS);
+    b.enter(&["=SUM(sales[amount])"]);
+    save_wrong(&mut b.t, COLUMN, 0, 1285.0);
+    let before = recorded(&b.t);
+    for direct in [true, false] {
+        let done = if direct { b.t.wb.calculate(Some(99)).map(|_| 0) } else { server_calculates(&mut b.t, Some(99)) };
+        assert!(done.is_err(), "there is no such sheet");
+        assert_eq!(recorded(&b.t), before);
+        assert_eq!(numbers_shown(&b.t, b.sheet, COLUMN, 1), [(Some(1285.0), false)]);
+    }
+    b.other_change();
+    assert_eq!(numbers_shown(&b.t, b.sheet, COLUMN, 1), [(Some(1285.0), false)], "another change calculates nothing");
+    server_calculates(&mut b.t, None).unwrap();
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[522.0], "and Calculate now works");
+}
