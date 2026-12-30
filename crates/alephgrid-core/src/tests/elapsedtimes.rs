@@ -341,3 +341,182 @@ fn a_dragged_time_over_24_hours_goes_on_by_days() {
     let shown = |row: i32| wb.sheets().model().unwrap().get_formatted_cell_value(0, row, 1).unwrap();
     assert_eq!([1, 2, 3].map(shown), ["26:24", "50:24", "74:24"]);
 }
+
+// A time that is edited in a cell which does not show all that it holds (#300).
+//
+// Two fixes are right: the editor opens with all that the cell holds (as it does today for
+// `d/m/yy` with a time), or it opens with what the cell shows and the rest is kept. So these tests
+// change the time inside the text that the editor opens with, whatever stands around it.
+
+/// 4 January 2027.
+const FOURTH: f64 = 46_391.0;
+
+fn clock(h: u32, m: u32, s: u32) -> f64 {
+    f64::from(h * 3600 + m * 60 + s) / 86_400.0
+}
+
+/// A1 holds `value` in this format. Its editor is opened, the first of `changes` whose old time
+/// stands there is made, and the text is entered over what was read, as the web client does.
+fn edited(code: &str, value: f64, changes: &[(&str, &str)]) -> Workbook {
+    let mut wb = sheet(code, &value.to_string());
+    let text = opens(&wb);
+    let (from, to) = changes.iter().find(|(from, _)| text.contains(from)).unwrap_or_else(|| panic!("{code}: the editor shows {text:?}, without the time"));
+    let input = SheetInput { base: Some(text.clone()), ..sheet_input(0, 0, &text.replacen(from, to, 1)) };
+    wb.set_sheet_cells(0, &[input]).unwrap();
+    assert_eq!(wb.sheets().number_format(0, 0, 0).unwrap(), code, "the format stays");
+    wb
+}
+
+/// What is wrong with the number in A1, or with the sum over it.
+fn unlike(wb: &Workbook, code: &str, wanted: f64) -> Option<String> {
+    let (held, sum) = (number(wb, 0), number(wb, 1));
+    (!same(held, wanted) || !same(sum, wanted + 1.0)).then(|| format!("{code}: holds {held:?} and the sum is {sum:?}, wanted {wanted}"))
+}
+
+#[test]
+fn issue_300_an_edited_time_keeps_the_date_and_the_seconds_that_are_not_shown() {
+    let wrong: Vec<String> = ["hh:mm", "h:mm", "h:mm AM/PM", "hh:mm:ss"]
+        .into_iter()
+        .filter_map(|code| unlike(&edited(code, FOURTH + clock(9, 15, 42), &[("09:15", "10:15"), ("9:15", "10:15")]), code, FOURTH + clock(10, 15, 42)))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn issue_300_a_date_shown_as_a_time_is_the_same_after_enter() {
+    for code in ["hh:mm", "h:mm AM/PM", "hh:mm:ss"] {
+        opened_and_entered(code, FOURTH + clock(9, 15, 42));
+    }
+}
+
+/// 26:24:15 shows as `02:24`. An editor that opens with the plain number hides nothing either.
+#[test]
+fn issue_300_an_edited_time_over_24_hours_keeps_its_day() {
+    let held = 1.0 + clock(2, 24, 15);
+    let text = opens(&sheet("hh:mm", &held.to_string()));
+    if text.parse::<f64>().is_ok() {
+        return opened_and_entered("hh:mm", held);
+    }
+    assert_eq!(unlike(&edited("hh:mm", held, &[("02:24", "02:25")]), "hh:mm", 1.0 + clock(2, 25, 15)), None);
+}
+
+#[test]
+fn issue_300_an_edited_time_without_a_date_keeps_the_seconds_that_are_not_shown() {
+    assert_eq!(unlike(&edited("hh:mm", clock(9, 15, 42), &[("09:15", "10:15")]), "hh:mm", clock(10, 15, 42)), None);
+}
+
+/// Seconds that a person writes are the ones that count. The date is still there.
+#[test]
+fn issue_300_seconds_written_in_the_editor_replace_the_ones_not_shown() {
+    let wb = edited("hh:mm", FOURTH + clock(9, 15, 42), &[("09:15:42", "09:15:30"), ("09:15", "09:15:30")]);
+    assert_eq!(unlike(&wb, "hh:mm", FOURTH + clock(9, 15, 30)), None);
+}
+
+/// A rule reads the number that the cell will hold, and not the time alone.
+#[test]
+fn issue_300_a_rule_sees_the_date_of_an_edited_time() {
+    let mut wb = sheet("hh:mm", &(FOURTH + clock(9, 15, 42)).to_string());
+    let area = CellArea { row: 0, column: 0, rows: 1, columns: 1 };
+    let rule = serde_json::from_value(serde_json::json!({ "area": area, "kind": "number", "min": 46_000.0 })).unwrap();
+    wb.set_sheet_rules(0, SheetRules { colors: vec![], validations: vec![rule] }).unwrap();
+    let text = opens(&wb).replacen("09:15", "10:15", 1);
+    let answer = wb.check_sheet_inputs(0, &[sheet_input(0, 0, &text)]).map_err(|e| e.to_string());
+    assert_eq!(answer, Ok(()), "{text}");
+}
+
+/// The same place in the code as #300: the editor opens with what the cell shows, and nothing asks
+/// whether the cell reads that back.
+#[test]
+fn issue_297_a_time_with_a_word_in_its_format_is_the_same_after_enter() {
+    opened_and_entered("h\"h \"mm", clock(14, 25, 0));
+}
+
+// Right today, and has to stay.
+
+#[test]
+fn a_cell_that_holds_only_a_time_gets_no_date_when_it_is_edited() {
+    for (code, text) in [("hh:mm", "09:15"), ("[h]:mm", "9:15")] {
+        assert_eq!(opens(&sheet(code, &clock(9, 15, 0).to_string())), text, "{code}");
+        assert_eq!(unlike(&edited(code, clock(9, 15, 0), &[("9:15", "8:45")]), code, clock(8, 45, 0)), None);
+    }
+}
+
+#[test]
+fn a_whole_date_and_time_typed_over_a_shown_time_replaces_all_of_it() {
+    let mut wb = sheet("hh:mm", &(FOURTH + clock(9, 15, 42)).to_string());
+    type_in(&mut wb, "2027-02-01 08:00");
+    assert_eq!(unlike(&wb, "hh:mm", FOURTH + 28.0 + clock(8, 0, 0)), None);
+    assert_eq!(shows(&wb), "08:00");
+}
+
+#[test]
+fn an_edited_time_keeps_what_a_format_with_a_day_does_not_show() {
+    for code in ["dd/mm/yyyy", "yyyy-mm-dd hh:mm"] {
+        assert_eq!(unlike(&edited(code, FOURTH + clock(9, 15, 42), &[("09:15", "10:15")]), code, FOURTH + clock(10, 15, 42)), None);
+    }
+}
+
+// Beside the report.
+
+#[test]
+fn the_editor_shows_all_of_a_time_that_its_cell_cannot_read_back() {
+    let quarter = clock(9, 15, 42);
+    let wrong: Vec<_> = [
+        ("hh:mm", FOURTH + quarter, "2027-01-04 09:15:42"),
+        ("hh:mm", FOURTH, "2027-01-04 00:00"),
+        ("hh:mm", quarter, "09:15:42"),
+        ("h:mm AM/PM", clock(21, 15, 0), "9:15 PM"),
+        ("h:mm AM/PM", clock(21, 15, 42), "21:15:42"),
+        // Without an hour before it, the engine takes `mm` for the month.
+        ("mm:ss", FOURTH + quarter, "2027-01-04 09:15:42"),
+        // The cell shows `9:5`, which is no time when it is typed.
+        ("h:m", clock(9, 5, 0), "09:05"),
+        ("d/m/yy h:m", FOURTH + clock(9, 5, 0), "2027-01-04 09:05"),
+        ("\"at \"hh:mm", quarter, "09:15:42"),
+        ("hh:mm", 1.0 + clock(2, 24, 15), "1899-12-31 02:24:15"),
+        ("hh:mm", -0.0625, "-0.0625"),
+        ("[h]\"h \"mm", 1.1, "26:24"),
+        ("[h]\"h \"mm", 1.0 + clock(2, 24, 15), "26:24:15"),
+        ("[h]\"h \"mm", clock(9, 15, 0), "09:15"),
+        ("[h]:mm", -1.1, "-27:36"),
+    ]
+    .into_iter()
+    .filter_map(|(code, held, wanted)| {
+        let text = opens(&sheet(code, &held.to_string()));
+        opened_and_entered(code, held);
+        // How `[h]:mm` writes a negative time is not what is asked here.
+        (text != wanted && !(code == "[h]:mm" && held < 0.0)).then(|| format!("{code} {held}: {text:?}, wanted {wanted:?}"))
+    })
+    .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The time now has parts of a second, which no editor shows.
+#[test]
+fn parts_of_a_second_stay_when_the_text_of_the_editor_is_entered_unchanged() {
+    for code in ["hh:mm", "hh:mm:ss", "yyyy-mm-dd hh:mm", "d/m/yy", "[h]:mm"] {
+        for held in [FOURTH + 0.385_763_123_456, 0.385_763_123_456] {
+            let mut wb = sheet(code, &held.to_string());
+            let (before, text) = (number(&wb, 0), opens(&wb));
+            type_in(&mut wb, &text);
+            assert_eq!(number(&wb, 0), before, "{code}: {text}");
+        }
+    }
+}
+
+#[test]
+fn replacing_in_the_editor_text_of_a_time_gives_a_time() {
+    use crate::sheets::SheetSearch;
+    for (held, search, with, wanted) in [
+        (clock(9, 15, 42), "09:", "10:", clock(10, 15, 42)),
+        (clock(9, 15, 42), "09:", "x:", clock(9, 15, 42)),
+        (FOURTH + clock(9, 15, 42), "09:", "10:", FOURTH + clock(10, 15, 42)),
+        // Without its date it would be another moment.
+        (FOURTH + clock(9, 15, 42), "2027-01-04 ", "", FOURTH + clock(9, 15, 42)),
+    ] {
+        let mut wb = sheet("hh:mm", &held.to_string());
+        let find = SheetSearch { text: search.into(), formulas: true, ..Default::default() };
+        wb.with_sheets(|s| s.replace_within(0, &find, with, Some(CellArea { row: 0, column: 0, rows: 1, columns: 1 }))).unwrap();
+        assert!(same(number(&wb, 0), wanted), "{held}: {search:?} to {with:?} gives {:?}", number(&wb, 0));
+    }
+}
