@@ -225,8 +225,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   always right. Only formats with one of these in brackets are corrected: `[h]`, `[m]` or `[s]`. Plain
   `h:mm` still shows a time below zero wrongly, as `-3:30`.
 - **Undo takes a number format away again** (#149). After Undo of a typed `15%`, of a date, of *Split text to
-  columns* or of a fill, the empty cell kept the format, and a `7` typed there showed as `700%`. The cell is
-  now as it was before, with the format of its row or column if that has one. Cells that kept such a format
+  columns* or of a filled formula, the empty cell kept the format, and a `7` typed there showed as `700%`. The
+  cell is now as it was before, with the format of its row or column if that has one. Cells that kept such a format
   from an earlier Undo keep it until you clear it. One kind of change made before the upgrade still
   does not go back fully: `15%`, or another input that brings a format, typed over a cell that a formula
   fills and that has a format of its own. Undo leaves the new format there, and Undo of the change that gave
