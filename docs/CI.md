@@ -311,11 +311,21 @@ In the repository:
 * `tools/ci.sh release vX.Y.Z` releases only if the tag on GitHub names the same commit as
   the tag in your checkout, and that commit is on `main`. The `release-check` job checks the
   second part again, for a release started another way.
-* A release restores no cache that a branch's job can have written: npm packages and crates come
-  from the registries, checked against the lock files. Its test jobs share a cargo cache under the
-  pipeline's own id. The jobs that make the published files use no cache, with one exception:
-  `release-windows` takes the compiled DuckDB from a cache of its own pipeline, and only if its
-  SHA-256 is the one that `release-windows-duckdb` put in the workspace.
+* A release restores none of the caches that runs share: npm packages and crates come from the
+  registries, checked against the lock files. The jobs that make the published files restore no cache
+  at all. A name with the pipeline's id would not be enough: any branch's job can save a cache under
+  that name with something added, CircleCI takes it too, and unpacks all of it before a step can
+  check it. Only the test jobs of a release share cargo caches named by the pipeline's id. They make
+  nothing that is published.
+* `release-windows` gets the compiled DuckDB from `release-windows-duckdb` through the workspace, and
+  unpacks it only if its SHA-256 matches. The later jobs of the workflow download that file too and do
+  not use it. Only `tools/ci.sh windows-release` lets `release-windows-duckdb` start from a cache that
+  other runs share. That saves time, and it publishes nothing.
+* `rustup-init.exe` for the Windows jobs is downloaded at a pinned version and started only if its
+  SHA-256 matches. Version and hash are `rustup_version=` and `rustup_sha256=` in the command
+  `windows-setup`; while one is empty, every Windows job stops. The hash is in
+  `https://static.rust-lang.org/rustup/archive/<version>/x86_64-pc-windows-msvc/rustup-init.exe.sha256`.
+  Update both together.
 * Node for the Windows jobs is unpacked only if its SHA-256 matches. Version and hash stand in the
   command `windows-setup`; the hash is the line of `node-v<version>-win-x64.zip` in
   `https://nodejs.org/dist/v<version>/SHASUMS256.txt`. Update both together.

@@ -69,8 +69,9 @@ executors:
 # Caches. A job of any branch can write a cache under any key, so a release takes nothing from the
 # shared ones: its npm packages and crates come from the registries, checked against the lock
 # files. Its test jobs share a cargo cache of their own pipeline. The jobs that make what is
-# published (release-*) restore no shared cache. release-windows takes DuckDB from a cache of its
-# own pipeline, and unpacks it only if it has the checksum that came through the workspace.
+# published (web and release-*) restore no cache at all, not even one named by the pipeline: a key
+# also matches every longer key, and a cache is unpacked before anything can check it. DuckDB for
+# the Windows program goes through the workspace, which only the jobs of the same workflow write.
 #
 # A cargo cache holds the dependencies only. Our own crates are compiled in every run, so their
 # artifacts would only make the cache slower to fetch. Clippy has a cache of its own: it keeps
@@ -192,7 +193,15 @@ commands:
           command: |
             echo "deadline=$(( $(date +%s) + << parameters.minutes >> * 60 ))" > ~/ci-env
             echo 'left() { local s=$(( deadline - $(date +%s) )); echo $(( s > 1 ? s : 1 )); }' >> ~/ci-env
-            curl -fsSL -o ~/rustup-init.exe https://win.rustup.rs/x86_64
+            # TO FILL IN, both together: a rustup version (1.28.0 or later), and the hash that stands in
+            # https://static.rust-lang.org/rustup/archive/<version>/x86_64-pc-windows-msvc/rustup-init.exe.sha256
+            # Every Windows job stops here until both are set.
+            rustup_version=
+            rustup_sha256=
+            [ -n "$rustup_version" ] && [ -n "$rustup_sha256" ] || { echo "rustup is not pinned: set rustup_version and rustup_sha256 in .circleci/config.yml, windows-setup" >&2; exit 1; }
+            curl -fsSL -o ~/rustup-init.exe "https://static.rust-lang.org/rustup/archive/$rustup_version/x86_64-pc-windows-msvc/rustup-init.exe"
+            got=$(sha256sum < ~/rustup-init.exe | cut -d' ' -f1)
+            [ "$got" = "$rustup_sha256" ] || { echo "rustup-init $rustup_version has the sha256 $got, expected $rustup_sha256: not using it" >&2; exit 1; }
             ~/rustup-init.exe -y --profile minimal --default-toolchain none
             v=22.12.0
             # Version and checksum belong together: the line for win-x64.zip in the version's SHASUMS256.txt.
@@ -203,7 +212,7 @@ commands:
             unzip -q ~/node.zip -d ~
             echo "export PATH=\"$HOME/node-v$v-win-x64:$HOME/.cargo/bin:\$PATH\"" >> ~/ci-env
             source ~/ci-env
-            rustup toolchain install
+            rustup toolchain install --no-self-update   # stay with the pinned rustup
             echo complete > cache-name
             rustc -vV; node --version; python --version; nproc
 
@@ -264,10 +273,13 @@ jobs:
           condition:
             equal: [pipeline, << parameters.cache >>]
           steps:
-            # The newest one of this pipeline.
+            # The newest one of this pipeline. `cache-name` holds "complete" here.
             - restore_cache:
                 keys:
-                  - release-win-cargo-<< pipeline.id >>-
+                  - release-win-cargo-<< pipeline.id >>-{{ checksum "cache-name" }}-
+            - run:
+                name: Note that the cache was read
+                command: touch ~/cache-read
       - unless:
           condition:
             equal: [pipeline, << parameters.cache >>]
@@ -307,10 +319,15 @@ jobs:
       - when:
           condition: << parameters.compile_only >>
           steps:
-            # After a failure too, so that a re-run goes on from here.
+            # After a failure too, so that a re-run goes on from here. A job that failed before it
+            # read the cache has next to nothing to keep: that goes under a name no job looks for.
+            - run:
+                name: Name the cache
+                when: always
+                command: "[ -f ~/cache-read ] || date > cache-name"
             - save_cache:
                 when: always
-                key: release-win-cargo-<< pipeline.id >>-{{ epoch }}
+                key: release-win-cargo-<< pipeline.id >>-{{ checksum "cache-name" }}-{{ epoch }}
                 paths: *win-cache
       - unless:
           condition: << parameters.compile_only >>
@@ -843,12 +860,12 @@ jobs:
 
   # DuckDB for the Windows program. A release restores no cache, and all of the build together
   # takes more than the hour a job may last, so this job compiles DuckDB and hands it to
-  # release-windows in a cache. Not in the workspace: every later job would download it. Another
-  # branch could write a cache under the same name, so its checksum goes through the workspace,
-  # which only this pipeline can write.
+  # release-windows in the workspace. Not in a cache, although every later job that attaches the
+  # workspace now downloads the file too: a job of any branch could add files to a cache.
   release-windows-duckdb:
     parameters:
-      # Start from the DuckDB of an earlier run (tools/ci.sh windows-release). Never in a release.
+      # Start from the DuckDB of an earlier run, from a cache that any branch can write
+      # (tools/ci.sh windows-release, which publishes nothing). Never in a release.
       shared_cache:
         type: boolean
         default: false
@@ -910,13 +927,10 @@ jobs:
       - run:
           name: Its checksum, for release-windows
           command: sha256sum < windows-target.tgz | cut -d' ' -f1 | tee windows-target.sha256
-      - save_cache:
-          key: &win-duckdb release-win-duckdb-<< pipeline.id >>-{{ checksum "windows-target.sha256" }}
-          paths:
-            - windows-target.tgz
       - persist_to_workspace:
           root: .
           paths:
+            - windows-target.tgz
             - windows-target.sha256
 
   # The Windows program and its zip.
@@ -928,16 +942,14 @@ jobs:
     environment: *windows-release-env
     steps:
       - checkout
+      - windows-setup
+      # After the setup, so that the deadline counts the download. No cache in this job.
       - attach_workspace:
           at: .
-      - windows-setup
-      - restore_cache:
-          keys:
-            - *win-duckdb
       - run:
-          name: DuckDB of this pipeline, if it is the file whose checksum the workspace holds
+          name: Unpack DuckDB from release-windows-duckdb, if its checksum is right
           command: |
-            [ -f windows-target.tgz ] || { echo "no cache with DuckDB: re-run the workflow from the start" >&2; exit 1; }
+            [ -f windows-target.tgz ] && [ -s windows-target.sha256 ] || { echo "the workspace has no DuckDB: re-run the workflow from the start" >&2; exit 1; }
             got=$(sha256sum < windows-target.tgz | cut -d' ' -f1)
             [ "$got" = "$(cat windows-target.sha256)" ] || { echo "windows-target.tgz has the sha256 $got, expected $(cat windows-target.sha256): not using it" >&2; exit 1; }
             tar -xzf windows-target.tgz; rm windows-target.tgz

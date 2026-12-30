@@ -248,8 +248,9 @@ mistakes; it is read from the tag, so it does not replace the settings.
      test on each native build (start, version, embedded UI, create a workbook, import a CSV)
      and packages them with checksums;
    * builds for Windows in two jobs, because an uncached build takes longer than the hour a job may
-     last: `release-windows-duckdb` compiles DuckDB, `release-windows` the rest (measured without a
-     cache on 25 December 2026: 40 and 35 minutes);
+     last: `release-windows-duckdb` compiles DuckDB and hands it on in the workspace,
+     `release-windows` checks its SHA-256 and builds the rest (measured without a cache on
+     25 December 2026: 40 and 35 minutes);
    * on Windows, also runs every Rust suite (`windows-compile`, then `windows` on three machines).
      If `windows-compile` runs out of time, re-run the workflow from the failed job: it goes on with
      what was compiled. Another machine installs the npm package, the wheel and the zip (with
@@ -287,7 +288,7 @@ draft is replaced. Once published, a version is never replaced: release X.Y.Z+1.
 smoke tests, zip, SBOM, the artifact check, installing each package from the built files, and the
 Windows tests as a release runs them, compiled without a cache. It publishes nothing and uses no
 secrets. Run it after a change to the packaging or to the dependencies.
-Unlike a release, it keeps a cache of the compiled DuckDB for the program.
+Unlike a release, it keeps a cache of the compiled DuckDB for the program, and starts from it next time.
 
 To try that build, open the job `release-windows` in CircleCI and choose *Artifacts*. The zip is
 `windows-zip/alephgrid-VERSION-x86_64-pc-windows-msvc.zip`, and its checksum is beside it. It is there

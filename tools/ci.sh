@@ -15,7 +15,8 @@
 #   tools/ci.sh windows-release [branch]
 #                                  the Windows part of a release: release build, zip, SBOM, and
 #                                  installing the npm package, wheel and tools/install.ps1 from the
-#                                  built files; publishes nothing
+#                                  built files. Also the Windows tests, compiled without a cache
+#                                  as in a release. Publishes nothing
 #   tools/ci.sh status [number]    the workflows of a pipeline (default: the latest)
 #   tools/ci.sh release vX.Y.Z     build, test and package a release from tag vX.Y.Z (pushed);
 #                                  publishes only after approval in CircleCI (docs/RELEASING.md).
@@ -191,7 +192,7 @@ case "${1:-}" in
     app_url "$number"
     ;;
   *)
-    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
