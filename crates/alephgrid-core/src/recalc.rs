@@ -205,9 +205,7 @@ impl Workbook {
         let before = self.revision()?;
         let m = Mutation { id: None, op: OP, actor: None, summary: "Calculated formulas over Tables".into() };
         self.storing = true;
-        let done = self.run_mutation(&m, None, f, |_| None);
-        self.storing = false;
-        let (revision, cells) = done?;
+        let (revision, cells) = self.run_mutation(&m, None, f, |_| None)?;
         Ok(StoredCells { cells: cells || self.derived_sheets, revision: (revision > before).then_some(revision), waiting: self.waiting.len() })
     }
 

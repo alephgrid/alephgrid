@@ -447,6 +447,8 @@ impl Workbook {
         f: impl FnOnce(&mut Self) -> Result<T>,
         encode: impl FnOnce(&T) -> Option<String>,
     ) -> Result<(u64, T)> {
+        // Taken, so that it is never left set for the next change, not even by a panic.
+        let calculating = std::mem::take(&mut self.storing);
         if self.txn_depth > 0 {
             bail!("a change is already in progress on this connection");
         }
@@ -466,7 +468,6 @@ impl Workbook {
         self.carried = Default::default();
         self.note_routes()?;
         self.revisions_before = storage::data_revisions(&self.conn)?;
-        let calculating = self.storing;
         let marking = m.op == crate::recalc::MARK;
         self.chained = match calculating {
             // New rows for a grid are nobody's result, and can come as often as there are Tables.

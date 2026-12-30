@@ -80,7 +80,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   filter is cleared, or changed to another one and back. Opening the file again, waiting, changing another
   column or a plain cell and setting the same filter again do not put it right.
 - **Calculate now works formulas over Tables out again from the rows** (#290). So it puts a wrong total right.
-- An edit made right after *Calculate now* can be undone. Undo refused it before (#290).
+  Each *Calculate now* is one revision and one line in the history, "Calculated the sheets". A result that
+  an agent checked before it is reported as out of date afterwards, as after any change.
+- **An edit made right after *Calculate now* can be undone** (#290). In 0.6.0 Undo refused it. A file that
+  already holds such an edit is put right the first time someone uses Undo in it or changes it.
 - One edit adjusts at most about 1,000 totals while others wait to write. The cells of the rest are marked
   as waiting, and are worked out in the background. A change reads each formula's text once, so an edit
   beside thousands of formulas takes less time.

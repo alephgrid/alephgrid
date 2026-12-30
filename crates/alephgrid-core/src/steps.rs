@@ -1010,6 +1010,7 @@ impl Workbook {
             None => (draft.agent.or_else(|| self.txn_writer.as_ref().map(|(who, _)| who.clone())).filter(|a| Some(a) != self.txn_actor.as_ref()), None),
         };
         let revision = self.txn_revision;
+        self.drop_old_calculations()?;
         self.conn.execute(
             &format!("INSERT INTO _rf_steps VALUES (?, ?, ?, ?, ?, ?, ?, {}, ?, true, ?, ?, ?, ?, ?, ?, ?)", revisions(&[revision])),
             params![
@@ -1033,6 +1034,20 @@ impl Workbook {
         prune(&self.conn)
     }
 
+    /// Take out the steps that Calculate now left in the log up to 0.6.0. It wrote them under the
+    /// number after the last revision and recorded no revision, so the next change got the number
+    /// too, and undoing that change found the calculation (#290). They hold nothing. One that has
+    /// its number for itself, of a revision that was recorded, is no such step and stays. Called
+    /// only by changes that write the log anyway: opening or reading a file changes nothing in it.
+    fn drop_old_calculations(&self) -> Result<()> {
+        let sql = format!(
+            "DELETE FROM _rf_steps WHERE blocked = {} AND (step >= ? OR step IN (SELECT step FROM _rf_steps GROUP BY step HAVING count(*) > 1))",
+            lit(CALCULATED)
+        );
+        self.conn.execute(&sql, [self.txn_revision as i64])?;
+        Ok(())
+    }
+
     /// The undo log, for whoever changes are recorded as now (see [`Reader::steps`]).
     pub fn steps(&self, limit: usize) -> Result<StepList> {
         list(&self.conn, self.actor_name().as_deref(), limit)
@@ -1049,6 +1064,7 @@ impl Workbook {
 
     /// The caller's next step of these kinds, flipped, with the revision that made it as it was.
     pub(crate) fn flip_next(&mut self, redo: bool, kinds: Kinds) -> Result<Option<(u64, StepOutcome)>> {
+        self.drop_old_calculations()?;
         let Some(found) = next(&self.conn, self.txn_actor.as_deref(), redo, kinds)? else { return Ok(None) };
         if let Some(why) = &found.blocked {
             return Err(blocked_error(&found.label, why));
@@ -1058,6 +1074,7 @@ impl Workbook {
 
     /// The step whose latest flip is `revision`: undoing a revision reverses what it did.
     pub(crate) fn step_of_revision(&self, revision: u64) -> Result<u64> {
+        self.drop_old_calculations()?;
         let found = self
             .conn
             .query_row(&format!("SELECT step, last, blocked FROM _rf_steps WHERE list_contains(flips, {revision}::BIGINT)"), [], |r| {
@@ -1075,6 +1092,7 @@ impl Workbook {
     /// Undo or redo a step inside the change in progress. `redo` is what the caller means to
     /// do (`None`: whichever the step's state allows).
     pub(crate) fn flip_step(&mut self, step: u64, redo: Option<bool>) -> Result<StepOutcome> {
+        self.drop_old_calculations()?;
         let Some(Step { info, foot, mut parts }) = load(&self.conn, step)? else {
             bail!("this change can no longer be undone: the last {} changes are kept", limits::UNDO_STEPS);
         };

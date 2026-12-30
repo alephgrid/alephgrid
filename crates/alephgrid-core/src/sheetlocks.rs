@@ -576,7 +576,8 @@ impl Workbook {
     /// Refuse a change to the records or columns of a Table that lies on a locked sheet.
     /// Fresh values from the Table's own source are let in, and so are results of formulas: working
     /// them out changes no input. The server gives Calculate now the name `recalc::OP` too; called by
-    /// itself it is `calculate_sheets`.
+    /// itself it is `calculate_sheets`. That is meant: an ordinary edit with the same effect on the
+    /// Table is refused.
     pub(crate) fn check_table_locks(&self, op: &str) -> Result<()> {
         if matches!(op, crate::recalc::OP | "calculate_sheets" | "refresh_source" | "refresh_materialized" | "refresh_functions") || !any_locks(&self.conn)? {
             return Ok(());
