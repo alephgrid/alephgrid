@@ -18,8 +18,9 @@ import { FROM_TABLE } from "./clipboardout";
 import type { CellArea, Kind, PastedBorder, StylePatch } from "./protocol";
 import { tableClip, valueOut, type ClipCell } from "./tablevalues";
 
-/** Clipboard HTML larger than this is not read; the plain text is pasted instead. */
-const MAX_HTML = 32 * 1024 * 1024;
+/** Clipboard HTML larger than this is not read; the plain text is pasted instead. A copy from here has at
+ *  most 100,000 cells, of about 300 characters and what they say. */
+const MAX_HTML = 48 * 1024 * 1024;
 const MAX_FORMAT = 255;
 const MAX_FORMULA = 8192;
 

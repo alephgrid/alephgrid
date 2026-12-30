@@ -11,8 +11,7 @@
 
 import type { CellStyle, Kind } from "./protocol";
 
-/** Where the attribute says what column of a Table a value is from: its text is then the exact value.
- *  Short, because a copy of 100,000 moments comes near the size that `clipboardhtml.ts` reads. */
+/** Where the attribute says what column of a Table a value is from: its text is then the exact value. */
 export const FROM_TABLE = "data-ag-kind";
 
 /** One copied cell. `number` is its computed number when it is one (formulas included). */
