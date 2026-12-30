@@ -555,6 +555,11 @@ impl RouteCache {
         self.entries.insert(key, kept);
     }
 
+    /// Drop the values read from Tables that `of` picks by their revisions.
+    pub(crate) fn forget(&mut self, of: impl Fn(&[(String, u64)]) -> bool) {
+        self.entries.retain(|_, k| !of(&k.revisions));
+    }
+
     /// Keep what a committed change worked out from earlier values, at the revision it made.
     pub(crate) fn keep_carried(&mut self, carried: &Carried, revision: u64) {
         for c in &carried.values {

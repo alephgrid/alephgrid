@@ -30,7 +30,7 @@ use crate::workbook::{AfterCommit, Committed, Mutation, Workbook};
 const SYSTEM: &[&str] = &["_rf_columns", "_rf_sheets", "_rf_tables", "_rf_links", "_rf_table_cells", "_rf_materialized", "_rf_sheet_tables", "_rf_views", "_rf_images"];
 const LABELS: [&str; 2] = ["_rf_labels", "_rf_sheet_labels"];
 /// The settings that are contents.
-const SETTINGS: &str = "((starts_with(key, 'sheet_') AND NOT starts_with(key, 'sheet_locks:') AND key <> 'sheet_layouts') OR starts_with(key, 'pivot_') OR key IN ('presentations', 'analyses', 'dashboards', 'chart_templates', 'sort_lists', 'calculation', 'waiting_cells', 'shown_rows'))";
+const SETTINGS: &str = "((starts_with(key, 'sheet_') AND NOT starts_with(key, 'sheet_locks:') AND key <> 'sheet_layouts') OR starts_with(key, 'pivot_') OR key IN ('presentations', 'analyses', 'dashboards', 'chart_templates', 'sort_lists', 'calculation', 'calculation_asked', 'waiting_cells', 'shown_rows'))";
 const WAS: &str = "_rf_was_";
 const NOW: &str = "_rf_now_";
 
