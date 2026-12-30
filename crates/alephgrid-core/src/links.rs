@@ -40,7 +40,7 @@ pub(crate) fn tables_read(formula: &str) -> Vec<String> {
 }
 
 /// The sheets whose cells a formula reads (lowercase).
-fn sheets_read(formula: &str) -> Vec<String> {
+pub(crate) fn sheets_read(formula: &str) -> Vec<String> {
     references(formula)
         .map(|refs| refs.into_iter().filter_map(|r| match r { Reference::Cell { cell, .. } => Some(cell.sheet.to_lowercase()), Reference::Range { range, .. } => Some(range.sheet.to_lowercase()), _ => None }).collect())
         .unwrap_or_default()

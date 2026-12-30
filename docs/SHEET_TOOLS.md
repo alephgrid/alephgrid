@@ -746,7 +746,10 @@ Formulas follow every change. For a heavy workbook you can calculate by hand.
   kept before. Over a large Table a cell shows its earlier result, marked as waiting, until the new one is
   there. When you calculate by hand, the formulas that read it follow then, also through other Tables,
   and are marked as waiting until that. This goes on after the workbook was closed. *Calculate sheet*
-  does so for the formulas of that sheet only.
+  does so for the formulas of that sheet only. Edits made while a cell still waits are worked out with it.
+  Some calculations never come to rest, for example when a Table reads a cell with `RAND()` and a total of
+  that Table is on a sheet. By hand, such a calculation stops after a few rounds. The cells keep the results
+  they have, and the status bar goes on saying *Results may be out of date*.
 - **Circular references.** A formula that reads its own result is an error. *Calculate them in rounds*
   allows it: the rounds stop when no result changes by the number you set, or after the most rounds.
 

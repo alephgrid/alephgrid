@@ -22,7 +22,7 @@ const MAX_ROUNDS: u32 = 32_767;
 /// ids of the sheets. Earlier versions do not know it. One they left behind goes with the next
 /// change, after one more calculation at most.
 const ASKED: &str = "calculation_asked";
-/// The most times one change calculates the same sheets, however many formulas read each other.
+/// The most times one request calculates its sheets, however many Tables read their cells.
 const MAX_PASSES: usize = 100;
 
 /// The sheets, by id, that someone asked to calculate; `None` in it is all of them.
@@ -102,7 +102,8 @@ impl Workbook {
 
     /// Calculate now: all sheets, or one. Their formulas over Tables go by the rows, not by any
     /// total kept before; those that read too much for one change wait (see `recalc.rs`). By hand
-    /// it then goes on when their results are there.
+    /// it then goes on when their results are there. One that does not come to rest, or that its
+    /// limits stop on the way, ends with the results there are and says that they may be out of date.
     pub fn calculate(&mut self, sheet: Option<u32>) -> Result<CalculationState> {
         self.mutating("calculate_sheets", None, |wb| {
             // Taken: an edit leaves results waiting for it (see `sync_slots`), this works them out.
@@ -117,12 +118,11 @@ impl Workbook {
             // By hand, formulas that read a corrected total kept their old results.
             let state = wb.sheets().calculation();
             if state.options.manual {
+                wb.passes = 1;
                 let id = sheet.map(|s| wb.sheets().sheet_id(s)).transpose()?;
-                if wb.slots_written && state.pending {
-                    wb.calculate_through(&[id].into())?;
-                }
+                let rests = !(wb.slots_written && state.pending) || wb.calculate_through(&[id].into())?;
                 asked.insert(id);
-                wb.note_asked(asked)?;
+                wb.note_asked(if rests && !wb.waiting.is_empty() { asked } else { Asked::new() })?;
             }
             wb.block_step(crate::steps::CALCULATED);
             Ok(wb.sheets().calculation())
@@ -130,16 +130,22 @@ impl Workbook {
     }
 
     /// Calculate these sheets until no formula over a Table gets another result from it. The totals
-    /// kept before are used, not read from the rows. When it is stopped, or does not end, the
-    /// workbook says that results may be out of date.
-    fn calculate_through(&mut self, asked: &Asked) -> Result<()> {
+    /// kept before are used, not read from the rows. False when that takes too many calculations,
+    /// or one is stopped: the workbook then says that results may be out of date. Each Table whose
+    /// columns read cells can take one more, all of them in a chain; a cell with `RAND` or a circle
+    /// through `INDIRECT` that a Table reads would never end.
+    fn calculate_through(&mut self, asked: &Asked) -> Result<bool> {
         let all = asked.contains(&None);
         let sheets: Vec<Option<u32>> = if all { vec![None] } else { asked.iter().flatten().filter_map(|id| self.sheets().index_of(*id)).map(Some).collect() };
         if sheets.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        let most = self.sheets().slot_cells().len().saturating_add(2).min(MAX_PASSES);
-        for _ in 0..most {
+        let readers: BTreeSet<String> = self.all_sheet_formulas()?.into_iter().filter(|(_, _, f)| !crate::links::sheets_read(f).is_empty()).map(|(table, ..)| table).collect();
+        // Not more than there are formulas over Tables either: the circle check of `sync_slots`
+        // counts those, and must not come first.
+        let most = (readers.len().min(self.sheets().slot_cells().len()) + 2).min(MAX_PASSES);
+        while self.passes < most {
+            self.passes += 1;
             self.slots_written = false;
             let stopped = sheets.iter().any(|sheet| self.sheets().calculate(*sheet).is_err());
             if stopped {
@@ -151,10 +157,10 @@ impl Workbook {
             self.sync_links()?;
             let more = if all { self.sheets().calculation().pending } else { self.slots_written };
             if stopped || !more {
-                break;
+                return Ok(!stopped);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Results were stored, `new` ones among them or not: go on with what waited for them.
@@ -165,9 +171,8 @@ impl Workbook {
         }
         // Not while this goes on, as in [`Self::calculate`].
         let asked = std::mem::take(&mut self.asked);
-        let done = self.calculate_through(&asked);
-        self.asked = asked;
-        done
+        let rests = self.calculate_through(&asked)?;
+        self.note_asked(if rests { asked } else { Asked::new() })
     }
 
     /// At the end of a change: a calculation that waits for nothing any more has ended.

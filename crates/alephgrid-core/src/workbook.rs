@@ -87,6 +87,8 @@ pub struct Workbook {
     pub(crate) storing: bool,
     /// Calculations asked for by hand that still wait for results (see `calculation.rs`).
     pub(crate) asked: crate::calculation::Asked,
+    /// Calculations of the sheets that they took since someone last changed anything.
+    pub(crate) passes: usize,
     /// The change in progress replaces grids (see [`Workbook::replace_grids`]).
     pub(crate) replacing: bool,
     /// The tables' data revisions before the change in progress.
@@ -257,7 +259,7 @@ impl Workbook {
         conn.set_query_progress_tracking(true)?;
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
         let sheets = stored_sheets(&conn)?;
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, from_rows: None, slots_written: false, synced: None, typing: false, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, storing: false, asked: Default::default(), replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, from_rows: None, slots_written: false, synced: None, typing: false, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, storing: false, asked: Default::default(), passes: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -470,6 +472,9 @@ impl Workbook {
         self.carried = Default::default();
         self.note_routes()?;
         self.revisions_before = storage::data_revisions(&self.conn)?;
+        if !calculating {
+            self.passes = 0;
+        }
         let marking = m.op == crate::recalc::MARK;
         self.chained = match calculating {
             // New rows for a grid are nobody's result, and can come as often as there are Tables.
