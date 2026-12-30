@@ -951,6 +951,7 @@ async fn issue_321_rows_of_a_column_that_reads_a_waiting_cell_are_not_passed_off
     }
     assert!(failed.is_empty(), "{failed:#?}");
 
+    assert!(held.is_some(), "the cell waited all the time");
     // Once the result is there the same reads are exact and right.
     drop(held.take());
     settled(&mut ws, p.report).await;
@@ -986,6 +987,7 @@ async fn issue_321_queries_and_analyses_over_such_rows_are_not_passed_off_as_exa
         failed.extend(silent(&format!("{tool} {args}"), &answer, right));
     }
     assert!(failed.is_empty(), "{failed:#?}");
+    assert!(held.is_some(), "the cell waited all the time");
     drop(held.take());
     settled(&mut ws, p.report).await;
     for (tool, args, right) in &reads {
@@ -1011,6 +1013,7 @@ async fn issue_321_rows_of_a_table_with_a_masked_column_are_not_passed_off_as_ex
     assert!(numbers(&answer).iter().all(|r| r[1].is_none()), "the column is masked: {answer}");
     let failed = silent("preview_table", &answer, &right);
     assert!(failed.is_none(), "{}", failed.unwrap());
+    assert!(held.is_some(), "the cell waited all the time");
     drop(held);
     server.stop().await;
 }
@@ -1038,6 +1041,7 @@ async fn issue_321_rows_that_follow_through_another_column_or_table_are_not_pass
         failed.extend(silent(&format!("{tool} {args}"), &answer, right));
     }
     assert!(failed.is_empty(), "{failed:#?}");
+    assert!(held.is_some(), "the cell waited all the time");
     drop(held.take());
     settled(&mut ws, p.report).await;
     for (tool, args, right) in &reads {
@@ -1070,6 +1074,7 @@ async fn issue_321_what_is_left_of_such_a_read_says_that_it_was_not_final() {
         let silent: Vec<&str> = [("the answer", &answer), ("its receipt", &answer["receipt"]), ("a page of it", &page), ("the check of it", &checked)].into_iter().filter(|(_, v)| v["exact"] != false).map(|(what, _)| what).collect();
         assert!(silent.is_empty(), "the read gave earlier values, and these do not say so: {silent:?}. The check says {checked}");
     }
+    assert!(held.is_some(), "the cell waited all the time");
     drop(held.take());
     settled(&mut ws, p.report).await;
     if numbers(&answer) != offers(&[500.0]) {
@@ -1130,6 +1135,7 @@ async fn issue_321_rows_read_while_a_large_calculation_runs_are_not_passed_off_a
     let answer = mcp.read(&mut held, "preview_table", args.clone()).await;
     let failed = silent("preview_table", &answer, &offers(&[420_100.0]));
     assert!(failed.is_none(), "{}", failed.unwrap());
+    assert!(held.is_some(), "the cell waited all the time");
     drop(held);
     settled(&mut ws, p.report).await;
     let after = mcp.tool("preview_table", args).await;
@@ -1150,6 +1156,7 @@ async fn issue_321_with_calculation_by_hand_such_rows_are_not_passed_off_as_exac
     let answer = mcp.read(&mut held, "preview_table", args.clone()).await;
     let failed = silent("preview_table", &answer, &offers(&[500.0]));
     assert!(failed.is_none(), "{}", failed.unwrap());
+    assert!(held.is_some(), "the cell waited all the time");
     // B3 reads B1 and is calculated only when someone asks, so only B1 is looked at.
     drop(held);
     settled(&mut ws, p.report).await;
@@ -1171,11 +1178,342 @@ async fn issue_361_rows_behind_a_total_over_such_rows_are_not_passed_off_as_exac
     settled(&mut ws, p.report).await;
     ws.ok("create_table_from_query", json!({ "name": "far", "sql": "SELECT i AS id FROM range(1, 6) t(i)" })).await;
     ws.ok("add_formula_column", json!({ "table": "far", "name": "all", "formula": "=[@id]+Report!$F$6", "language": "sheet" })).await;
-    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let mut held = Some(change_and_hold(&server, &wb, p.view, "amount", "500", true).await);
     let answer = mcp.read(&mut held, "preview_table", json!({ "workbook": wb, "table": "far" })).await;
     let failed = silent("preview_table", &answer, &offers(&[2515.0]));
     assert!(failed.is_none(), "{}", failed.unwrap());
+    assert!(held.is_some(), "the cell waited all the time");
     drop(held);
+    server.stop().await;
+}
+
+// ------------------------------------------------------------------ #321: reads beside a change that is not committed yet
+
+/// How long a read may take beside such a change. The change stays open until the test ends it,
+/// so a read that waits for it never makes this.
+const PROMPT: Duration = Duration::from_secs(5);
+
+/// A change of `Report` that was made and is not committed. It ends when this is closed or dropped.
+struct Open {
+    end: std::sync::mpsc::Sender<()>,
+    change: tokio::task::JoinHandle<()>,
+}
+
+impl Open {
+    async fn close(self) {
+        drop(self.end);
+        self.change.await.unwrap();
+    }
+}
+
+/// Change a cell of `Report` that nothing reads, and stop before the commit. The task that stores
+/// results is in the same place for as long as its transaction takes: it has changed the sheets and
+/// has not committed. The ticket of `change_and_hold` is taken before any transaction, so it does
+/// not show what this does.
+async fn leave_a_change_open(server: &TestServer, wb: &str, p: &Places) -> Open {
+    let h = server.state.controller.handle(wb).expect("the workbook is open");
+    // The task has worked the results out and queues to store them, behind the ticket. Before that
+    // it reads the sheets itself: it would wait for this change, and other reads would wait for it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while h.sched.waiting().1 == 0 {
+        assert!(std::time::Instant::now() < deadline, "the results are not worked out");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let report = p.report as u32;
+    let (made, is_made) = tokio::sync::oneshot::channel();
+    let (end, ended) = std::sync::mpsc::channel::<()>();
+    let change = tokio::task::spawn_blocking(move || {
+        h.with_engine(|wb| {
+            let m = alephgrid_core::Mutation { id: None, op: "sheet_set", actor: None, summary: "A note".into() };
+            wb.mutate(m, None, |wb| {
+                wb.set_sheet_cells(report, &[alephgrid_core::SheetInput { row: 8, column: 0, value: "a note".into(), base: None }])?;
+                let _ = made.send(());
+                // An end by itself, so that no mistake here can hang the suite.
+                let _ = ended.recv_timeout(Duration::from_secs(120));
+                Ok(Value::Null)
+            })
+        })
+        .unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(30), is_made).await.expect("the change is made").unwrap();
+    Open { end, change }
+}
+
+/// While results are stored, a read of Table rows answers at once. Whether B2 of `Report`, a plain
+/// 7, is changed by the open transaction cannot be known, so the rows are not called exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_321_rows_are_read_at_once_beside_a_change_that_is_not_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    add_offers(&mut ws).await;
+    let sql = "SELECT id, fixed FROM offers ORDER BY id";
+    ws.ok("save_query", json!({ "name": "Fixed", "sql": sql })).await;
+    let spec = json!({ "kind": "summary", "table": "offers", "groups": ["id"], "aggregate": "sum", "value": "fixed", "pivot": null });
+    ws.ok("save_analysis", json!({ "saved": null, "name": "Sums", "spec": spec, "chart": false })).await;
+    let reads = [
+        ("preview_table", json!({ "workbook": wb, "table": "offers", "columns": ["id", "fixed"] })),
+        ("run_query", json!({ "workbook": wb, "sql": sql })),
+        ("run_saved_query", json!({ "workbook": wb, "query": "Fixed" })),
+        ("run_analysis", json!({ "workbook": wb, "analysis": "Sums" })),
+    ];
+    let held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let mut failed = Vec::new();
+    for (tool, args) in &reads {
+        let open = leave_a_change_open(&server, &wb, &p).await;
+        match tokio::time::timeout(PROMPT, mcp.tool(tool, args.clone())).await {
+            Err(_) => failed.push(format!("{tool}: no answer within {PROMPT:?}: it waits for the commit")),
+            Ok(v) if v["status"] == "running" => failed.push(format!("{tool}: became a job: it waits for the commit")),
+            Ok(v) => {
+                let mut rows = numbers(&v);
+                rows.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap());
+                if rows != offers(&[7.0]) || v["exact"] != false || v["details"]["outdated"].as_str().is_none_or(str::is_empty) {
+                    failed.push(format!("{tool}: rows {rows:?}, exact {}, details {}", v["exact"], v["details"]));
+                }
+            }
+        }
+        open.close().await;
+    }
+    assert!(stale(&mut ws, p.report, 10, 10).await.contains(&(0, 1)), "B1 waited all the time");
+    drop(held);
+    assert!(failed.is_empty(), "{failed:#?}");
+    server.stop().await;
+}
+
+/// Rows of Tables whose columns read no cell are none of that change's business.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_that_read_no_cell_are_exact_beside_a_change_that_is_not_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    add_offers(&mut ws).await;
+    ws.ok("create_table_from_query", json!({ "name": "own", "sql": "SELECT i AS id FROM range(1, 6) t(i)" })).await;
+    ws.ok("add_formula_column", json!({ "table": "own", "name": "more", "formula": "=[@id]+7", "language": "sheet" })).await;
+    let held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let open = leave_a_change_open(&server, &wb, &p).await;
+    for (tool, args, right) in [
+        ("preview_table", json!({ "workbook": wb, "table": "own" }), offers(&[7.0])),
+        ("run_query", json!({ "workbook": wb, "sql": "SELECT * FROM own ORDER BY id" }), offers(&[7.0])),
+        ("run_query", json!({ "workbook": wb, "sql": "SELECT max(amount) AS m FROM sales" }), vec![vec![Some(500.0)]]),
+        // The other columns of this Table read cells; the one shown does not.
+        ("preview_table", json!({ "workbook": wb, "table": "offers", "columns": ["id"] }), offers(&[])),
+    ] {
+        let v = tokio::time::timeout(PROMPT, mcp.tool(tool, args.clone())).await.unwrap_or_else(|_| panic!("{tool} {args} waits for the commit"));
+        assert_eq!((&numbers(&v), &v["exact"], says_not_final(&v)), (&right, &json!(true), false), "{tool} {args}: {v}");
+    }
+    open.close().await;
+    assert!(stale(&mut ws, p.report, 10, 10).await.contains(&(0, 1)), "B1 waited all the time");
+    drop(held);
+    server.stop().await;
+}
+
+/// The reviewer of a proposal sees whether its evidence holds. Rows that go by a waiting cell can
+/// be the same as they were and still change in a moment: the review says so, as it does for
+/// sheet cells (`the_reviewer_is_told_that_evidence_still_waits`).
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_321_the_reviewer_is_told_that_rows_in_the_evidence_still_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    add_offers(&mut ws).await;
+    // The query reads `sales` too, whose data the change moves: only such evidence is read again.
+    let query = |column: &str| format!("SELECT id, {column} FROM offers WHERE (SELECT count(*) FROM sales) = 1000 ORDER BY id");
+    let reads = |run: &str| {
+        ["price", "fixed"].map(|c| [
+            ("preview_table", json!({ "workbook": wb, "table": "offers", "columns": ["id", c], "run": run })),
+            ("run_query", json!({ "workbook": wb, "sql": query(c), "run": run })),
+        ]).concat()
+    };
+    for (tool, args) in reads("before") {
+        mcp.tool(tool, args).await;
+    }
+    let connection = read_receipts(&server, &wb).pop().unwrap()["connection"].as_str().unwrap().to_string();
+    let h = server.state.controller.handle(&wb).unwrap();
+    // The review page waits for the write slot, which this test holds: its check is asked for directly.
+    let check = |run: &str| -> Vec<(String, String, String)> {
+        use alephgrid_server::governance::premises::{evaluate, for_proposal};
+        let (premises, _) = for_proposal(&server.state, &connection, run, &wb).unwrap();
+        assert_eq!(premises.len(), 4, "each read is evidence");
+        let checks = h.with_reader(|r| Ok(evaluate(&server.state, &wb, r, &premises))).unwrap();
+        premises.iter().zip(checks).map(|(p, c)| (format!("{} {}", p.tool, p.request), c.status, c.reason)).collect()
+    };
+    for (what, status, reason) in check("before") {
+        assert!(status == "holds" && !reason.contains("wait"), "nothing waits. {what}: {status}, {reason}");
+    }
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    for (tool, args) in reads("while") {
+        mcp.read(&mut held, tool, args).await;
+    }
+    let mut silent = Vec::new();
+    for run in ["before", "while"] {
+        for (what, status, reason) in check(run) {
+            if what.contains("price") {
+                if status == "holds" && !reason.contains("wait") {
+                    silent.push(format!("read {run} the cell waited, {what}: {status}, {reason}"));
+                }
+            } else if what.starts_with("preview_table") {
+                // (A query counts every column of its Tables, so either answer is right for it.)
+                assert!(status == "holds" && !reason.contains("wait"), "these rows go by no waiting cell. {what}: {status}, {reason}");
+            }
+        }
+    }
+    assert!(held.is_some(), "the cell waited all the time");
+    drop(h);
+    drop(held);
+    assert!(silent.is_empty(), "the review calls this evidence good and does not say that it still waits: {silent:#?}");
+    server.stop().await;
+}
+
+/// Some values never come to rest: a column that reads `RAND()` and a total over that column move
+/// each other. The server cannot tell such a cell from one that is done in a moment. An agent that is only
+/// told to read again would do it for ever, so each answer says which cell it is, and that it may
+/// never settle. The wording around these is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_321_an_agent_is_told_which_cell_waits_and_that_it_may_never_settle() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    add_offers(&mut ws).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let mut failed = Vec::new();
+    for (tool, args) in [
+        ("preview_table", json!({ "workbook": wb, "table": "offers", "columns": ["id", "price"] })),
+        ("run_query", json!({ "workbook": wb, "sql": "SELECT id, price FROM offers" })),
+    ] {
+        for time in ["first", "second"] {
+            let v = mcp.read(&mut held, tool, args.clone()).await;
+            let why = v["details"]["outdated"].as_str().unwrap_or_default().to_string();
+            let names = why.contains("Report") && why.replace('$', "").contains("B1");
+            if !names || !why.contains("may never settle") {
+                failed.push(format!("{tool}, {time} read: {why}"));
+            }
+        }
+    }
+    assert!(held.is_some(), "the cell waited all the time");
+    // Beside an open change the cell is not known. The answer still must not send the agent back
+    // without end.
+    let open = leave_a_change_open(&server, &wb, &p).await;
+    let args = json!({ "workbook": wb, "table": "offers", "columns": ["id", "fixed"] });
+    match tokio::time::timeout(PROMPT, mcp.tool("preview_table", args)).await {
+        Err(_) => failed.push("beside an open change: no answer".into()),
+        Ok(v) => {
+            let why = v["details"]["outdated"].as_str().unwrap_or_default().to_string();
+            if why.is_empty() || (why.to_lowercase().contains("read again") && !["never settle", "keeps changing", "does not help"].iter().any(|s| why.contains(s))) {
+                failed.push(format!("beside an open change: {why:?}"));
+            }
+        }
+    }
+    open.close().await;
+    drop(held);
+    assert!(failed.is_empty(), "{failed:#?}");
+    server.stop().await;
+}
+
+// ------------------------------------------------------------------ older gaps, to be filed
+
+/// A formula over one Table takes a waiting cell as its condition. The cell is a formula over a
+/// Table itself, so the mark of the other does not reach it, nor the rows that read it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "to be filed: a formula over a Table is not marked when its condition is a waiting cell"]
+async fn to_be_filed_a_total_with_a_waiting_cell_as_its_condition_is_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    ws.ok("create_table_from_query", json!({ "name": "small", "sql": "SELECT * FROM (VALUES (96, 1), (500, 2)) t(k, v)" })).await;
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": [{ "row": 6, "column": 5, "value": "=SUMIFS(small[v],small[k],B1)" }] })).await;
+    behind_f7(&server, &wb, &mut ws, &p, &mut mcp, 1.0, 2.0).await;
+    server.stop().await;
+}
+
+/// A cell of a hidden sheet lies between a waiting cell and the one that is read.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "to be filed: the waiting mark does not pass through a hidden sheet"]
+async fn to_be_filed_a_cell_behind_a_hidden_sheet_is_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let calc = hidden_later(&mut ws, "=Report!B1*2").await;
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": [{ "row": 6, "column": 5, "value": "=Calc!A1" }] })).await;
+    settled(&mut ws, p.report).await;
+    ws.ok("sheet_hide", json!({ "sheet": calc })).await;
+    behind_f7(&server, &wb, &mut ws, &p, &mut mcp, 192.0, 1000.0).await;
+    server.stop().await;
+}
+
+/// A new sheet `Calc` with one formula in A1; gives its index. The caller hides it.
+async fn hidden_later(ws: &mut Ws, formula: &str) -> u64 {
+    ws.ok("sheet_create", json!({ "name": "Calc" })).await;
+    let sheets = ws.ok("sheets", json!({})).await;
+    let calc = sheets.as_array().unwrap().iter().find(|s| s["name"] == "Calc").unwrap()["index"].as_u64().unwrap();
+    ws.ok("sheet_set", json!({ "sheet": calc, "inputs": [{ "row": 0, "column": 0, "value": formula }] })).await;
+    settled(ws, calc).await;
+    calc
+}
+
+/// F7 of `Report` goes from `earlier` to `new` with the largest amount. While that waits, neither
+/// F7 nor rows that read it are passed off as exact.
+async fn behind_f7(server: &TestServer, wb: &str, ws: &mut Ws, p: &Places, mcp: &mut Mcp, earlier: f64, new: f64) {
+    ws.ok("create_table_from_query", json!({ "name": "far", "sql": "SELECT i AS id FROM range(1, 6) t(i)" })).await;
+    ws.ok("add_formula_column", json!({ "table": "far", "name": "all", "formula": "=[@id]+Report!$F$7", "language": "sheet" })).await;
+    settled(ws, p.report).await;
+    let reads = [
+        ("read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": "F7:F7" }), vec![vec![Some(earlier)]], vec![vec![Some(new)]]),
+        ("preview_table", json!({ "workbook": wb, "table": "far" }), offers(&[earlier]), offers(&[new])),
+    ];
+    for (tool, args, earlier, _) in &reads {
+        let v = mcp.tool(tool, args.clone()).await;
+        assert_eq!((&numbers(&v), &v["exact"]), (earlier, &json!(true)), "{tool}, before the change: {v}");
+    }
+    let mut held = Some(change_and_hold(server, wb, p.view, "amount", "500", true).await);
+    let mut failed = Vec::new();
+    for (tool, args, _, new) in &reads {
+        let v = mcp.read(&mut held, tool, args.clone()).await;
+        failed.extend(silent(tool, &v, new));
+    }
+    assert!(held.is_some(), "the cell waited all the time");
+    drop(held.take());
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    for (tool, args, _, new) in &reads {
+        loop {
+            let v = mcp.tool(tool, args.clone()).await;
+            if (&numbers(&v), &v["exact"]) == (new, &json!(true)) {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                failed.push(format!("{tool}, 30 seconds after the change: {:?}, exact {}", numbers(&v), v["exact"]));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// What a person sees: a total over a Table stands on a hidden sheet, and a visible cell shows it. An
+/// amount changes in the grid from 0 to 500, and the total from 46995 to 47495.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "to be filed: a total over a Table on a hidden sheet is not worked out again"]
+async fn to_be_filed_a_total_on_a_hidden_sheet_follows_its_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let calc = hidden_later(&mut ws, "=SUM(sales[amount])").await;
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": [{ "row": 6, "column": 5, "value": "=Calc!A1" }] })).await;
+    settled(&mut ws, p.report).await;
+    ws.ok("sheet_hide", json!({ "sheet": calc })).await;
+    let args = json!({ "workbook": wb, "sheet": "Report", "range": "F7:F7" });
+    let before = mcp.tool("read_sheet", args.clone()).await;
+    assert_eq!(numbers(&before), [[Some(46995.0)]], "{before}");
+    ws.ok("edit", json!({ "view_id": p.view, "view_rev": 0, "edits": [{ "row": 0, "column": "amount", "value": "500" }] })).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let v = mcp.tool("read_sheet", args.clone()).await;
+        if numbers(&v) == [[Some(47495.0)]] {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "10 seconds after the change F7 shows {}, exact {}, waiting {:?}", v["rows"], v["exact"], stale(&mut ws, p.report, 10, 10).await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     server.stop().await;
 }
 
@@ -1234,6 +1572,7 @@ async fn a_column_that_reads_another_cell_stays_exact() {
         let answer = mcp.read(&mut held, tool, args.clone()).await;
         assert_eq!((numbers(&answer), &answer["exact"]), (offers(&[7.0]), &json!(true)), "{tool} {args}: {answer}");
     }
+    assert!(held.is_some(), "the cell waited all the time");
     drop(held);
     server.stop().await;
 }
@@ -1284,6 +1623,7 @@ async fn rows_that_read_a_cell_with_a_random_number_are_exact() {
             assert!((row[1].unwrap() - id as f64 - shown).abs() < 1e-6, "{when}: the cell shows {shown}, the row {row:?}");
         }
     }
+    assert!(held.is_some(), "the cell waited all the time");
     drop(held);
     server.stop().await;
 }

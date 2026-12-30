@@ -304,3 +304,96 @@ fn issue_321_what_asking_costs() {
     time("another cell waits", "offers", Some(vec!["fixed".into()]));
     time("a cell it reads waits", "offers", None);
 }
+
+/// `offers` with a column over a cell that waits after a change of an amount, and one over a
+/// plain 7. Amount 0 becomes 500, and nothing is stored yet.
+fn offers_that_wait() -> TempWb {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 1, "=MAX(sales[amount])"), (1, 1, "7")]);
+    calculate(&mut t);
+    t.wb.create_table_from_query("offers", "SELECT i AS id FROM range(1, 4) t(i)").unwrap();
+    for (name, formula) in [("fixed", "=[@id]+Report!$B$2"), ("price", "=[@id]+Report!$B$1")] {
+        t.wb.add_formula_column_as("offers", name, formula, FormulaLanguage::Sheet).unwrap();
+    }
+    edit_record(&mut t, 0, "amount", "500");
+    t
+}
+
+/// Ask `r` about four reads in a thread of its own; `None` where no answer came within 5 seconds.
+/// The first that gets none keeps the later ones waiting.
+fn ask_elsewhere(r: Reader) -> Vec<(&'static str, Option<crate::CellsBehind>)> {
+    const ASKED: [(&str, &str); 4] = [("sales", "amount"), ("offers", "id"), ("offers", "fixed"), ("offers", "price")];
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let since = r.revision().unwrap();
+        for (table, column) in ASKED {
+            let _ = tell.send(r.cells_behind_rows(&[(table.into(), Some(vec![column.into()]))], since).unwrap());
+        }
+    });
+    ASKED.iter().map(|(_, column)| (*column, told.recv_timeout(std::time::Duration::from_secs(5)).ok())).collect()
+}
+
+/// Rows that read no cell are final, and the others are not known to be. Nobody waits to say so.
+fn answered_at_once(answers: &[(&str, Option<crate::CellsBehind>)]) {
+    use crate::CellsBehind::*;
+    assert_eq!(answers[..2], [("amount", Some(AtRest)), ("id", Some(AtRest))], "{answers:?}");
+    assert!(answers[2..].iter().all(|(_, a)| matches!(a, Some(Waiting | Moved))), "None is no answer in time: {answers:?}");
+}
+
+/// #321: the change that stores results has changed the sheets and has not committed. A reader
+/// that asks about rows is not kept waiting until it does.
+#[test]
+fn issue_321_asking_about_rows_does_not_wait_until_results_are_stored() {
+    let mut t = offers_that_wait();
+    let results = t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+    let r = t.wb.reader().unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    crate::faults::run_at("commit", move || tell.send(ask_elsewhere(r)).unwrap());
+    assert!(t.wb.store_results(results).unwrap().revision.is_some());
+    answered_at_once(&told.try_recv().expect("the change stopped before its commit"));
+}
+
+/// The writer holds the sheets themselves for as long as it calculates.
+#[test]
+fn issue_321_asking_about_rows_does_not_wait_for_the_sheets() {
+    let t = offers_that_wait();
+    let r = t.wb.reader().unwrap();
+    let sheets = t.wb.sheets();
+    let answers = ask_elsewhere(r);
+    drop(sheets);
+    answered_at_once(&answers);
+}
+
+/// A total over a Table on a hidden sheet, shown by a cell of a visible one. The same with the sheet
+/// left visible, which passes. Hidden, the cell keeps the earlier total, also after the workbook is
+/// opened again, until someone shows the sheet. Older than #321.
+#[test]
+#[ignore = "to be filed: a total over a Table on a hidden sheet is not worked out again"]
+fn to_be_filed_a_total_on_a_hidden_sheet_follows_its_table() {
+    let mut seen = Vec::new();
+    for hide in [false, true] {
+        let (mut t, s) = report();
+        t.wb.put_off_results(None);
+        let calc = t.wb.with_sheets(|x| x.create("Calc")).unwrap().index;
+        set(&mut t, calc, &[(0, 0, "=SUM(sales[amount])")]);
+        set(&mut t, s, &[(0, 0, "=Calc!A1")]);
+        let mut steps = vec![("entered", shown(&t, s, 0, 0))];
+        if hide {
+            t.wb.with_sheets(|x| x.hide_sheet(calc)).unwrap();
+            steps.push(("hidden", shown(&t, s, 0, 0)));
+        }
+        edit_record(&mut t, 0, "amount", "500");
+        steps.push(("an amount became 500", shown(&t, s, 0, 0)));
+        t.reopen();
+        steps.push(("opened again", shown(&t, s, 0, 0)));
+        if hide {
+            t.wb.with_sheets(|x| x.unhide_sheet("Calc")).unwrap();
+            steps.push(("shown again", shown(&t, s, 0, 0)));
+        }
+        edit_record(&mut t, 0, "amount", "600");
+        steps.push(("an amount became 600", shown(&t, s, 0, 0)));
+        seen.push(steps);
+    }
+    assert_eq!(seen[0], [("entered", "46995"), ("an amount became 500", "47495"), ("opened again", "47495"), ("an amount became 600", "47595")].map(|(a, b)| (a, b.to_string())));
+    assert_eq!(seen[1], [("entered", "46995"), ("hidden", "46995"), ("an amount became 500", "47495"), ("opened again", "47495"), ("shown again", "47495"), ("an amount became 600", "47595")].map(|(a, b)| (a, b.to_string())));
+}
