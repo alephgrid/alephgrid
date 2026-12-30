@@ -22,7 +22,7 @@ const MAX_ROUNDS: u32 = 32_767;
 /// ids of the sheets. Earlier versions do not know it. One they left behind goes with the next
 /// change, after one more calculation at most.
 const ASKED: &str = "calculation_asked";
-/// The most times one request calculates its sheets, however many Tables read their cells.
+/// The most times one request calculates its sheets, however much reads their cells.
 const MAX_PASSES: usize = 100;
 
 /// The sheets, by id, that someone asked to calculate; `None` in it is all of them.
@@ -131,19 +131,23 @@ impl Workbook {
 
     /// Calculate these sheets until no formula over a Table gets another result from it. The totals
     /// kept before are used, not read from the rows. False when that takes too many calculations,
-    /// or one is stopped: the workbook then says that results may be out of date. Each Table whose
-    /// columns read cells can take one more, all of them in a chain; a cell with `RAND` or a circle
-    /// through `INDIRECT` that a Table reads would never end.
+    /// or one is stopped: the workbook then says that results may be out of date. A result comes back
+    /// to a Table whose columns read cells, or to a formula over a Table that reads some, say as a
+    /// criterion. Each can take one more, all of them in a chain. A cell with `RAND` that one of them
+    /// reads, or a circle through `INDIRECT`, would never end.
     fn calculate_through(&mut self, asked: &Asked) -> Result<bool> {
         let all = asked.contains(&None);
         let sheets: Vec<Option<u32>> = if all { vec![None] } else { asked.iter().flatten().filter_map(|id| self.sheets().index_of(*id)).map(Some).collect() };
         if sheets.is_empty() {
             return Ok(true);
         }
-        let readers: BTreeSet<String> = self.all_sheet_formulas()?.into_iter().filter(|(_, _, f)| !crate::links::sheets_read(f).is_empty()).map(|(table, ..)| table).collect();
+        let reads = |formula: &str| !crate::links::sheets_read(formula).is_empty();
+        let tables: BTreeSet<String> = self.all_sheet_formulas()?.into_iter().filter(|(_, _, f)| reads(f)).map(|(table, ..)| table).collect();
+        let in_use: BTreeSet<u32> = self.sheets().slot_cells().into_iter().map(|p| p.slot).collect();
+        let formulas = storage::table_cells(&self.conn)?.iter().filter(|c| in_use.contains(&c.slot) && reads(&c.formula)).count();
         // Not more than there are formulas over Tables either: the circle check of `sync_slots`
         // counts those, and must not come first.
-        let most = (readers.len().min(self.sheets().slot_cells().len()) + 2).min(MAX_PASSES);
+        let most = ((tables.len() + formulas).min(in_use.len()) + 2).min(MAX_PASSES);
         while self.passes < most {
             self.passes += 1;
             self.slots_written = false;

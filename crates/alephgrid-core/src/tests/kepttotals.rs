@@ -3799,3 +3799,69 @@ fn issue_290_by_hand_a_restored_version_has_its_own_calculate_now() {
     assert_eq!(asked_in_file(&b.t), "[]");
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// A total, a cell that reads it, and that cell is the criterion of another formula over a Table;
+/// once, and three in a chain. No Table reads a cell. One press finishes all of it.
+#[test]
+fn issue_290_by_hand_criteria_that_read_totals_are_finished() {
+    let mut failed = Vec::new();
+    for links in [1, 3] {
+        for put_off in [None, Some(0)] {
+            let when = format!("{links} criteria, put off {put_off:?}");
+            let (mut b, far) = by_hand(ROWS);
+            manually(&mut b.t, false);
+            let home = b.t.wb.sheets().name_of(b.sheet).unwrap();
+            let criteria = [format!("='{home}'!I1-1000"), "=E1+1100".into(), "=E2-1000".into()];
+            for (n, criterion) in criteria.iter().enumerate().take(links) {
+                let (row, line) = (n as u32, n + 1);
+                b.t.wb.set_sheet_cells(far, &[sheet_input(row, 3, criterion)]).unwrap();
+                b.t.wb.set_sheet_cells(far, &[sheet_input(row, 4, &format!("=SUMIFS(sales[amount],sales[amount],\"<\"&D{line})")), sheet_input(row, 5, &format!("=E{line}+1"))]).unwrap();
+            }
+            settle(&mut b.t);
+            manually(&mut b.t, true);
+            let wants = |sum: f64, max: f64, sums: [f64; 3]| {
+                let mut wants = by_hand_wants(b.sheet, far, sum, max);
+                let criteria = [sum - 1000.0, sums[0] + 1100.0, sums[1] - 1000.0];
+                for n in 0..links {
+                    let row = n as u32;
+                    wants.extend([(far, row, 3, criteria[n], "a criterion"), (far, row, 4, sums[n], "a sum by a criterion"), (far, row, 5, sums[n] + 1.0, "what reads that sum")]);
+                }
+                wants
+            };
+            let (old, new) = (wants(522.0, 300.0, [0.0, 522.0, 0.0]), wants(1522.0, 1300.0, [222.0, 1522.0, 222.0]));
+            let before = wrong_and_silent(&b.t, &old, "before");
+            assert!(before.is_empty(), "{before:#?}");
+            behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+            b.t.wb.put_off_results(put_off);
+            server_calculates(&mut b.t, None).unwrap();
+            settle(&mut b.t);
+            failed.extend(wrong_and_silent(&b.t, &new, &when));
+            if b.t.wb.sheets().calculation().pending || asked_in_file(&b.t) == "[null]" {
+                failed.push(format!("{when}: something is left to calculate"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Totals over a small and a large Table, both wrong. They are put off together, so one press
+/// finishes what reads either.
+#[test]
+fn issue_290_by_hand_a_small_and_a_large_table_are_both_finished() {
+    let (mut b, far) = by_hand(ROWS);
+    manually(&mut b.t, false);
+    b.t.wb.create_table_from_query("small", "SELECT * FROM (VALUES (1.0::DOUBLE), (2.0)) v(amount)").unwrap();
+    b.t.wb.set_sheet_cells(far, &[sheet_input(0, 4, "=SUM(small[amount])"), sheet_input(0, 5, "=E1+1")]).unwrap();
+    settle(&mut b.t);
+    manually(&mut b.t, true);
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    behind_the_totals(&b.t, "UPDATE main.small SET amount = 12 WHERE amount = 2");
+    // More than the small Table alone, less than the large one.
+    b.t.wb.put_off_results(Some(4));
+    server_calculates(&mut b.t, None).unwrap();
+    assert_eq!(b.t.wb.waiting_cells(), 3);
+    let mut wants = by_hand_wants(b.sheet, far, 1522.0, 1300.0);
+    wants.extend([(far, 0, 4, 13.0, "the small total"), (far, 0, 5, 14.0, "what reads the small total")]);
+    let failed = finishes(&mut b.t, &wants, "both");
+    assert!(failed.is_empty(), "{failed:#?}");
+}
