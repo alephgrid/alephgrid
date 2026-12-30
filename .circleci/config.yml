@@ -222,17 +222,20 @@ jobs:
   # deadline counted from the start, which caps what one run can cost and leaves time to keep
   # the cache.
   #
-  # A release starts without a cache, and compiling everything then takes most of the hour. So it
-  # runs this job twice with `cache: pipeline`: first with `compile_only`, on one machine, which
-  # keeps what it compiled for its own pipeline; then the tests. When the first runs out of time it
-  # keeps what is ready, and a re-run of the failed job goes on from there. tools/ci.sh
-  # windows-release runs both in the same form.
+  # A release starts without a cache, and compiling everything then takes 35 to more than 48
+  # minutes. So it runs this job three times with `cache: pipeline`: windows-build builds the
+  # program, windows-compile the tests, each on one machine, and `windows` runs the tests. The first
+  # two keep what they compiled for the jobs after them. When one runs out of time it keeps what is
+  # ready, and a re-run of the failed job goes on from there. tools/ci.sh windows-release runs all
+  # three in the same form.
   windows:
     parameters:
-      compile_only:
-        type: boolean
-        default: false
-      # The parts of tools/windows_tests.sh; only `compile_only` may have another number.
+      # build: the program and its smoke test. compile: the test programs too. tests: run them.
+      stop_after:
+        type: enum
+        enum: [build, compile, tests]
+        default: tests
+      # The parts of tools/windows_tests.sh; only a job that stops earlier may have another number.
       machines:
         type: integer
         default: 3
@@ -279,6 +282,19 @@ jobs:
             - run:
                 name: Note that the cache was read
                 command: touch ~/cache-read
+            # Cargo compiles our crates again when a source file is newer than the last build, and
+            # after a checkout every file is. All jobs of a pipeline have the same commit, so here one
+            # old date for all of them is right. Never with the shared cache: that comes from another
+            # commit, and Cargo would take its programs for this one's. web/dist and the three
+            # names in .git are what our build scripts watch.
+            - run:
+                name: Give the sources one old date, so that Cargo keeps what this pipeline compiled
+                command: |
+                  old=2020-01-01T00:00:00Z
+                  git ls-files -z | xargs -0 touch -c -d "$old" --
+                  for watched in web/dist .git/HEAD .git/refs .git/packed-refs; do
+                    [ ! -e "$watched" ] || find "$watched" -exec touch -c -d "$old" -- {} +
+                  done
       - unless:
           condition:
             equal: [pipeline, << parameters.cache >>]
@@ -310,13 +326,18 @@ jobs:
                   - target
       - run:
           name: "Stage 3: smoke test"
-          command: source ~/ci-env; [ "$CIRCLE_NODE_INDEX" -lt 2 ] || python tools/windows_smoke.py target/debug/alephgrid.exe
-      - run:
-          name: "Stage 4: compile the tests"
-          command: source ~/ci-env; timeout "$(left)" cargo test --workspace --locked --no-run --no-fail-fast $([ "$CIRCLE_NODE_INDEX" -ge 2 ] || << parameters.compile_only >> || echo --lib --bins)
-          no_output_timeout: 55m
-      - when:
-          condition: << parameters.compile_only >>
+          command: source ~/ci-env; [ << parameters.stop_after >> != build ] && [ "$CIRCLE_NODE_INDEX" -lt 2 ] || python tools/windows_smoke.py target/debug/alephgrid.exe
+      - unless:
+          condition:
+            equal: [build, << parameters.stop_after >>]
+          steps:
+            - run:
+                name: "Stage 4: compile the tests"
+                command: source ~/ci-env; timeout "$(left)" cargo test --workspace --locked --no-run --no-fail-fast $([ "$CIRCLE_NODE_INDEX" -ge 2 ] || [ << parameters.stop_after >> = compile ] || echo --lib --bins)
+                no_output_timeout: 55m
+      - unless:
+          condition:
+            equal: [tests, << parameters.stop_after >>]
           steps:
             # After a failure too, so that a re-run goes on from here. A job that failed before it
             # read the cache has next to nothing to keep: that goes under a name no job looks for.
@@ -328,8 +349,9 @@ jobs:
                 when: always
                 key: release-win-cargo-<< pipeline.id >>-{{ checksum "cache-name" }}-{{ epoch }}
                 paths: *win-cache
-      - unless:
-          condition: << parameters.compile_only >>
+      - when:
+          condition:
+            equal: [tests, << parameters.stop_after >>]
           steps:
             - run:
                 name: A small drive for the disk-full tests (tests/storage_faults.rs)
@@ -1260,11 +1282,18 @@ workflows:
           requires: [release-windows, release-sbom]
       # As in a release, and as cold.
       - windows:
-          name: windows-compile
-          compile_only: true
+          name: windows-build
+          stop_after: build
           machines: 1
           cache: pipeline
           minutes: 50
+      - windows:
+          name: windows-compile
+          stop_after: compile
+          machines: 1
+          cache: pipeline
+          minutes: 50
+          requires: [windows-build]
       - windows:
           cache: pipeline
           requires: [windows-compile]
@@ -1486,12 +1515,20 @@ workflows:
           requires: [release-windows]
           filters: *on-tags
       - windows:
-          name: windows-compile
-          compile_only: true
+          name: windows-build
+          stop_after: build
           machines: 1
           cache: pipeline
           minutes: 50   # what is left of the hour is for keeping what it compiled
           requires: [release-check]
+          filters: *on-tags
+      - windows:
+          name: windows-compile
+          stop_after: compile
+          machines: 1
+          cache: pipeline
+          minutes: 50
+          requires: [windows-build]
           filters: *on-tags
       - windows:
           cache: pipeline

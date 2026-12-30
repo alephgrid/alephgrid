@@ -251,9 +251,11 @@ mistakes; it is read from the tag, so it does not replace the settings.
      last: `release-windows-duckdb` compiles DuckDB and hands it on in the workspace,
      `release-windows` checks its SHA-256 and builds the rest (measured without a cache on
      25 December 2026: 40 and 35 minutes);
-   * on Windows, also runs every Rust suite (`windows-compile`, then `windows` on three machines).
-     If `windows-compile` runs out of time, re-run the workflow from the failed job: it goes on with
-     what was compiled. Another machine installs the npm package, the wheel and the zip (with
+   * on Windows, also runs every Rust suite: `windows-build` builds the program, `windows-compile`
+     the tests, and `windows` runs them on three machines. Each of the first two stops after about
+     50 minutes and keeps what it compiled. If one runs out of time, re-run the workflow from the
+     failed job: it goes on from there. Only DuckDB, when it was cut off in the middle, starts
+     again. Another machine installs the npm package, the wheel and the zip (with
      `tools/install.ps1`) from the built files (`release-windows-install`);
    * writes CycloneDX SBOMs (`release-sbom`): `alephgrid-VERSION-TARGET.cdx.json` for the Rust
      crates linked into each binary (cargo-cyclonedx, pinned) and `alephgrid-VERSION-web.cdx.json`
