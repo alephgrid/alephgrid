@@ -616,6 +616,17 @@ mod tests {
         assert!(!valid_slug("a_b"));
     }
 
+    /// Issue 335: a realm's folder is named by its slug, and on Windows these names are devices.
+    #[test]
+    fn issue_335_a_realm_is_not_named_like_a_device() {
+        let devices = ["con", "nul", "aux", "prn"].map(String::from).into_iter().chain((1..=9).flat_map(|n| [format!("com{n}"), format!("lpt{n}")]));
+        let taken: Vec<String> = devices.filter(|d| valid_slug(d)).collect();
+        assert!(taken.is_empty(), "these would name a folder like a device: {taken:?}");
+        for ordinary in ["console", "nulls", "aux-1", "com0", "com10", "lpt0", "con-2"] {
+            assert!(valid_slug(ordinary), "{ordinary}");
+        }
+    }
+
     /// SEC.02: a realm row whose slug is not a plain name (a crafted control database from an
     /// archive) is not opened, and nothing is created outside the data directory.
     #[tokio::test(flavor = "multi_thread")]

@@ -283,3 +283,121 @@ async fn scheduled_backups_rotate_are_recorded_and_verify() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("DAMAGED"));
     server.stop().await;
 }
+
+// ------------------------------------------------------------------ issue 336
+
+/// A backup of a data folder that the server made itself at `made`, with a workbook in it.
+async fn made_and_backed_up(made: &std::path::Path) -> (String, std::path::PathBuf) {
+    let server = TestServer::start(made).await;
+    let wb = server.create_workbook("kept").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 7 AS n" })).await;
+    ws.close().await;
+    let (path, _) = backup(&server).await;
+    server.stop().await;
+    (wb, path)
+}
+
+/// On Unix a restored data folder has the mode of one that the server makes, and so has all
+/// that is in it: these stay as they are when Windows gets its own way of making the folder.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_336_a_restored_data_folder_has_the_modes_of_one_the_server_makes() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).permissions().mode() & 0o7777;
+    let parent = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(parent.path(), PermissionsExt::from_mode(0o777)).unwrap();
+    let made = parent.path().join("made");
+    let (wb, path) = made_and_backed_up(&made).await;
+    // What this process gives a new folder (0777 without its umask).
+    let plain = parent.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    // The files take the modes they have in the backup.
+    std::fs::set_permissions(path.join(&wb).join("workbook.json"), PermissionsExt::from_mode(0o640)).unwrap();
+
+    let restored = parent.path().join("restored");
+    alephgrid_server::backup::restore(&path, &restored).unwrap();
+    assert_eq!(mode(&restored), mode(&made), "restored, and made by the server");
+    assert_eq!(mode(&restored), mode(&plain));
+    for inside in [wb.as_str(), ".control"] {
+        assert_eq!(mode(&restored.join(inside)), mode(&made.join(inside)), "{inside}");
+        assert_eq!(mode(&restored.join(inside)), mode(&plain), "{inside}");
+    }
+    assert_eq!(mode(&restored.join(&wb).join("workbook.json")), 0o640);
+    assert_eq!(mode(&restored.join(&wb).join("data.duckdb")), mode(&path.join(&wb).join("data.duckdb")));
+    assert_eq!(mode(&restored.join(".control").join("control.duckdb")), mode(&path.join("control.duckdb")));
+    let keys = restored.join(".control").join("keys");
+    assert_eq!(mode(&keys), 0o700);
+    let files = files_under(&keys);
+    assert!(files.iter().any(|f| f.ends_with("master.key")), "{files:?}");
+    assert!(files.iter().all(|f| mode(f) == 0o600), "{files:?}");
+    assert!(!std::fs::read_dir(parent.path()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".alephgrid-restore-")), "no staging left behind");
+
+    // And the server starts on it.
+    let server = TestServer::start(&restored).await;
+    let mut ws = server.ws(&wb).await;
+    assert_eq!(ws.ok("query", json!({ "sql": "SELECT n FROM t" })).await["rows"], json!([[7]]));
+    ws.close().await;
+    server.stop().await;
+}
+
+/// SEC.14: the folder that a restore works in is always a new one. The function that makes a
+/// private folder leaves one that exists as it is, so this has to be kept on purpose.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_336_a_restore_does_not_work_in_a_folder_that_was_there() {
+    let parent = tempfile::tempdir().unwrap();
+    let (_, path) = made_and_backed_up(&parent.path().join("made")).await;
+    let target = tempfile::tempdir().unwrap();
+    // Its name holds the time: take every name of the next 20 seconds.
+    let now = alephgrid_core::storage::now_ms();
+    for ms in now..now + 20_000 {
+        std::fs::create_dir(target.path().join(format!(".alephgrid-restore-{ms}"))).unwrap();
+    }
+    let data = target.path().join("data");
+    let done = alephgrid_server::backup::restore(&path, &data);
+    let after = alephgrid_core::storage::now_ms();
+    assert!(after < now + 20_000, "this machine was too slow for the test: {} ms", after - now);
+    let err = format!("{:#}", done.expect_err("the folder was there already"));
+    assert!(err.contains("staging directory"), "{err}");
+    assert!(!data.exists());
+}
+
+/// The entries of `path`'s access list, as `icacls` prints them: a user and what they may do.
+#[cfg(windows)]
+fn access_list(path: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let out = std::process::Command::new("icacls").arg(path).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).replace(&*path.to_string_lossy(), "");
+    // One entry a line, `USER:(OI)(CI)(F)`; the last line counts the files.
+    text.lines().map(str::trim).filter(|l| l.contains(":(")).map(str::to_string).collect()
+}
+
+/// Windows has no modes: the restored folder takes nothing from the folder above it, and names
+/// the current user alone, as one that the server makes.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_336_a_restored_data_folder_is_private_on_windows() {
+    let parent = tempfile::tempdir().unwrap();
+    // Everyone (S-1-1-0) may change what is made in the folder, as on a drive's root.
+    let granted = std::process::Command::new("icacls").arg(parent.path()).args(["/grant", "*S-1-1-0:(OI)(CI)(M)"]).output().unwrap();
+    assert!(granted.status.success(), "{}", String::from_utf8_lossy(&granted.stderr));
+    let made = parent.path().join("made");
+    let (wb, path) = made_and_backed_up(&made).await;
+    let own = access_list(&made);
+    assert_eq!(own.len(), 1, "one the server makes is the current user's alone: {own:?}");
+    let plain = parent.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let open = access_list(&plain);
+    assert!(open.len() > 1 && open.iter().any(|e| e.contains("(I)")), "an ordinary folder here is open to others: {open:?}");
+
+    // Into a folder that is not there, and into an empty one that is.
+    let there = parent.path().join("there");
+    std::fs::create_dir(&there).unwrap();
+    for restored in [parent.path().join("restored"), there] {
+        alephgrid_server::backup::restore(&path, &restored).unwrap();
+        assert_eq!(access_list(&restored), own, "{}", restored.display());
+        for inside in [restored.clone(), restored.join(&wb), restored.join(&wb).join("data.duckdb"), restored.join(&wb).join("workbook.json"), restored.join(".control"), restored.join(".control").join("control.duckdb"), restored.join(".control").join("keys")] {
+            assert!(alephgrid_auth::private::is_private(&inside).unwrap(), "{} is open to others: {:?}", inside.display(), access_list(&inside));
+        }
+    }
+}
