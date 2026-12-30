@@ -3865,3 +3865,68 @@ fn issue_290_by_hand_a_small_and_a_large_table_are_both_finished() {
     let failed = finishes(&mut b.t, &wants, "both");
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// A single cell of a Table that is wrong in the file, beside totals that are put off. The cell is
+/// worked out within the press, which then calculates again. One press still finishes the totals.
+#[test]
+fn issue_290_by_hand_a_wrong_single_cell_beside_totals_put_off_is_finished() {
+    let (mut b, far) = by_hand(ROWS);
+    manually(&mut b.t, false);
+    let at = scalar(&b.t.wb, "SELECT count(*) FROM sales WHERE _rf_ord <= (SELECT _rf_ord FROM sales WHERE amount = 300)").as_f64().unwrap();
+    b.t.wb.set_sheet_cells(far, &[sheet_input(0, 4, &format!("=INDEX(sales[amount],{at})")), sheet_input(0, 5, "=E1+1")]).unwrap();
+    settle(&mut b.t);
+    assert_eq!(shows(&b.t, far, 0, 5), (Some(301.0), false));
+    manually(&mut b.t, true);
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    b.t.wb.put_off_results(Some(0));
+    server_calculates(&mut b.t, None).unwrap();
+    assert_eq!(shows(&b.t, far, 0, 5), (Some(1301.0), false), "the cell is worked out within the press");
+    assert!(b.t.wb.waiting_cells() > 0, "the totals are put off");
+    let mut wants = by_hand_wants(b.sheet, far, 1522.0, 1300.0);
+    wants.extend([(far, 0, 4, 1300.0, "the single cell"), (far, 0, 5, 1301.0, "what reads the single cell")]);
+    let failed = finishes(&mut b.t, &wants, "a single cell");
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_ne!(asked_in_file(&b.t), "[null]");
+}
+
+/// The same single cell beside a calculation that never comes to rest: it ends within the change
+/// and put off, and says that its results may be out of date. The press takes at most 3
+/// calculations here, and the results stored later 2 more.
+#[test]
+fn issue_290_by_hand_a_wrong_single_cell_beside_a_calculation_that_never_rests_ends() {
+    let mut failed = Vec::new();
+    for moving in ["=RAND()", "=INDIRECT(\"B10\")+1"] {
+        for put_off in [None, Some(0)] {
+            let when = format!("{moving}, put off {put_off:?}");
+            let (mut t, far) = restless(moving, 1);
+            t.wb.create_table_from_query("small", "SELECT * FROM (VALUES (1.0::DOUBLE), (2.0)) v(amount)").unwrap();
+            t.wb.set_sheet_cells(far, &[sheet_input(0, 4, "=INDEX(small[amount],2)")]).unwrap();
+            settle(&mut t);
+            t.wb.set_sheet_cells(far, &[sheet_input(0, 5, "=E1+1")]).unwrap();
+            settle(&mut t);
+            assert_eq!(shows(&t, far, 0, 5), (Some(3.0), false));
+            behind_the_totals(&t, "UPDATE main.small SET amount = 12 WHERE amount = 2");
+            t.wb.put_off_results(put_off);
+            let before = calculations_made(&t, far);
+            server_calculates(&mut t, None).unwrap();
+            let within = calculations_made(&t, far) - before;
+            let mut stores = 0;
+            while t.wb.waiting_cells() > 0 && stores < 10 {
+                let read = t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+                t.wb.store_results(read).unwrap();
+                stores += 1;
+            }
+            let made = calculations_made(&t, far) - before;
+            if within > 3.0 || made > 5.0 || t.wb.waiting_cells() > 0 {
+                failed.push(format!("{when}: {within} calculations within the press, {made} in all, {stores} stores"));
+            }
+            if shows(&t, far, 0, 5) != (Some(13.0), false) {
+                failed.push(format!("{when}: what reads the single cell shows {:?}", shows(&t, far, 0, 5)));
+            }
+            if !t.wb.sheets().calculation().pending || asked_in_file(&t) == "[null]" {
+                failed.push(format!("{when}: it did not end, or nothing says that results may be out of date"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}

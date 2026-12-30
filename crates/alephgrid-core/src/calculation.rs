@@ -122,6 +122,9 @@ impl Workbook {
                 let id = sheet.map(|s| wb.sheets().sheet_id(s)).transpose()?;
                 let rests = !(wb.slots_written && state.pending) || wb.calculate_through(&[id].into())?;
                 asked.insert(id);
+                // It came to rest: what it took does not count against the results still to come.
+                // Those do count, together, so a calculation that never rests ends all the same.
+                wb.passes = 1;
                 wb.note_asked(if rests && !wb.waiting.is_empty() { asked } else { Asked::new() })?;
             }
             wb.block_step(crate::steps::CALCULATED);

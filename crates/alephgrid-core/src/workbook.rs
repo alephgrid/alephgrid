@@ -104,7 +104,8 @@ pub struct Workbook {
     pub(crate) storing: bool,
     /// Calculations asked for by hand that still wait for results (see `calculation.rs`).
     pub(crate) asked: crate::calculation::Asked,
-    /// Calculations of the sheets that they took since someone last changed anything.
+    /// Calculations of the sheets that they took since someone last changed anything. Those within
+    /// a Calculate now that came to rest count as one.
     pub(crate) passes: usize,
     /// The change in progress replaces grids (see [`Workbook::replace_grids`]).
     pub(crate) replacing: bool,
