@@ -88,6 +88,16 @@ fn use_group_separator(use_thousands: bool, digit_index: i32, group_sizes: &str)
 }
 
 pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Formatted {
+    format_as(value_original, format, locale, false)
+}
+
+/// Alephgrid patch: the text that 0.6.0 showed, where a counted time below zero had wrong hours
+/// and minutes (#299). Only for the stored marks of undo steps, see `user_model/steps.rs`.
+pub(crate) fn format_number_for_mark(value: f64, format: &str, locale: &Locale) -> Formatted {
+    format_as(value, format, locale, true)
+}
+
+fn format_as(value_original: f64, format: &str, locale: &Locale, for_mark: bool) -> Formatted {
     let mut parser = Parser::new(format);
     parser.parse();
     let parts = parser.parts;
@@ -205,6 +215,23 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
         ParsePart::Date(p) => {
             let tokens = &p.tokens;
             let mut text = "".to_string();
+            // Split an elapsed time into units by magnitude. Flooring a negative
+            // hour would turn -0:10 into -1:50. A separate negative section
+            // already receives the magnitude and supplies its own sign.
+            let below_zero = !for_mark
+                && value < 0.0
+                && tokens.iter().any(|t| {
+                    matches!(
+                        t,
+                        TextToken::ElapsedHour
+                            | TextToken::ElapsedHourPadded
+                            | TextToken::ElapsedMinute
+                            | TextToken::ElapsedMinutePadded
+                            | TextToken::ElapsedSecond
+                            | TextToken::ElapsedSecondPadded
+                    )
+                });
+            let days = if below_zero { -value } else { value };
             // Alephgrid patch: a time is a fraction of a day, which is seldom exact: 0:13 is
             // 779.9999999 seconds. So it is first taken to the nearest millisecond, or second
             // where seconds are shown, and only then cut into hours, minutes and seconds. What
@@ -225,9 +252,9 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
                     (days * 86_400_000.0).round() / 1000.0
                 }
             };
-            let elapsed = whole(value);
-            let mut day = value as i64;
-            let mut time = whole(value.fract());
+            let elapsed = whole(days);
+            let mut day = days as i64;
+            let mut time = whole(days.fract());
             if time >= 86_400.0 {
                 day += 1;
                 time = 0.0;
@@ -235,7 +262,25 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
             let hours = (time / 3600.0).floor();
             let minutes = ((time - hours * 3600.0) / 60.0).floor();
             let seconds = (time - hours * 3600.0 - minutes * 60.0).round();
-            let date = from_excel_date(day).ok();
+            // There is no day before the first one, whatever else the format counts.
+            let date = if below_zero {
+                None
+            } else {
+                from_excel_date(day).ok()
+            };
+            // What shows as zero has no sign, as with other numbers: 0:00 and not -0:00.
+            let shows_time = tokens.iter().any(|t| match t {
+                TextToken::ElapsedHour | TextToken::ElapsedHourPadded => elapsed >= 3600.0,
+                TextToken::ElapsedMinute | TextToken::ElapsedMinutePadded => elapsed >= 60.0,
+                TextToken::ElapsedSecond | TextToken::ElapsedSecondPadded => elapsed >= 1.0,
+                TextToken::Hour | TextToken::HourPadded => hours > 0.0,
+                TextToken::Minute | TextToken::MinutePadded => minutes > 0.0,
+                TextToken::Second | TextToken::SecondPadded => seconds > 0.0,
+                _ => false,
+            });
+            if below_zero && shows_time {
+                text.push('-');
+            }
             for token in tokens {
                 match token {
                     TextToken::Literal(c) => {

@@ -437,13 +437,40 @@ Regression: `formatter/test/test_day_first.rs`; alephgrid-core `sheets::times::t
 
 Not changed: formats that the lexer does not take for a date, such as `[mm]:ss` and `h AM/PM`, give the number.
 
-Regression: alephgrid-core `tests::elapsedtimes`, `tests::carried`. Only the tests of alephgrid-core and the
-server suites `api` and `sheettables` were run with this patch, not the engine's own suite.
+Regression: alephgrid-core `tests::elapsedtimes`, `tests::carried`.
+
+## Counted times below zero (#299; 30 December 2026)
+
+- `formatter/format.rs`: a format that counts hours, minutes or seconds (`[h]`, `[m]`, `[s]`) splits the size of
+  a number below zero into its units and puts the sign in front. Ten minutes below zero showed `-1:50` in
+  `[h]:mm` and shows `-0:10`. A section of the format for numbers below zero still has its own sign.
+- What shows as zero has no sign: ten seconds below zero are `0:00` in `[h]:mm`. A day beside counted hours is
+  still an error below zero.
+- `user_model/steps.rs`: the marks of cells use the text that 0.6.0 showed (`format_number_for_mark`). Marks are
+  stored, and undo compares them: with the new text it would refuse the steps that 0.6.0 stored, and 0.6.0 those
+  of this version.
+
+Not changed: `h:mm` without brackets still shows a number below zero with the wrong hour: `-3:30` for minus 2:30.
+
+Regression: `formatter/test/test_time.rs`; alephgrid-core `tests::elapsedtimes` (`issue_299_...`), `tests::carried`.
+
+## Undo of a typed input takes its format away (#149; 30 December 2026)
+
+- `user_model/undo_redo.rs`: undoing a `SetCellValue` over a cell that did not exist removes the cell. It only
+  cleared the contents, so a format that came with the input (`15%`, a date, `[h]:mm` through a formula) stayed
+  on the empty cell. Without the cell, the format of the row or column counts again.
+- `user_model/common.rs`, `user_model/links.rs`: a typed input over a cell that a formula fills records an empty
+  cell with the format of that cell, as deleting rows does. It recorded no cell, and undo would lose the format.
+  The shape of the stored steps is the same.
+- `user_model/steps.rs`: the steps that 0.6.0 stored say "no cell" there. `replay_step` notes the style of each cell
+  that such an undo removes. When a formula fills the cell again, the style goes back on it, or the step before
+  would be refused. The same while a formula waits, in manual calculation. An empty cell stays without a format.
+
+Regression: alephgrid-core `tests::steps`, with steps as 0.6.0 stored them.
 
 ## The engine's own suite (25 December 2026)
 
-Last rerun on 27 December 2026, before "The editor shows all of a time" and with every other patch above:
-2787 pass, none fails, 8 ignored (as upstream).
+Last rerun on 31 December 2026, with every patch above: 2788 pass, none fails, 8 ignored (as upstream).
 Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
 `fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
 sheet without meaning to; that case has its own test now).
