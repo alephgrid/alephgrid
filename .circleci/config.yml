@@ -193,11 +193,10 @@ commands:
           command: |
             echo "deadline=$(( $(date +%s) + << parameters.minutes >> * 60 ))" > ~/ci-env
             echo 'left() { local s=$(( deadline - $(date +%s) )); echo $(( s > 1 ? s : 1 )); }' >> ~/ci-env
-            # TO FILL IN, both together: a rustup version (1.28.0 or later), and the hash that stands in
+            # Version and checksum belong together: a rustup version (1.28.0 or later), and the hash that stands in
             # https://static.rust-lang.org/rustup/archive/<version>/x86_64-pc-windows-msvc/rustup-init.exe.sha256
-            # Every Windows job stops here until both are set.
-            rustup_version=
-            rustup_sha256=
+            rustup_version=1.29.4
+            rustup_sha256=0dc87b5146cae6cc2f7dd73ba0c44d5937cdbb50b3937d6a5bb3b9a8f303876b
             [ -n "$rustup_version" ] && [ -n "$rustup_sha256" ] || { echo "rustup is not pinned: set rustup_version and rustup_sha256 in .circleci/config.yml, windows-setup" >&2; exit 1; }
             curl -fsSL -o ~/rustup-init.exe "https://static.rust-lang.org/rustup/archive/$rustup_version/x86_64-pc-windows-msvc/rustup-init.exe"
             got=$(sha256sum < ~/rustup-init.exe | cut -d' ' -f1)
