@@ -642,7 +642,7 @@ fn plain_start(text: &str) -> &str {
 /// or without `\\?\`; on Windows also other capitals, such as those of the drive.
 fn after_folder<'a>(text: &'a str, folder: &str) -> Option<&'a str> {
     let any_capitals = folder.starts_with(r"\\") || has_drive(folder);
-    if folder.starts_with(BETWEEN) && !text.starts_with(BETWEEN) && !has_drive(plain_start(folder)) {
+    if !has_drive(plain_start(folder)) && folder.starts_with(BETWEEN) != text.starts_with(BETWEEN) {
         return None;
     }
     let mut rest = plain_start(text);
@@ -661,14 +661,17 @@ fn after_folder<'a>(text: &'a str, folder: &str) -> Option<&'a str> {
 
 /// `text` without the `folders` that lead to the file called `disk`, which people call `said`.
 /// Only looks at its arguments, so that the paths of every system can be tested on each.
+///
+/// The time grows with the length of `text`, which can be megabytes: an error can quote a value
+/// whole. So a run of separators is one step, and never looked through again from its middle.
 fn without_folders(text: &str, folders: &[String], disk: &str, said: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        // A relative folder is not the end of a word or of a longer path.
-        let inside = out.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.' || BETWEEN.contains(&c));
-        let found = folders.iter().filter(|f| f.starts_with(BETWEEN) || has_drive(f) || !inside).find_map(|f| after_folder(rest, f));
-        rest = match found {
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let rest = &text[at..];
+        // A path starts here, and not in the middle of a word or of a longer path.
+        let starts = !text[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '-') || BETWEEN.contains(&c));
+        let after = match folders.iter().filter(|_| starts).find_map(|f| after_folder(rest, f)) {
             Some(file) => match after_name(file, disk) {
                 Some(after) => {
                     out.push_str(said);
@@ -677,10 +680,12 @@ fn without_folders(text: &str, folders: &[String], disk: &str, said: &str) -> St
                 None => file,
             },
             None => {
-                out.push(c);
-                &rest[c.len_utf8()..]
+                let after = if BETWEEN.contains(&c) { rest.trim_start_matches(BETWEEN) } else { &rest[c.len_utf8()..] };
+                out.push_str(&rest[..rest.len() - after.len()]);
+                after
             }
         };
+        at = text.len() - after.len();
     }
     out
 }
@@ -697,13 +702,14 @@ pub fn without_folder(text: &str, path: &Path, said: &str) -> String {
 
 /// The text with only the names of the files it tells: where the server keeps them is not told.
 /// `kept` is the file on disk and the name to say instead; the copy of an Arrow file has more
-/// after it.
-fn without_paths(text: &str, kept: Option<(&Path, &str)>) -> String {
+/// after it. `windows` says whose paths they are: elsewhere `C:\x` and `\\x` are no paths, but
+/// can be a person's own value or the name of a column.
+fn without_paths(text: &str, kept: Option<(&Path, &str)>, windows: bool) -> String {
     let text = kept.map_or_else(|| text.to_string(), |(path, said)| without_folder(text, path, said));
     let kept = kept.map(|(path, said)| (path.file_name().unwrap_or_default().to_string_lossy(), said));
     // Any other file that is quoted, wherever it is.
-    let name = |(i, part): (usize, &str)| match part.rsplit(BETWEEN).next() {
-        Some(name) if i % 2 == 1 && (part.starts_with('/') || part.starts_with(r"\\") || has_drive(part)) => {
+    let name = |(i, part): (usize, &str)| match part.rsplit(|c| c == '/' || windows && c == '\\').next() {
+        Some(name) if i % 2 == 1 && (part.starts_with('/') || windows && (part.starts_with(r"\\") || has_drive(part))) => {
             kept.as_ref().and_then(|(disk, said)| Some(format!("{said}{}", after_name(name, disk)?))).unwrap_or_else(|| name.to_string())
         }
         _ => part.to_string(),
@@ -743,7 +749,7 @@ pub(crate) fn explain_error_in<P: AsRef<Path> + ?Sized>(raw: &str, kept: Option<
             misfits: None,
         },
         None => {
-            let first = &without_paths(raw.lines().next().unwrap_or(raw).trim(), kept);
+            let first = &without_paths(raw.lines().next().unwrap_or(raw).trim(), kept, cfg!(windows));
             let message = if first.starts_with("INTERRUPT") {
                 "Cancelled.".to_string()
             } else if first.contains("No files found") || first.contains("No such file") {
@@ -864,7 +870,57 @@ mod tests {
             assert_eq!(told(other, &[plain]), other);
         }
         // Quoted files that are not the one that is read.
-        assert_eq!(without_paths(r#"in "C:\data\x\a.csv" and "\\?\C:\data\b.csv": the value "\N" is odd"#, None), r#"in "a.csv" and "b.csv": the value "\N" is odd"#);
+        let text = r#"in "C:\data\x\a.csv" and "\\?\C:\data\b.csv": the value "\N" is odd"#;
+        assert_eq!(without_paths(text, None, true), r#"in "a.csv" and "b.csv": the value "\N" is odd"#);
+    }
+
+    /// Elsewhere the same signs are a person's own text, which stays whole.
+    #[test]
+    fn issue_357_a_value_like_a_windows_path_is_whole_on_other_systems() {
+        let kept = Some((Path::new("/data/2408/q_4.parquet"), "q?4.parquet"));
+        for text in [r#"the value "C:\Users\ada\x.csv" is odd"#, r#"the column "\\server\share" is odd"#, r#"the value "C:/x/y" is odd"#] {
+            assert_eq!(without_paths(text, kept, false), text);
+            assert_ne!(without_paths(text, kept, true), text);
+        }
+        assert_eq!(without_paths(r#"in "/srv/x/a\b.csv""#, kept, false), r#"in "a\b.csv""#);
+        assert_eq!(without_paths(r#"in "/data/2408/q_4.parquet": "C:\x""#, kept, false), r#"in "q?4.parquet": "C:\x""#);
+    }
+
+    #[test]
+    fn issue_357_only_a_whole_path_is_taken_for_the_folder() {
+        let folders = ["/data/2408".to_string(), r"C:\data\2408".to_string(), "data/2408".to_string()];
+        for text in ["in '/backup/data/2408/q_4.csv'", r"in 'D:\old\data\2408\q_4.csv'", "in '/old.d/data/2408/q_4.csv'", "in 'my-data/2408/q_4.csv'", "in '/x//data/2408/q_4.csv'"] {
+            assert_eq!(without_folders(text, &folders, "q_4.csv", "q?4.csv"), text);
+        }
+        for text in ["/data/2408/q_4.csv", "in:/data/2408/q_4.csv", "in '//data//2408//q_4.csv", "in (data/2408/q_4.csv"] {
+            assert!(without_folders(text, &folders, "q_4.csv", "q?4.csv").ends_with("q?4.csv"), "{text}");
+        }
+        // A relative folder is not the same one at the root.
+        assert_eq!(without_folders("in '/data/2408/q_4.csv'", &folders[2..], "q_4.csv", "q?4.csv"), "in '/data/2408/q_4.csv'");
+    }
+
+    /// An error can quote a value of many megabytes. (Looking through a run again from each of
+    /// its signs took hours for these.)
+    #[test]
+    fn issue_357_a_very_long_message_takes_no_longer_than_its_length() {
+        const LONG: usize = 4 << 20;
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let folders = ["/data/data/data/2408".to_string(), r"\\?\C:\data\2408".to_string(), "data/data/2408".to_string()];
+            for unit in ["/", "\\", "/\\", "\\/", "?/", "/?", r"\\?\", r"\?\UNC\", "/data", "/data//", "data/", "C:/", "a", "'/"] {
+                let value = unit.repeat(LONG / unit.len());
+                let text = format!("Could not convert string '{value}' to INT64");
+                let start = std::time::Instant::now();
+                assert_eq!(without_folders(&text, &folders, "q_4.csv", "q?4.csv"), text, "{unit:?}");
+                eprintln!("{unit:?}: {:?}", start.elapsed());
+            }
+            // One long run after each part of a folder.
+            let run = "/".repeat(LONG);
+            let text = format!("'{run}data{run}data{run}data{run}2408{run}q_4.csv'");
+            assert_eq!(without_folders(&text, &folders, "q_4.csv", "q?4.csv"), "'q?4.csv'");
+            done.send(()).unwrap();
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(120)).expect("a message of 4 MB is cleaned in time");
     }
 
     /// The ways a Windows path is written: resolved, plain, with `/`, and quoted.
