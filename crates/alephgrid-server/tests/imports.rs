@@ -658,7 +658,7 @@ async fn issue_335_a_direct_import_named_like_a_device_is_kept_under_another_nam
     let headers: String = local.iter().map(|(k, v)| format!("{k}: {}\r\n", v.to_str().unwrap())).collect();
     let body = "city,people\nPune,7\nOslo,3\n";
     let mut wrong = Vec::new();
-    for (name, table) in [("con.csv", "con"), ("COM1", "COM1"), ("lpt9.old.csv", "lpt9"), ("a.csv:x", "a"), ("q?4.csv", "q_4"), ("q\n4.csv", "q_4"), ("q\04.csv", "q_4"), ("sales.csv ", "sales"), ("plain.csv", "plain")] {
+    for (name, table) in [("con.csv", "con"), ("COM1", "COM1"), ("lpt9.old.csv", "lpt9"), ("a.csv:x", "a"), ("q?4.csv", "q_4"), ("q\n4.csv", "q_4"), ("q\x004.csv", "q_4"), ("sales.csv ", "sales"), ("plain.csv", "plain")] {
         let wb = server.create_workbook("direct").await;
         let mut c = tokio::net::TcpStream::connect(server.addr).await.unwrap();
         let path = format!("/api/workbooks/{wb}/import?filename={}", urlencode(name));
