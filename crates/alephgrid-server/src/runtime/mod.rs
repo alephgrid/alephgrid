@@ -511,7 +511,17 @@ pub fn store_spec(control: &Path, spec: &RuntimeSpec) -> Result<String> {
     Ok(id)
 }
 
+/// Whether `id` looks like one that [`RuntimeSpec::id`] makes.
+fn is_spec_id(id: &str) -> bool {
+    id.strip_prefix("rs-").is_some_and(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// The spec stored under `id`. The id can come from a stranger's backup (`workbook.json`): no
+/// path is made of one that does not look like a spec's.
 pub fn load_spec(control: &Path, id: &str) -> Result<RuntimeSpec> {
+    if !is_spec_id(id) {
+        bail!("runtime spec {id:?} is missing");
+    }
     let path = control.join("specs").join(format!("{id}.json"));
     let spec: RuntimeSpec = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("runtime spec {id} is missing"))?)?;
     if spec.id() != id {
@@ -524,6 +534,28 @@ pub fn load_spec(control: &Path, id: &str) -> Result<RuntimeSpec> {
 mod tests {
     use super::AllocationState::*;
     use super::*;
+
+    #[test]
+    fn issue_335_a_spec_is_only_read_by_an_id_that_was_made_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = RuntimeSpec::current();
+        let id = store_spec(dir.path(), &spec).unwrap();
+        assert!(is_spec_id(&id), "{id}");
+        assert_eq!(load_spec(dir.path(), &id).unwrap(), spec);
+        // Each of these names a file that is there; a file that is opened is said not to match.
+        let specs = dir.path().join("specs");
+        let bytes = std::fs::read(specs.join(format!("{id}.json"))).unwrap();
+        for name in ["rs-0123456789abcde", "rs-0123456789abcdef0", "rs-0123456789abcdeg", "xx-0123456789abcdef", "0123456789abcdef"] {
+            std::fs::write(specs.join(format!("{name}.json")), &bytes).unwrap();
+        }
+        // Not on Windows, where this would be the console.
+        #[cfg(unix)]
+        std::fs::write(specs.join("con.json"), &bytes).unwrap();
+        for other in ["", "con", "../specs/con", &format!("../specs/{id}"), &format!("{id}/../{id}"), "rs-0123456789abcde", "rs-0123456789abcdef0", "rs-0123456789abcdeg", "xx-0123456789abcdef", "0123456789abcdef"] {
+            let e = format!("{:#}", load_spec(dir.path(), other).unwrap_err());
+            assert!(e.ends_with("is missing"), "{other:?}: {e}");
+        }
+    }
 
     #[test]
     fn only_listed_transitions_are_allowed() {

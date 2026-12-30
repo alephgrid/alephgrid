@@ -17,6 +17,7 @@ pub mod library;
 pub mod mcp;
 pub mod offsite;
 pub mod metrics;
+pub mod names;
 pub mod openapi;
 pub mod ops;
 pub mod preview;
