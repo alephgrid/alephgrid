@@ -742,11 +742,21 @@ Formulas follow every change. For a heavy workbook you can calculate by hand.
 - **Manual.** Formulas keep their results. A formula you write gets a result at once, from what the other
   cells hold. The status bar says *Results may be out of date* until someone calculates. *Calculate now*
   (F9) does all sheets, *Calculate sheet* (Shift+F9) the open one.
+- **Formulas over Tables.** Both commands also work these out again from the rows, whatever result was
+  kept before. Over a large Table a cell shows its earlier result, marked as waiting, until the new one is
+  there. When you calculate by hand, the formulas that read it follow then, also through other Tables,
+  and are marked as waiting until that. This goes on after the workbook was closed. *Calculate sheet*
+  does so for the formulas of that sheet only. Edits made while a cell still waits are worked out with it.
+  Some calculations never come to rest, for example when a Table reads a cell with `RAND()` and a total of
+  that Table is on a sheet. By hand, such a calculation stops after a few rounds. The cells keep the results
+  they have, and the status bar goes on saying *Results may be out of date*.
 - **Circular references.** A formula that reads its own result is an error. *Calculate them in rounds*
   allows it: the rounds stop when no result changes by the number you set, or after the most rounds.
 
 Limits: formulas of Tables and calculated columns always follow their data. A circular reference
-through an array stays an error. Undo does not take back these options or a calculation.
+through an array stays an error. Undo does not take back these options or a calculation. When you
+calculate by hand, a change of a Table updates the formulas over it, but a formula that only reads their
+results stays out of date until the next *Calculate now*.
 
 ## Links to other workbooks
 

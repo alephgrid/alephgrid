@@ -36,7 +36,8 @@ const WAITING: &str = "waiting_cells";
 /// `_rf_meta` key of the Tables, in lower case, whose grid may show rows that its filters and
 /// sort would not give, while formulas read them (see [`Workbook::note_shown_rows`]).
 const SHOWN_ROWS: &str = "shown_rows";
-/// The operation storing results is recorded as, when it changed what a Table shows.
+/// The operation storing results is recorded as, when it changed what a Table shows. Only
+/// [`Workbook::calculated`] marks a change as one that stores results.
 pub(crate) const OP: &str = "calculate";
 /// Only marks results as out of date (see [`Workbook::renew_filter_dates`]): nothing is worked out
 /// within it, and it is no revision.
@@ -203,6 +204,7 @@ impl Workbook {
         }
         let before = self.revision()?;
         let m = Mutation { id: None, op: OP, actor: None, summary: "Calculated formulas over Tables".into() };
+        self.storing = true;
         let (revision, cells) = self.run_mutation(&m, None, f, |_| None)?;
         Ok(StoredCells { cells: cells || self.derived_sheets, revision: (revision > before).then_some(revision), waiting: self.waiting.len() })
     }
@@ -229,6 +231,7 @@ impl Workbook {
             self.sheets().set_slot_values(&new, &kept)?;
             self.save_sheets()?;
         }
+        self.go_on_calculating(!new.is_empty())?;
         Ok(!new.is_empty())
     }
 
@@ -251,6 +254,7 @@ impl Workbook {
     pub(crate) fn load_waiting(&mut self) {
         let waiting = waiting(&self.conn).unwrap_or_default();
         self.show_waiting(waiting);
+        self.asked = crate::calculation::asked(&self.conn).unwrap_or_default();
     }
 
     /// As the workbook is opened: the grid builds its rows anew, without those that had left the
