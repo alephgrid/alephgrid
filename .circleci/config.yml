@@ -572,7 +572,8 @@ jobs:
             cargo_v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
             [ "$v" = "$cargo_v" ] || { echo "release_version $v is not Cargo.toml's $cargo_v"; exit 1; }
             [ "${CIRCLE_TAG:-}" = "v$v" ] || { echo "run the release on tag v$v (this is '${CIRCLE_TAG:-no tag}')"; exit 1; }
-            grep -q "^## $v" CHANGELOG.md || { echo "CHANGELOG.md has no '## $v' section"; exit 1; }
+            # The whole version: "## 1.2.0-rc.1" is not the section of 1.2.0.
+            awk -v h="## $v" '$0 == h || index($0, h " ") == 1 { found = 1 } END { exit !found }' CHANGELOG.md || { echo "CHANGELOG.md has no '## $v' section"; exit 1; }
       - run:
           name: The tagged commit is on main
           command: |
@@ -752,24 +753,80 @@ jobs:
             done
             cp LICENSE NOTICE THIRD-PARTY-NOTICES.md "$ctx/"
             echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${GITHUB_USER:?set GITHUB_USER in the release context}" --password-stdin
+            # People who name no tag get "latest". A pre-release must not move it.
+            tags=(-t ghcr.io/alephgrid/alephgrid:"$v" -t ghcr.io/alephgrid/alephgrid:latest)
+            case "$v" in *-*)
+              tags=(-t ghcr.io/alephgrid/alephgrid:"$v")
+              echo "$v is a pre-release: the image gets only its version tag, and latest stays where it is" ;;
+            esac
             docker buildx build -f Dockerfile.release --platform linux/amd64,linux/arm64 \
               --label org.opencontainers.image.source=https://github.com/alephgrid/alephgrid \
               --label org.opencontainers.image.version="$v" --label org.opencontainers.image.licenses=Apache-2.0 \
-              -t ghcr.io/alephgrid/alephgrid:"$v" -t ghcr.io/alephgrid/alephgrid:latest --push "$ctx"
+              "${tags[@]}" --push "$ctx"
 
+  # Publishes with npm trusted publishing (a short-lived token from CircleCI, nothing stored), or with
+  # NPM_TOKEN while the release context still has one (docs/RELEASING.md, "npm: trusted publishing").
   release-npm:
-    executor: node
+    # Not the shared executor: trusted publishing needs Node 22.14.0 or later.
+    docker:
+      - image: cimg/node:22.14
+    resource_class: medium
     steps:
       - checkout
       - attach_workspace:
           at: .
+      - run:
+          name: npm (pinned; the one that comes with Node 22 is too old for trusted publishing)
+          command: |
+            # Version and checksum belong together; update both in one pull request (docs/CI.md,
+            # "Release safety"). The checksum is the sha512 that the registry lists as dist.integrity.
+            v=11.21.3
+            sha512="5Cf+jE+XctbhH/zjOOqXC+ity7eec/Tkk4Ql38tf6w+1htp2wYPHmE4c1R1Es3DY227Ac14+SLrlYJwkBicbTg=="
+            f="$HOME/npm-$v.tgz"
+            curl -fsSL -o "$f" "https://registry.npmjs.org/npm/-/npm-$v.tgz"
+            got=$(node -p 'require("crypto").createHash("sha512").update(require("fs").readFileSync(process.argv[1])).digest("base64")' "$f")
+            [ "$got" = "$sha512" ] || { echo "npm $v has the sha512 $got, expected $sha512: not installing it" >&2; exit 1; }
+            # A folder of its own: npm does not replace itself while it runs, and no sudo is needed.
+            npm install --global --prefix "$HOME/npm-cli" --ignore-scripts --no-audit --no-fund "$f"
+            echo 'export PATH="$HOME/npm-cli/bin:$PATH"' >> "$BASH_ENV"
+      - run:
+          name: Node and npm are new enough for trusted publishing
+          command: |
+            node=$(node --version) npm=$(npm --version)
+            echo "node $node, npm $npm"
+            at_least() { # name, version, oldest that works
+              printf '%s\n%s\n' "$3" "$2" | sort -V -C || { echo "$1 $2 is too old: this job needs $3 or later" >&2; exit 1; }
+            }
+            at_least Node "${node#v}" 22.14.0
+            at_least npm "$npm" 11.21.0
       - run:
           name: npm packages (platform packages, wait, then the launcher), skipping only our own earlier publish
           no_output_timeout: 20m
           command: |
             v="<< pipeline.parameters.release_version >>"
             node tools/release/npm.mjs "$v" dist npm-out
-            echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN:?set NPM_TOKEN in the release context}" > ~/.npmrc
+            # Never print a token here, or a part of one.
+            oidc_token() {
+              NPM_ID_TOKEN=$(circleci run oidc get --claims '{"aud": "npm:registry.npmjs.org"}') || NPM_ID_TOKEN=""
+              if [ -z "$NPM_ID_TOKEN" ]; then
+                echo "cannot publish to npm: NPM_TOKEN is not set and CircleCI gave no OIDC token for trusted publishing (docs/RELEASING.md)" >&2
+                exit 1
+              fi
+              export NPM_ID_TOKEN   # npm publish exchanges it for a token of its own
+            }
+            if [ -n "${NPM_TOKEN:-}" ]; then
+              echo "Publishing to npm with the token NPM_TOKEN of the release context"
+              unset NPM_ID_TOKEN
+              echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > ~/.npmrc
+            else
+              echo "Publishing to npm with trusted publishing (OIDC): NPM_TOKEN is not set"
+            fi
+            # People install the dist-tag "latest", npm's default. A pre-release must not move it.
+            tag=()
+            case "$v" in *-*)
+              tag=(--tag next)
+              echo "$v is a pre-release: npm gets it under the dist-tag next, and latest stays where it is" ;;
+            esac
             publish() {
               local d=$1 name published local
               name=$(node -p "require('./$d/package.json').name")
@@ -783,7 +840,10 @@ jobs:
                 echo "$name@$v is on npm with other contents ($published, this build is $local): not publishing on top of it" >&2
                 exit 1
               fi
-              (cd "$d" && npm publish --access public)
+              # A fresh token for each package: this job can wait long before the launcher. Without
+              # one the job stops at the first package, before anything is published.
+              if [ -z "${NPM_TOKEN:-}" ]; then oidc_token; fi
+              (cd "$d" && npm publish --access public "${tag[@]}")
             }
             platforms=()
             for d in npm-out/cli-*; do

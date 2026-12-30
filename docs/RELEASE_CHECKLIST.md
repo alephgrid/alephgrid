@@ -118,8 +118,11 @@ Still to decide before the tag:
       detection and three-way revert. Their tests were not yet run when this was written.
       Ship them in 0.5.0 once the test phase passes, or hold them for 0.6.0.
 - [ ] `--legacy-writing-tokens` is promised for this release only: confirm it goes in 0.6.0.
-- [ ] npm publishing moves off tokens that bypass two-factor authentication before January
-      2027 ([RELEASING.md](RELEASING.md)).
+- [ ] npm publishing moves to trusted publishing before January 2027. The release job can do it.
+      Still to do: take `NPM_TOKEN` out of the `release` context, add the trusted publisher to
+      the five packages on npm, and publish a pre-release under `next` within 2 days. When that
+      worked, revoke the token and turn off publishing with tokens on npm
+      ([RELEASING.md](RELEASING.md#npm-trusted-publishing)).
 
 ## 7. On release day
 
