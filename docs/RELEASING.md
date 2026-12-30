@@ -180,7 +180,7 @@ Then, in a clean checkout of the tag:
    files of the release, which are not needed here.
 2. Build the packages: `node tools/release/npm.mjs X.Y.Z dist npm-out`. It needs `unzip`.
 3. In each of the five folders `npm-out/cli-*`, run `npm publish --access public` with the tag.
-   The Windows package is in `npm-out/cli-win32-x64`. Leave out a package that already has this
+   Start with the Windows package, in `npm-out/cli-win32-x64`. Leave out a package that already has this
    version.
 4. Wait until npm serves all five:
 
@@ -250,9 +250,10 @@ mistakes; it is read from the tag, so it does not replace the settings.
    * builds for Windows in two jobs, because an uncached build takes longer than the hour a job may
      last: `release-windows-duckdb` compiles DuckDB, `release-windows` the rest (measured without a
      cache on 25 December 2026: 40 and 35 minutes);
-   * on Windows, also runs every Rust suite (`windows-compile`, then `windows`) and installs the npm
-     package, the wheel and the zip (with `tools/install.ps1`) from the built files, on another
-     machine (`release-windows-install`);
+   * on Windows, also runs every Rust suite (`windows-compile`, then `windows` on three machines).
+     If `windows-compile` runs out of time, re-run the workflow from the failed job: it goes on with
+     what was compiled. Another machine installs the npm package, the wheel and the zip (with
+     `tools/install.ps1`) from the built files (`release-windows-install`);
    * writes CycloneDX SBOMs (`release-sbom`): `alephgrid-VERSION-TARGET.cdx.json` for the Rust
      crates linked into each binary (cargo-cyclonedx, pinned) and `alephgrid-VERSION-web.cdx.json`
      for the web bundle (`npm sbom` production dependencies, none today, plus vite's
@@ -266,8 +267,9 @@ mistakes; it is read from the tag, so it does not replace the settings.
 6. In CircleCI, approve `approve-publish`. Then, in parallel: the release is published, the
    image `ghcr.io/alephgrid/alephgrid:X.Y.Z` and `:latest` is pushed for amd64 and arm64 (a
    [pre-release](#pre-releases) leaves `:latest` alone), the npm packages are published (see
-   [npm: trusted publishing](#npm-trusted-publishing); the platform packages first; then the job
-   waits, up to 15 minutes, until npm serves all of them; then `alephgrid`; already published
+   [npm: trusted publishing](#npm-trusted-publishing); the platform packages first, Windows before
+   the others, so that a mistake in its setup on npm stops the job at once; then the job waits,
+   up to 15 minutes, until npm serves all of them; then `alephgrid`; already published
    versions are skipped, so the step can be re-run), and the five wheels are uploaded to PyPI (a
    wheel already there with the same bytes is skipped; any other file under that name stops the
    job). PyPI versions follow PEP 440: `X.Y.Z` stays `X.Y.Z`, `X.Y.Z-rc.N` becomes `X.Y.ZrcN`.
@@ -282,13 +284,15 @@ draft is replaced. Once published, a version is never replaced: release X.Y.Z+1.
 ## The Windows part alone
 
 `tools/ci.sh windows-release my-branch` runs the Windows part of a release on a branch: release build,
-smoke tests, zip, SBOM, the artifact check, and installing each package from the built files. It
-publishes nothing and uses no secrets. Run it after a change to the packaging or to the dependencies.
-Unlike a release, it keeps a cache of the build.
+smoke tests, zip, SBOM, the artifact check, installing each package from the built files, and the
+Windows tests as a release runs them, compiled without a cache. It publishes nothing and uses no
+secrets. Run it after a change to the packaging or to the dependencies.
+Unlike a release, it keeps a cache of the compiled DuckDB for the program.
 
 To try that build, open the job `release-windows` in CircleCI and choose *Artifacts*. The zip is
 `windows-zip/alephgrid-VERSION-x86_64-pc-windows-msvc.zip`, and its checksum is beside it. It is there
 once that job is green, also when a later job fails. CircleCI deletes artifacts after a time.
+This zip is for trying only. Do not pass it on: it can be built from a cache that any branch can write.
 
 ## Pre-releases
 

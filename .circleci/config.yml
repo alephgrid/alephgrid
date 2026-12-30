@@ -17,8 +17,9 @@
 #   windows  run_windows = true (tools/ci.sh windows): the native Windows build, its tests and a
 #            smoke test, alone
 #   windows-release  run_windows_release = true (tools/ci.sh windows-release): the Windows part of a
-#            release, on a branch: release build, zip, SBOM, and installing the npm package, the
-#            wheel and tools/install.ps1 from the files it built. Publishes nothing.
+#            release, on a branch: release build, zip, SBOM, installing the npm package, the
+#            wheel and tools/install.ps1 from the files it built, and the Windows tests as a
+#            release runs them. Publishes nothing.
 #
 # A failing test fails its job in every tier: no retries, no "|| true" (tools/test_gate.py checks).
 
@@ -68,7 +69,8 @@ executors:
 # Caches. A job of any branch can write a cache under any key, so a release takes nothing from the
 # shared ones: its npm packages and crates come from the registries, checked against the lock
 # files. Its test jobs share a cargo cache of their own pipeline. The jobs that make what is
-# published (release-*) restore no cache at all.
+# published (release-*) restore no shared cache. release-windows takes DuckDB from a cache of its
+# own pipeline, and unpacks it only if it has the checksum that came through the workspace.
 #
 # A cargo cache holds the dependencies only. Our own crates are compiled in every run, so their
 # artifacts would only make the cache slower to fetch. Clippy has a cache of its own: it keeps
@@ -174,6 +176,11 @@ commands:
             source "$BASH_ENV"
             node --version && npm --version
   windows-setup:
+    parameters:
+      # From now until the long commands stop. A job may last an hour; the rest is for what follows.
+      minutes:
+        type: integer
+        default: 56
     steps:
       - run:
           name: Do not scan every file of this throwaway machine while building
@@ -183,12 +190,16 @@ commands:
       - run:
           name: Rust (from rust-toolchain.toml), Node 22 and Python
           command: |
-            echo "deadline=$(( $(date +%s) + 56 * 60 ))" > ~/ci-env
+            echo "deadline=$(( $(date +%s) + << parameters.minutes >> * 60 ))" > ~/ci-env
             echo 'left() { local s=$(( deadline - $(date +%s) )); echo $(( s > 1 ? s : 1 )); }' >> ~/ci-env
             curl -fsSL -o ~/rustup-init.exe https://win.rustup.rs/x86_64
             ~/rustup-init.exe -y --profile minimal --default-toolchain none
             v=22.12.0
+            # Version and checksum belong together: the line for win-x64.zip in the version's SHASUMS256.txt.
+            sha256=TO-BE-FILLED-BY-THE-ORCHESTRATOR
             curl -fsSL -o ~/node.zip "https://nodejs.org/dist/v$v/node-v$v-win-x64.zip"
+            got=$(sha256sum < ~/node.zip | cut -d' ' -f1)
+            [ "$got" = "$sha256" ] || { echo "Node $v has the sha256 $got, expected $sha256: not using it" >&2; exit 1; }
             unzip -q ~/node.zip -d ~
             echo "export PATH=\"$HOME/node-v$v-win-x64:$HOME/.cargo/bin:\$PATH\"" >> ~/ci-env
             source ~/ci-env
@@ -197,23 +208,34 @@ commands:
             rustc -vV; node --version; python --version; nproc
 
 jobs:
-  # The native Windows build (tools/ci.sh windows). Two machines, so that all of it fits in an
-  # hour: the first runs the library tests, the second the smoke test and the server's suites.
+  # The native Windows build (tools/ci.sh windows). Three machines, so that all of it fits in an
+  # hour: two share the library tests, the third runs the smoke test and the server's suites.
   # Stages run in order and the first that fails ends the job. Each long command stops at a
   # deadline counted from the start, which caps what one run can cost and leaves time to keep
   # the cache.
   #
   # A release starts without a cache, and compiling everything then takes most of the hour. So it
-  # runs this job twice: first with `compile_only`, on one machine, which keeps what it compiled
-  # for its own pipeline; then the tests.
+  # runs this job twice with `cache: pipeline`: first with `compile_only`, on one machine, which
+  # keeps what it compiled for its own pipeline; then the tests. When the first runs out of time it
+  # keeps what is ready, and a re-run of the failed job goes on from there. tools/ci.sh
+  # windows-release runs both in the same form.
   windows:
     parameters:
       compile_only:
         type: boolean
         default: false
+      # The parts of tools/windows_tests.sh; only `compile_only` may have another number.
       machines:
         type: integer
-        default: 2
+        default: 3
+      # shared: between runs, by Cargo.lock. pipeline: nothing from other runs.
+      cache:
+        type: enum
+        enum: [shared, pipeline]
+        default: shared
+      minutes:
+        type: integer
+        default: 56
     machine:
       image: windows-server-2022-gui:current
     resource_class: windows.medium
@@ -229,7 +251,8 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - checkout
-      - windows-setup
+      - windows-setup:
+          minutes: << parameters.minutes >>
       - run:
           name: "Stage 1: client (npm ci, tsc, build)"
           command: |
@@ -238,13 +261,16 @@ jobs:
             npx tsc --noEmit
             npm run build
       - when:
-          condition: << pipeline.parameters.run_release >>
+          condition:
+            equal: [pipeline, << parameters.cache >>]
           steps:
+            # The newest one of this pipeline.
             - restore_cache:
                 keys:
-                  - release-win-cargo-<< pipeline.id >>
+                  - release-win-cargo-<< pipeline.id >>-
       - unless:
-          condition: << pipeline.parameters.run_release >>
+          condition:
+            equal: [pipeline, << parameters.cache >>]
           steps:
             - restore_cache:
                 keys:
@@ -258,7 +284,8 @@ jobs:
       # Kept after a failure too, under a name of its own: the next run starts from what did
       # compile. A complete cache is saved once per Cargo.lock.
       - unless:
-          condition: << pipeline.parameters.run_release >>
+          condition:
+            equal: [pipeline, << parameters.cache >>]
           steps:
             - run:
                 name: Name the cache
@@ -272,16 +299,18 @@ jobs:
                   - target
       - run:
           name: "Stage 3: smoke test"
-          command: source ~/ci-env; [ "$CIRCLE_NODE_INDEX" = 0 ] || python tools/windows_smoke.py target/debug/alephgrid.exe
+          command: source ~/ci-env; [ "$CIRCLE_NODE_INDEX" -lt 2 ] || python tools/windows_smoke.py target/debug/alephgrid.exe
       - run:
           name: "Stage 4: compile the tests"
-          command: source ~/ci-env; timeout "$(left)" cargo test --workspace --locked --no-run --no-fail-fast $([ "$CIRCLE_NODE_INDEX" != 0 ] || << parameters.compile_only >> || echo --lib --bins)
+          command: source ~/ci-env; timeout "$(left)" cargo test --workspace --locked --no-run --no-fail-fast $([ "$CIRCLE_NODE_INDEX" -ge 2 ] || << parameters.compile_only >> || echo --lib --bins)
           no_output_timeout: 55m
       - when:
           condition: << parameters.compile_only >>
           steps:
+            # After a failure too, so that a re-run goes on from here.
             - save_cache:
-                key: release-win-cargo-<< pipeline.id >>
+                when: always
+                key: release-win-cargo-<< pipeline.id >>-{{ epoch }}
                 paths: *win-cache
       - unless:
           condition: << parameters.compile_only >>
@@ -301,7 +330,11 @@ jobs:
                   Get-PSDrive S
             - run:
                 name: "Stage 5: tests, suite by suite (tools/windows_tests.sh)"
-                command: source ~/ci-env; export ALEPHGRID_SMALL_FS='S:\'; bash tools/windows_tests.sh "$deadline" $([ "$CIRCLE_NODE_INDEX" = 0 ] && echo libraries || echo server)
+                command: |
+                  source ~/ci-env; export ALEPHGRID_SMALL_FS='S:\'
+                  parts=(libraries-1 libraries-2 server)   # one for each machine
+                  [ "$CIRCLE_NODE_TOTAL" = ${#parts[@]} ] || { echo "$CIRCLE_NODE_TOTAL machines for ${#parts[@]} parts" >&2; exit 1; }
+                  bash tools/windows_tests.sh "$deadline" "${parts[$CIRCLE_NODE_INDEX]}"
                 no_output_timeout: 32m
             - store_artifacts:
                 path: windows-test-logs
@@ -810,9 +843,15 @@ jobs:
 
   # DuckDB for the Windows program. A release restores no cache, and all of the build together
   # takes more than the hour a job may last, so this job compiles DuckDB and hands it to
-  # release-windows through the workspace, which only this pipeline can write.
-  # tools/ci.sh windows-release does restore a cache here.
+  # release-windows in a cache. Not in the workspace: every later job would download it. Another
+  # branch could write a cache under the same name, so its checksum goes through the workspace,
+  # which only this pipeline can write.
   release-windows-duckdb:
+    parameters:
+      # Start from the DuckDB of an earlier run (tools/ci.sh windows-release). Never in a release.
+      shared_cache:
+        type: boolean
+        default: false
     machine:
       image: windows-server-2022-gui:current
     resource_class: windows.medium
@@ -829,8 +868,8 @@ jobs:
     steps:
       - checkout
       - windows-setup
-      - unless:
-          condition: << pipeline.parameters.run_release >>
+      - when:
+          condition: << parameters.shared_cache >>
           steps:
             - restore_cache:
                 keys:
@@ -855,23 +894,30 @@ jobs:
             echo "DuckDB was compiled after $SECONDS s"
             if kill -0 $cargo 2>/dev/null; then sleep 10; taskkill //F //T //PID "$(cat /proc/$cargo/winpid)" || true; fi
             wait $cargo || true   # stopped on purpose
-            # The library holds the object files, and its sources are in the crate. One file: the
-            # workspace is slow with many.
+            # The library holds the object files, and its sources are in the crate. One file: many
+            # small ones are slow to hand over.
             rm -rf "$build"/libduckdb-sys-*/out/*.o "$build"/libduckdb-sys-*/out/duckdb
             du -sh target
             tar -cf - target | gzip -1 > windows-target.tgz
             ls -l windows-target.tgz; echo "packed after $SECONDS s"
-      - unless:
-          condition: << pipeline.parameters.run_release >>
+      - when:
+          condition: << parameters.shared_cache >>
           steps:
             - save_cache:
                 key: v2-win-release-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}
                 paths:
                   - windows-target.tgz
+      - run:
+          name: Its checksum, for release-windows
+          command: sha256sum < windows-target.tgz | cut -d' ' -f1 | tee windows-target.sha256
+      - save_cache:
+          key: &win-duckdb release-win-duckdb-<< pipeline.id >>-{{ checksum "windows-target.sha256" }}
+          paths:
+            - windows-target.tgz
       - persist_to_workspace:
           root: .
           paths:
-            - windows-target.tgz
+            - windows-target.sha256
 
   # The Windows program and its zip.
   release-windows:
@@ -885,9 +931,19 @@ jobs:
       - attach_workspace:
           at: .
       - windows-setup
+      - restore_cache:
+          keys:
+            - *win-duckdb
+      - run:
+          name: DuckDB of this pipeline, if it is the file whose checksum the workspace holds
+          command: |
+            [ -f windows-target.tgz ] || { echo "no cache with DuckDB: re-run the workflow from the start" >&2; exit 1; }
+            got=$(sha256sum < windows-target.tgz | cut -d' ' -f1)
+            [ "$got" = "$(cat windows-target.sha256)" ] || { echo "windows-target.tgz has the sha256 $got, expected $(cat windows-target.sha256): not using it" >&2; exit 1; }
+            tar -xzf windows-target.tgz; rm windows-target.tgz
       - run:
           name: Release build
-          command: source ~/ci-env; tar -xzf windows-target.tgz; rm windows-target.tgz; timeout "$(left)" cargo build --release --locked -p alephgrid-server --target x86_64-pc-windows-msvc; ls -l target/x86_64-pc-windows-msvc/release/alephgrid.exe
+          command: source ~/ci-env; timeout "$(left)" cargo build --release --locked -p alephgrid-server --target x86_64-pc-windows-msvc; ls -l target/x86_64-pc-windows-msvc/release/alephgrid.exe
           no_output_timeout: 58m
       - run:
           name: Smoke tests, then package
@@ -1115,8 +1171,14 @@ jobs:
               if [ -z "${NPM_TOKEN:-}" ]; then oidc_token; fi
               (cd "$d" && npm publish --access public "${tag[@]}")
             }
-            platforms=()
+            # Windows first: the package with a setup of its own on npm (@alephgridhq). If that is
+            # wrong, the job stops before any other package is public.
+            folders=(npm-out/cli-win32-x64)
             for d in npm-out/cli-*; do
+              if [ "$d" != "${folders[0]}" ]; then folders+=("$d"); fi
+            done
+            platforms=()
+            for d in "${folders[@]}"; do
               publish "$d"
               platforms+=("$(node -p "require('./$d/package.json').name")")
             done
@@ -1175,7 +1237,8 @@ workflows:
     when: << pipeline.parameters.run_windows_release >>
     jobs:
       - web
-      - release-windows-duckdb
+      - release-windows-duckdb:
+          shared_cache: true
       - release-windows:
           requires: [web, release-windows-duckdb]
       - release-windows-install:
@@ -1184,6 +1247,16 @@ workflows:
       - release-verify:
           targets: x86_64-pc-windows-msvc
           requires: [release-windows, release-sbom]
+      # As in a release, and as cold.
+      - windows:
+          name: windows-compile
+          compile_only: true
+          machines: 1
+          cache: pipeline
+          minutes: 50
+      - windows:
+          cache: pipeline
+          requires: [windows-compile]
 
   # The PR tier, one workflow per scope (tools/ci.sh check works the scope out; docs/CI.md).
   pr:
@@ -1405,9 +1478,12 @@ workflows:
           name: windows-compile
           compile_only: true
           machines: 1
+          cache: pipeline
+          minutes: 50   # what is left of the hour is for keeping what it compiled
           requires: [release-check]
           filters: *on-tags
       - windows:
+          cache: pipeline
           requires: [windows-compile]
           filters: *on-tags
       - release-sbom:
