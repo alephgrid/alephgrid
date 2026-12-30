@@ -3495,3 +3495,56 @@ fn issue_290_calculated_with_every_change_all_follows_as_before() {
     failed.extend(finishes(&mut b.t, &by_hand_wants(b.sheet, far, 3522.25, 3300.25), "an edit and Calculate now"));
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// The calculations by hand that the file says still wait for results.
+fn asked_in_file(t: &TempWb) -> String {
+    crate::storage::meta_get(&t.wb.conn, "calculation_asked").unwrap().unwrap_or_default()
+}
+
+/// A row is changed while the results of Calculate now wait, and the change works the sum out
+/// itself, by the difference. What reads the sum follows all the same, and never is old in silence.
+#[test]
+fn issue_290_by_hand_an_edit_that_moves_a_waiting_total_does_not_end_calculate_now() {
+    let (mut b, far) = by_hand(ROWS);
+    server_calculates(&mut b.t, None).unwrap();
+    assert_eq!(asked_in_file(&b.t), "[null]");
+    // This read keeps the totals in memory, and comes too late itself.
+    let read = b.t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+    ada_sets(&mut b, 5, "amount", "1300");
+    let wants = by_hand_wants(b.sheet, far, 1522.0, 1300.0);
+    let mut failed = wrong_and_silent(&b.t, &wants[1..3], "edited");
+    b.t.wb.store_results(read).unwrap();
+    failed.extend(finishes(&mut b.t, &wants, "edited"));
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(asked_in_file(&b.t), "[]");
+}
+
+/// Two sheets calculated one after the other, while results wait: both are finished.
+#[test]
+fn issue_290_by_hand_two_sheets_calculated_are_both_finished() {
+    let (mut b, far) = by_hand(ROWS);
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    let sheet = b.sheet;
+    server_calculates(&mut b.t, Some(sheet)).unwrap();
+    server_calculates(&mut b.t, Some(far)).unwrap();
+    settle(&mut b.t);
+    let failed = wrong_and_silent(&b.t, &by_hand_wants(sheet, far, 1522.0, 1300.0), "at rest");
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(asked_in_file(&b.t), "[]");
+}
+
+/// An older program worked the results out and left the note. The next change takes it away, and
+/// calculates nothing that reads a total.
+#[test]
+fn issue_290_by_hand_a_note_that_waits_for_nothing_goes_with_the_next_change() {
+    let (mut b, far) = by_hand(ROWS);
+    crate::storage::meta_set(&b.t.wb.conn, "calculation_asked", "[null]").unwrap();
+    b.rebuild(Rebuilt::Opened);
+    b.t.wb.put_off_results(Some(0));
+    b.t.wb.set_sheet_cells(far, &[sheet_input(9, 0, "1")]).unwrap();
+    assert_eq!(asked_in_file(&b.t), "[]");
+    ada_sets(&mut b, 5, "amount", "1300");
+    settle(&mut b.t);
+    let sheet = b.sheet;
+    assert_eq!((shows(&b.t, sheet, 0, COLUMN).0, shows(&b.t, sheet, 1, COLUMN).0), (Some(1522.0), Some(1044.0)));
+}

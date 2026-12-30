@@ -231,6 +231,7 @@ impl Workbook {
             self.sheets().set_slot_values(&new, &kept)?;
             self.save_sheets()?;
         }
+        self.go_on_calculating(!new.is_empty())?;
         Ok(!new.is_empty())
     }
 
@@ -253,6 +254,7 @@ impl Workbook {
     pub(crate) fn load_waiting(&mut self) {
         let waiting = waiting(&self.conn).unwrap_or_default();
         self.show_waiting(waiting);
+        self.asked = crate::calculation::asked(&self.conn).unwrap_or_default();
     }
 
     /// As the workbook is opened: the grid builds its rows anew, without those that had left the
