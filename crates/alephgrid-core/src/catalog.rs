@@ -134,6 +134,11 @@ impl LookupCache {
         }
     }
 
+    /// Drop the lookups in Tables that `of` picks by their revisions.
+    pub(crate) fn forget(&mut self, of: impl Fn(&[(String, u64)]) -> bool) {
+        self.entries.retain(|_, e| !of(&e.revisions));
+    }
+
     /// Rows held by cached lookups.
     pub fn rows(&self) -> u64 {
         self.entries.values().filter(|e| e.table.is_some()).map(|e| e.rows).sum()

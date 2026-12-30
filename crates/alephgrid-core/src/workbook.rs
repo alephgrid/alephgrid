@@ -76,6 +76,11 @@ pub struct Workbook {
     /// The sheet epoch and the Tables' places when formulas were last searched for ones that
     /// point into a Table.
     pub(crate) searched: Option<(u64, u64)>,
+    /// Someone asked to calculate all sheets, or one: its formulas over Tables are worked out from
+    /// the rows the next time the links are brought up to date. The next change drops it.
+    pub(crate) from_rows: Option<Option<u32>>,
+    /// Values of table cells were written since [`Workbook::calculate`] cleared this.
+    pub(crate) slots_written: bool,
     /// What the links were last brought up to date with (see `Workbook::sync_links`).
     pub(crate) synced: Option<(u64, u64, u64, String)>,
     /// The change in progress types cells, each checked already: no search is needed.
@@ -94,6 +99,14 @@ pub struct Workbook {
     pub(crate) remembers: bool,
     /// Results stored in a row that made others wait, without a change by anyone between.
     pub(crate) chained: usize,
+    /// The change in progress stores results the engine worked out (see `recalc.rs`). Its name does
+    /// not tell: the server gives Calculate now, a change like any other, the same one.
+    pub(crate) storing: bool,
+    /// Calculations asked for by hand that still wait for results (see `calculation.rs`).
+    pub(crate) asked: crate::calculation::Asked,
+    /// Calculations of the sheets that they took since someone last changed anything. Those within
+    /// a Calculate now that came to rest count as one.
+    pub(crate) passes: usize,
     /// The change in progress replaces grids (see [`Workbook::replace_grids`]).
     pub(crate) replacing: bool,
     /// The tables' data revisions before the change in progress.
@@ -266,7 +279,7 @@ impl Workbook {
         conn.set_query_progress_tracking(true)?;
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
         let sheets = stored_sheets(&conn)?;
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None, file_name: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, from_rows: None, slots_written: false, synced: None, typing: false, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, storing: false, asked: Default::default(), passes: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None, file_name: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -474,6 +487,8 @@ impl Workbook {
         f: impl FnOnce(&mut Self) -> Result<T>,
         encode: impl FnOnce(&T) -> Option<String>,
     ) -> Result<(u64, T)> {
+        // Taken, so that it is never left set for the next change, not even by a panic.
+        let calculating = std::mem::take(&mut self.storing);
         if self.txn_depth > 0 {
             bail!("a change is already in progress on this connection");
         }
@@ -489,10 +504,13 @@ impl Workbook {
         self.derived_sheets = false;
         self.settled.clear();
         self.synced = None;
+        self.from_rows = None;
         self.carried = Default::default();
         self.note_routes()?;
         self.revisions_before = storage::data_revisions(&self.conn)?;
-        let calculating = m.op == crate::recalc::OP;
+        if !calculating {
+            self.passes = 0;
+        }
         let marking = m.op == crate::recalc::MARK;
         self.chained = match calculating {
             // New rows for a grid are nobody's result, and can come as often as there are Tables.
@@ -531,7 +549,7 @@ impl Workbook {
         });
         let ran = ran.and_then(|out| self.expect_tabs(kept_tabs?).map(|_| out));
         // Table cells follow whatever the change did to the tables they read.
-        let follow = |wb: &mut Self| if marking { Ok(()) } else { wb.sync_links().and_then(|_| wb.sync_pivots()) };
+        let follow = |wb: &mut Self| if marking { Ok(()) } else { wb.sync_links().and_then(|_| wb.sync_pivots()).and_then(|_| wb.end_asked()) };
         let result = ran
             .and_then(|out| match &before { Some(b) => crate::tools::refuse_new_violations(&self.conn, b).map(|_| out), None => Ok(out) })
             .and_then(|out| follow(self).map(|_| out)).and_then(|out| {

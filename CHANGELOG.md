@@ -76,9 +76,14 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   until then. Later opens calculate nothing new.
   This is not done again when a file that this version has opened is changed by an earlier version and then
   opened here. A total left wrong that way has no mark and stays wrong until a value in the column it adds
-  up is changed. A total by address is also put right when the filter is cleared, or changed to another one
-  and back. Opening the file again, waiting, changing another column or a plain cell, "Calculate now" and
-  setting the same filter again do not put it right.
+  up is changed, or until someone chooses *Calculate now*. A total by address is also put right when the
+  filter is cleared, or changed to another one and back. Opening the file again, waiting, changing another
+  column or a plain cell and setting the same filter again do not put it right.
+- **Calculate now works formulas over Tables out again from the rows** (#290). So it puts a wrong total right.
+  Each *Calculate now* is one revision and one line in the history, "Calculated the sheets". A result an
+  agent read before it is reported as out of date when it is checked afterwards, as after any change.
+- **An edit made right after *Calculate now* can be undone** (#290). In 0.6.0 Undo refused it. A file that
+  already holds such an edit is put right the first time someone uses Undo in it or changes it.
 - One edit adjusts at most about 1,000 totals while others wait to write. The cells of the rest are marked
   as waiting, and are worked out in the background. A change reads each formula's text once, so an edit
   beside thousands of formulas takes less time.
