@@ -42,7 +42,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);
     }
-    let mut f = o.open(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut f = alephgrid_auth::private::open_new(&o, path).with_context(|| format!("creating {}", path.display()))?;
     std::io::Write::write_all(&mut f, bytes)?;
     f.sync_all()?;
     Ok(())

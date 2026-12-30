@@ -2384,6 +2384,15 @@ pub fn redact(text: &str, data_dir: &std::path::Path) -> String {
     let mut forms = vec![data_dir.to_string_lossy().to_string()];
     if let Ok(c) = data_dir.canonicalize() {
         forms.push(c.to_string_lossy().to_string());
+        // Windows resolves to `\\?\C:\…`, and the engine writes some paths with `/`.
+        // A message that quotes a name doubles its backslashes.
+        #[cfg(windows)]
+        for f in forms.clone() {
+            let plain = f.trim_start_matches(r"\\?\").to_string();
+            forms.push(plain.replace('\\', "/"));
+            forms.push(plain.replace('\\', r"\\"));
+            forms.push(plain);
+        }
     }
     forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
     for f in forms.iter().filter(|f| f.len() > 1) {
@@ -3103,6 +3112,11 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
     if handle.sessions() == 0 && !handle.is_closing() {
         let _ = crate::preview::refresh(&state, &handle).await;
     }
+    // A socket dropped with something unread (a ping sent meanwhile) is reset, and a Windows
+    // client then loses what it had not read yet, such as why the workbook closed. Read until
+    // the client has answered the close, for a moment at most.
+    #[cfg(windows)]
+    let _ = tokio::time::timeout(Duration::from_secs(1), async { while let Some(Ok(_)) = stream.next().await {} }).await;
 }
 
 /// Answer an operation of the built-in assistant.

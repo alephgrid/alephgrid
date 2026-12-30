@@ -35,7 +35,11 @@ async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
     // parallel tests and a TCP readiness probe can connect to the wrong child.
     args.extend(["--port", "0"]);
     args.extend(extra);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_alephgrid")).args(&args).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_alephgrid"));
+    // A process group of its own, so that `signal` reaches the server and not this test.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x200);
+    let mut child = cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
@@ -60,6 +64,16 @@ async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
 }
 
 impl Proc {
+    /// Windows has no SIGTERM: a Ctrl-Break event is what another program can send there.
+    #[cfg(windows)]
+    fn signal(&self, _sig: &str) {
+        use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+        // SAFETY: takes two numbers; the id is of a process group this test started.
+        let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.child.id()) };
+        assert!(ok != 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[cfg(not(windows))]
     fn signal(&self, sig: &str) {
         let ok = Command::new("kill").args([sig, &self.child.id().to_string()]).status().unwrap().success();
         assert!(ok);
@@ -209,8 +223,13 @@ async fn a_second_signal_exits_at_once_and_committed_changes_survive() {
     let wb = create(&p, "twice").await;
     let mut ws = Ws::connect(p.addr, &wb).await;
     ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 5 AS x" })).await;
-    // Something long is running, so the first signal starts a long drain.
-    ws.send("query", json!({ "sql": "SELECT sum(i) FROM range(100000000000) r(i)" })).await;
+    // Something long is running, so the first signal starts a long drain. An agent runs it:
+    // a query of this session would be stopped as soon as the shutdown ends the session, and
+    // the server could be gone before the second signal.
+    let agent: Value = p.http.post(format!("http://{}/api/agents", p.addr)).json(&json!({ "name": "long", "workbooks": [wb], "days": 1 })).send().await.unwrap().json().await.unwrap();
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "run_query", "arguments": { "workbook": wb, "sql": "SELECT sum(i) FROM range(100000000000) r(i)" } } });
+    let long = p.http.post(format!("http://{}/mcp", p.addr)).bearer_auth(agent["secret"].as_str().unwrap()).json(&call);
+    tokio::spawn(async move { long.send().await.map(|r| r.status()) });
     let resources = format!("http://{}/api/admin/resources", p.addr);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -224,6 +243,8 @@ async fn a_second_signal_exits_at_once_and_committed_changes_survive() {
     p.signal("-TERM");
     // Draining has begun once the session is told the workbook is closing.
     ws.event("workbook_closed").await.expect("closing announced");
+    // Long enough for a drain with nothing to wait for to be over.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     p.signal("-TERM");
     let started = Instant::now();
     let code = p.exit_code(Duration::from_secs(10)).await;
@@ -234,4 +255,61 @@ async fn a_second_signal_exits_at_once_and_committed_changes_survive() {
     assert_eq!(ws.ok("query", json!({ "sql": "SELECT x FROM t" })).await["rows"], json!([[5]]));
     p.signal("-TERM");
     assert_eq!(p.exit_code(Duration::from_secs(20)).await, Some(0));
+}
+
+/// How many hours the clock of `NOW()` is from UTC in a server started with `extra`. `TODAY()`
+/// must be the day of the same clock.
+async fn clock_of(extra: &[&str]) -> f64 {
+    let dir = tempfile::tempdir().unwrap();
+    let p = spawn(dir.path(), extra).await;
+    let wb = create(&p, "clock").await;
+    let mut ws = Ws::connect(p.addr, &wb).await;
+    ws.ok("sheet_create", json!({ "name": "Days" })).await;
+    let sheet = ws.ok("sheets", json!({})).await.as_array().unwrap().iter().find(|s| s["name"] == "Days").unwrap()["index"].clone();
+    ws.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 0, "value": "=TEXT(NOW(),\"0.00000\")" }, { "row": 0, "column": 1, "value": "=TEXT(TODAY(),\"0\")" }] })).await;
+    let utc = 25_569.0 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() / 86_400.0;
+    let rows = ws.ok("sheet_fetch", json!({ "sheet": sheet, "row_start": 0, "row_count": 1, "column_count": 2 })).await["rows"].clone();
+    let cell = |c: usize| rows[0][c][0].as_str().and_then(|v| v.parse::<f64>().ok()).unwrap_or_else(|| panic!("{rows}"));
+    let (now, today) = (cell(0), cell(1));
+    assert!(today == now.floor() || (now - now.round()).abs() < 0.001, "TODAY {today}, NOW {now}");
+    p.signal("-TERM");
+    assert_eq!(p.exit_code(Duration::from_secs(20)).await, Some(0));
+    (now - utc) * 24.0
+}
+
+/// Kiritimati and the far side of the date line never have the same date.
+#[tokio::test(flavor = "multi_thread")]
+async fn now_and_today_follow_the_zone_that_the_operator_names() {
+    for (zone, hours) in [("Pacific/Kiritimati", 14.0), ("Etc/GMT+12", -12.0), ("UTC", 0.0)] {
+        let got = clock_of(&["--time-zone", zone]).await;
+        assert!((got - hours).abs() < 0.05, "{zone}: {got} hours from UTC");
+    }
+}
+
+/// Without a named zone, local mode takes the one set in Windows. This changes the zone of the
+/// machine, so it runs on CI only, and puts back what was there.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_mode_follows_the_zone_set_in_windows() {
+    if std::env::var_os("CI").is_none() {
+        eprintln!("not run: it changes the time zone of this computer (set CI to run it)");
+        return;
+    }
+    fn tzutil(args: &[&str]) -> String {
+        let out = Command::new("tzutil").args(args).output().unwrap();
+        assert!(out.status.success(), "tzutil {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+    struct Before(String);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            let _ = Command::new("tzutil").args(["/s", &self.0]).status();
+        }
+    }
+    let _before = Before(tzutil(&["/g"]));
+    for (zone, hours) in [("India Standard Time", 5.5), ("Line Islands Standard Time", 14.0), ("Dateline Standard Time", -12.0), ("UTC", 0.0)] {
+        tzutil(&["/s", zone]);
+        let got = clock_of(&[]).await;
+        assert!((got - hours).abs() < 0.05, "{zone}: {got} hours from UTC");
+    }
 }
