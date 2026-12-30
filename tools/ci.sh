@@ -12,6 +12,11 @@
 #                                  and fuzz runs, repeated server suites, mutation testing
 #                                  ("full" is the earlier name and still works)
 #   tools/ci.sh windows [branch]   the native Windows build, tests and smoke test, nothing else
+#   tools/ci.sh windows-release [branch]
+#                                  the Windows part of a release: release build, zip, SBOM, and
+#                                  installing the npm package, wheel and tools/install.ps1 from the
+#                                  built files. Also the Windows tests, compiled without a cache
+#                                  as in a release. Publishes nothing
 #   tools/ci.sh status [number]    the workflows of a pipeline (default: the latest)
 #   tools/ci.sh release vX.Y.Z     build, test and package a release from tag vX.Y.Z (pushed);
 #                                  publishes only after approval in CircleCI (docs/RELEASING.md).
@@ -111,7 +116,7 @@ case "${1:-}" in
     echo "This commit needs the scope ${found%% *} (${found#* }); this run has $given"
     [ "$(rank "${found%% *}")" -le "$(rank "$given")" ] || { echo "too little would run: use tools/ci.sh check --all" >&2; exit 1; }
     ;;
-  check|pr|nightly|full|windows)
+  check|pr|nightly|full|windows|windows-release)
     need
     command=$1; shift
     everything="" branch=""
@@ -132,6 +137,7 @@ case "${1:-}" in
         [ "${found%% *}" = all ] || params=$(jq -nc --arg s "${found%% *}" '{run_check: true, scope: $s}')
         ;;
       windows) params='{"run_windows":true}' ;;
+      windows-release) params='{"run_windows_release":true}' ;;
       *) params='{"run_nightly":true}' ;;
     esac
     if [ -n "${CIRCLECI_DEFINITION_ID:-}" ]; then
@@ -186,7 +192,7 @@ case "${1:-}" in
     app_url "$number"
     ;;
   *)
-    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

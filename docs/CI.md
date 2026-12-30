@@ -14,7 +14,8 @@ tier) refuses unlisted skips, forgiving test commands, retries, and options that
 | **pr** (`pr`, `pr-server`, `pr-web`, `pr-docs`) | `run_check = true` (`tools/ci.sh check`), with a [scope](#scope) | in full, for the scope `all`: web type check and bundle; every Rust test of the workspace (protocol drift, authorization, reconnect, crash, backup/restore, disk-full on a tmpfs, property and fuzz targets at their per-change bounds); clippy with warnings as errors; licence notices up to date (`tools/licenses.py --check`); the test gate; the tests of the scope rule (`tools/test-ci-scope.sh`); the install script's settings tests (`tools/test-install-settings.sh`); browser journeys in Chromium |
 | **nightly** | the CircleCI schedule (below), or `run_nightly = true` (`tools/ci.sh nightly`; `run_full` still works) | everything in pr with the scope `all`, plus browser journeys in Firefox and WebKit; the install check (`tools/release/smoke.sh` on the built binary: empty data directory, UI served, workbook created, CSV imported); 2,000-case property tests; fuzz targets up to 200,000 cases or 5 minutes each; every `alephgrid-server` test five times; targeted mutation testing (`tools/mutants.py`) |
 | **release** | `run_release = true`, `release_version`, on a tag (`tools/ci.sh release vX.Y.Z`) | every nightly job on the tagged commit, then binaries, SBOMs and the artifact check (`tools/release/verify.sh`); the draft release waits for all of them, then (after approval) GitHub release, Docker image, npm and PyPI; see [RELEASING.md](RELEASING.md) |
-| **windows** | `run_windows = true` (`tools/ci.sh windows`) | the native Windows port alone, on a Windows VM: client type check and bundle, build, smoke test (`tools/windows_smoke.py`), every Rust suite (`tools/windows_tests.sh`); the job stops at the first failing stage and after about an hour |
+| **windows** | `run_windows = true` (`tools/ci.sh windows`) | the native Windows port alone, on a Windows VM: client type check and bundle, build, smoke test (`tools/windows_smoke.py`), every Rust suite (`tools/windows_tests.sh`), on three machines: two share the library tests, the third has the smoke test and the server's suites; the job stops at the first failing stage and after about an hour |
+| **windows-release** | `run_windows_release = true` (`tools/ci.sh windows-release`) | the Windows part of a release, on a branch: release build with the C++ runtime linked in, smoke tests, zip, SBOM, artifact check, then the npm package, the wheel and `tools/install.ps1` installed from the built files on another machine (`tools/release/windows_install.sh`); the job `release-windows` keeps the zip as an artifact. Beside it, the Windows tests in the form of a release: `windows-build` builds the program without a cache, `windows-compile` the tests, then `windows` runs them. Publishes nothing |
 
 The nightly long runs are three jobs side by side, each well inside the job time limit:
 `long-props` (2,000-case property tests as four shards of 500 with nightly-changing seeds
@@ -293,6 +294,7 @@ tier:
 |---|---|---|
 | pr (`check`) | yes | yes: the scope `all` passed on 29 Dec with the test gate and the fuzz targets (pipelines 366, 370, 372, 374 and 378, 824 browser tests in Chromium; 374 and 378 with the job `server-binary`, 378 with the documentation tests). A branch with three tests that fail on purpose ended red in exactly those jobs and machines, and each check named its test (pipeline 379; the branch is deleted). The scopes `docs` (383), `web` (385) and `server` (387) passed too; 385 and 387 showed the uneven split on new branches. The split by `web/e2e/minutes.json` passed as the first run of a new branch (pipeline 396: six browser machines with 9.2 to 9.7 minutes of tests each) |
 | nightly | yes (7 Nov) | not yet: no schedule set up and not started by hand since these jobs were added |
+| windows-release | yes (25 Dec) | yes, on 25 December 2026 (pipeline 172, without a cache), and on 30 December 2026 with the scoped npm name. The Windows tests in the form of a release ran twice that day. The first run passed (pipeline 437). In the second, one job that built the program and the tests ran out of time (pipeline 441), so it is now two jobs. They passed without a cache on 31 December 2026 (pipeline 452): `windows-build` 32.8 minutes, `windows-compile` 18.6, the tests on three machines 31.5, and the three machines compiled nothing again |
 | release | yes (test jobs and artifact check added 7 Nov) | never (needs the `release` context and a tag) |
 
 Run locally on 7 Nov: the test gate, `tools/mutants.py` (9 killed, 1 known survivor), the fuzz targets (64 cases each; then up to 5,000 cases
@@ -309,9 +311,24 @@ In the repository:
 * `tools/ci.sh release vX.Y.Z` releases only if the tag on GitHub names the same commit as
   the tag in your checkout, and that commit is on `main`. The `release-check` job checks the
   second part again, for a release started another way.
-* A release restores no cache that a branch's job can have written: npm packages and crates come
-  from the registries, checked against the lock files. Its test jobs share a cargo cache under the
-  pipeline's own id, and the jobs that make the published files use no cache.
+* A release restores none of the caches that runs share: npm packages and crates come from the
+  registries, checked against the lock files. The jobs that make the published files restore no cache
+  at all. A name with the pipeline's id would not be enough: any branch's job can save a cache under
+  that name with something added, CircleCI takes it too, and unpacks all of it before a step can
+  check it. Only the test jobs of a release share cargo caches named by the pipeline's id. They make
+  nothing that is published.
+* `release-windows` gets the compiled DuckDB from `release-windows-duckdb` through the workspace, and
+  unpacks it only if its SHA-256 matches. The later jobs of the workflow download that file too and do
+  not use it. Only `tools/ci.sh windows-release` lets `release-windows-duckdb` start from a cache that
+  other runs share. That saves time, and it publishes nothing.
+* `rustup-init.exe` for the Windows jobs is downloaded at a pinned version and started only if its
+  SHA-256 matches. Version and hash are `rustup_version=` and `rustup_sha256=` in the command
+  `windows-setup`; while one is empty, every Windows job stops. The hash is in
+  `https://static.rust-lang.org/rustup/archive/<version>/x86_64-pc-windows-msvc/rustup-init.exe.sha256`.
+  Update both together.
+* Node for the Windows jobs is unpacked only if its SHA-256 matches. Version and hash stand in the
+  command `windows-setup`; the hash is the line of `node-v<version>-win-x64.zip` in
+  `https://nodejs.org/dist/v<version>/SHASUMS256.txt`. Update both together.
 * The Rust test runner (`cargo-nextest`) is downloaded at a pinned version and unpacked only if its
   SHA-256 matches. Version and hash stand in one place, the `nextest-setup` command in
   `.circleci/config.yml`. The test programs reach the test machines through the workspace of the

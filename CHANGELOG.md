@@ -166,6 +166,18 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     text. The order of day and month in `4/1/27` follows the same rule.
   - Dragging one cell with `26:24` in the format `[h]:mm` goes on by days: `50:24`, `74:24`. Before, the cell
     held text, and dragging gave the texts `26:25`, `26:26`.
+- **Editing a time no longer removes the date or the seconds that the cell does not show** (#300). A cell
+  that holds 4 January 2027 14:30:15 and shows `14:30` opened with `14:30`, and a change of the time removed
+  the date and the seconds. The editor and the formula bar now open with `2027-01-04 14:30:15`. A cell that
+  holds only `14:30` opens with that, as before. The same is true of a time with words, such as
+  `26h 24` (#297). `[h]:mm` is unchanged.
+- **Dates and times copied from a Table stay dates and times in a sheet** (#226). They became text, so
+  `MAX`, `COUNTIFS` and other formulas passed over them. They now arrive as dates and times, also in another
+  workbook. Text that looks like a date stays text. So do a time with parts of a second or with a time zone,
+  and a day before 31 December 1899. Decimal numbers were text too, and are numbers now, up to 15 digits. A
+  cell without a number format may show fewer digits than the number has. Longer decimals stay text, and so
+  do whole numbers beyond 9,007,199,254,740,991, as before. For other spreadsheet programs, days before
+  March 1900 are copied as text, because those programs number them in another way.
 - **Split text to columns writes what its preview shows** (#190). The preview showed `014`, and the cell got
   14. A part with zeros at its start now stays text, in cells of any format. A part that lands in a cell with
   the format Text stays text too: `2026`, `15%`, `4/1/27`. In other cells the other parts become numbers and
@@ -197,7 +209,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   earlier value and says nothing. (#291)
 - An agent connection that only reads, used with its own key, sees only the tools it can call. Its tool
   list is about 60% smaller. (#326)
-- **File names are ready for Windows**, for which there is no release yet. There `con.csv` is the console and
+- **A file name that Windows reads as a device is kept safely.** On Windows `con.csv` is the console and
   not a file. On every system the server now keeps a file with such a name, or with a character that
   Windows does not allow, under another name while it reads it. You still see the name you sent. On macOS
   and Linux too, a new realm cannot be named like a device, such as `con`, and a backup with such a
@@ -214,8 +226,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   make from a query or rename. You can still change only the capitals of a Table's own name. (#358)
 - **A restore that is refused no longer removes a folder that was there before.** This was so on macOS and
   Linux when a folder already had the name that the restore wanted to work in. An empty data folder that
-  was closed to other users now stays closed when you restore into it. In the coming Windows version the
-  restored folder is private to the user who restores, like one that the server makes. (#336)
+  was closed to other users now stays closed when you restore into it. On Windows the restored folder is
+  private to the user who restores, like one that the server makes. (#336)
+- THIRD-PARTY-NOTICES.md now lists the libraries that only the macOS and Windows programs hold. Before,
+  only those of the Linux x86_64 program were listed.
 
 ### New: a plugin for agents
 
@@ -223,6 +237,17 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   a skill that teaches the agent to work in a workbook: describe it first, read little, and say when a
   change waits for you. You set the address and the key in Claude Code, not in a file. See
   plugins/alephgrid/README.md, which also has an `.mcp.json` example for other clients.
+
+### New: Windows
+
+- Alephgrid runs on 64-bit Windows (Intel and AMD) without Docker or WSL: `npx alephgrid`,
+  `uvx alephgrid`, or a zip from the release page. `tools/install.ps1` installs the zip for your user
+  account, checks its SHA-256 and can remove it again. It was tested on Windows Server 2022.
+- Python functions, ADBC drivers, and the master key in the system's credential store, are not available
+  on Windows. The data folder must be on a drive that keeps access lists, such as NTFS.
+  docs/OPERATIONS.md, "Windows", lists what else is different.
+- The Windows program is not code-signed yet. Windows may show "Windows protected your PC", and Smart
+  App Control may block it. docs/OPERATIONS.md, "Windows", says how to check a download.
 
 ## 0.6.0 - 2026-12-27
 

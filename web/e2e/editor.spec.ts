@@ -167,3 +167,47 @@ test("go to special finds blanks and writes in all of them", async ({ page }) =>
   await expect.poll(async () => [await input(ws, 1, 0), await input(ws, 3, 0)]).toEqual(["0", "0"]);
   ws.close();
 });
+
+/** Open A1 in its cell or in the formula bar, change the hour from 09 to 10 in the text that is
+ *  there, and press Enter. The text may hold more than the cell shows, or not. */
+async function laterByAnHour(page: Page, way: "F2" | "the formula bar") {
+  await go(page, "A1");
+  const field = page.locator(way === "F2" ? ".grid-editor" : ".formula-input");
+  if (way === "F2") await page.keyboard.press("F2"); else await field.click();
+  await expect(field).toHaveValue(/09:15/);
+  await field.fill((await field.inputValue()).replace("09:15", "10:15"));
+  await field.press("Enter");
+}
+
+/** A1 holds this and shows `hh:mm`. What it shows, all that it holds, and its day, once they are there. */
+async function timeInA1(page: Page, name: string, holds: string) {
+  const ws = await open(page, name, [[0, 0, holds], [0, 1, '=TEXT(A1,"yyyy-mm-dd hh:mm:ss")'], [0, 2, '=TEXT(A1,"hh:mm:ss")'], [0, 3, "=INT(A1)"]]);
+  await ws.call("sheet_style", { sheet: 0, area: { row: 0, column: 0, rows: 1, columns: 1 }, style: { num_fmt: "hh:mm" } });
+  const row = async () => {
+    const block = await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 1, column_count: 4 });
+    return [0, 1, 2, 3].map((c): string => block.rows[0]?.[c]?.[0] ?? "");
+  };
+  return { ws, row };
+}
+
+for (const way of ["F2", "the formula bar"] as const) {
+  test(`issue_300: a time edited with ${way} keeps the date and the seconds that its cell does not show`, async ({ page }) => {
+    const { ws, row } = await timeInA1(page, "Hidden date", "2027-01-04 09:15:42");
+    expect((await row()).slice(0, 2)).toEqual(["09:15", "2027-01-04 09:15:42"]);
+    await laterByAnHour(page, way);
+    await expect.poll(async () => (await row())[0]).toBe("10:15");
+    expect((await row())[1]).toBe("2027-01-04 10:15:42");
+    ws.close();
+  });
+}
+
+// Right today, and has to stay.
+test("a cell that holds only a time is edited as a time and gets no date", async ({ page }) => {
+  const { ws, row } = await timeInA1(page, "Only a time", "09:15");
+  await go(page, "A1");
+  await expect(page.locator(".formula-input")).toHaveValue("09:15");
+  await laterByAnHour(page, "F2");
+  await expect.poll(async () => (await row())[0]).toBe("10:15");
+  expect((await row()).slice(2)).toEqual(["10:15:00", "0"]);
+  ws.close();
+});

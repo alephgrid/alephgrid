@@ -49,13 +49,14 @@ import { describeFilter, TableColumns } from "./tablecolumns";
 import { confirmTableDelete } from "./tabledelete";
 import { SavedViews } from "./savedviews";
 import { UndoLog, undoneText } from "./undolog";
-import { columnLetter, counted, exportSays, formatCompact, formatCount, formatStat, isNumericKind, newSheetName, rawText, shortStamp, shortStat } from "./format";
+import { columnLetter, counted, exportSays, formatCompact, formatCount, formatStat, isNumericKind, newSheetName, shortStamp, shortStat } from "./format";
 import { parseTsv, tsvCell } from "./tsv";
 import { parseClipboardHtml } from "./clipboardhtml";
 import { staysInside } from "./clipboardshape";
 import { FormulaChecks } from "./formulachecks";
 import { PointMode } from "./pointmode";
 import { clipboardHtml, readClipboard, writeClipboard, type OutCell } from "./clipboardout";
+import { tableCell, valueOut } from "./tablevalues";
 import { store, stored } from "./storage";
 import { refused, SheetRuleView } from "./sheetrules";
 import { CellCard } from "./cellcard";
@@ -82,7 +83,7 @@ import type {
   ColumnLabel, ServerEvent, SheetCopy, SheetInfo, ViewSpec, WorkbookMeta,
 } from "./types";
 import { labelApi, labelOf, labelTag } from "./labels";
-import type { ExportNotes, LinkedTable, SheetsExported } from "./protocol";
+import type { ExportNotes, Kind, LinkedTable, SheetsExported } from "./protocol";
 import { quoteIdent } from "./sqltext";
 import { SqlWorkspace } from "./sqlworkspace";
 import { choiceDialog, clause, closeMenu, submenu, confirmDialog, disabledFor, edges, el, formDialog, markInvalid, openModal, refusal, sentence, showMenu, toast, toastError, unwatch, type MenuItem, type ToastAction, wrong } from "./ui";
@@ -176,14 +177,6 @@ const chartHead = (title: string, v: ChartValues): { title?: string; options?: {
 
 const gridRange = (r: Range): GridRange => ({ row: r.r0, column: r.c0, rows: r.r1 - r.r0 + 1, columns: r.c1 - r.c0 + 1 });
 
-/** A Table's value as a clipboard cell. */
-function valueOut(v: CellValue): OutCell {
-  if (v === null) return { display: "", kind: "empty" };
-  const display = rawText(v);
-  if (typeof v === "boolean") return { display: display.toUpperCase(), kind: "boolean" };
-  return typeof v === "number" ? { display, kind: "number", number: v } : { display, kind: "text" };
-}
-
 /** Whether a number format writes a number as a date or a time. */
 /** A number written the way a cell of the sheet writes its own: `shown` is what that cell says. */
 const writtenLike = (shown: string, n: number): string => {
@@ -211,6 +204,7 @@ const dayText = (v: CellValue | undefined): string => (v === null || v === undef
  *  order that is read the same everywhere, with its format, and a time without a day as shown. */
 function pastedValue(c: OutCell): PastedCell {
   if (c.kind === "text") return { value: c.display, text: true };
+  if (c.from) return tableCell(c);
   const code = c.style?.num_fmt;
   if (c.kind !== "number") return { value: c.display };
   if (!dateFormat(code)) return { value: String(c.number) };
@@ -261,6 +255,9 @@ function isGone(e: unknown): boolean {
 
 /** Where a page of a saved version leaves word for its workbook that it was restored. */
 const RESTORED = "alephgrid.restored";
+
+/** What the Tables' columns hold, by sheet column. */
+type Kinds = Map<number, Kind>;
 
 /** What a paste special takes of the clipboard. */
 interface PasteSpecial { mode: PasteMode; transpose: boolean; /** Column widths too. */ widths?: boolean }
@@ -4820,6 +4817,8 @@ export class WorkbookScreen {
     const sheet = this.active.index;
     // Down to the last row with something in these columns; whole rows end at the last used column.
     const tables = this.model.tables.filter((a) => a.c0 <= range.c1 && a.c1 >= range.c0);
+    // Taken now: another sheet may be open when the values are here.
+    const kinds: Kinds = new Map(tables.flatMap((a) => a.info.columns.map((col, i) => [a.c0 + i, col.kind] as const)));
     const last = tables.reduce((n, a) => Math.max(n, a.lastRow), Math.max(0, (this.model.info?.rows ?? 1) - 1));
     const r1 = Math.max(range.r0, Math.min(range.r1, last));
     const c1 = range.c0 === 0 && range.c1 >= this.model.columns().length - 1 ? this.model.lastUsed().c : range.c1;
@@ -4838,7 +4837,7 @@ export class WorkbookScreen {
       if (!shownRows.length || !columns.length) { toast("Every selected cell is hidden: show the rows or columns first", "error"); return; }
       // The displayed values as text, and an HTML table with raw values and formats for other
       // spreadsheets.
-      const out = await this.readOut(sheet, range, shownRows, columns);
+      const out = await this.readOut(sheet, range, shownRows, columns, kinds);
       const cellCount = out.length * columns.length;
       const text = out.map((row) => row.map((c) => tsvCell(c.display)).join("\t")).join("\n");
       await writeClipboard(text, clipboardHtml(out));
@@ -4854,8 +4853,8 @@ export class WorkbookScreen {
 
   /** The shown rows and columns of `range` for the clipboard, a Table's records and ordinary
    *  cells alike, read as they were at one moment: displayed values, kinds, computed numbers
-   *  (formulas included) and formats. */
-  private async readOut(sheet: number, range: Range, shownRows: number[], columns: number[]): Promise<OutCell[][]> {
+   *  (formulas included) and formats. `kinds`: what the Tables' columns hold. */
+  private async readOut(sheet: number, range: Range, shownRows: number[], columns: number[], kinds: Kinds): Promise<OutCell[][]> {
     const area = await this.rpc.call("area_read", { sheet, range: gridRange(range) });
     const { cells, numbers } = area;
     const styles = new Map((cells.styles ?? []).map((st) => [cellKey(st.row, st.column), st.style]));
@@ -4881,7 +4880,7 @@ export class WorkbookScreen {
         shownRows.forEach((r, i) => {
           if (r === 0) { if (t.header) out[i][k] = { display: t.header[j], kind: "text" }; return; }
           const code = codes.get(cellKey(r - t.row_start, j));
-          out[i][k] = code ? { display: code, kind: "error" } : valueOut(rows[r - t.row_start]?.[j] ?? null);
+          out[i][k] = code ? { display: code, kind: "error" } : valueOut(rows[r - t.row_start]?.[j] ?? null, kinds.get(c));
         });
       });
     }

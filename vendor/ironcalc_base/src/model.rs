@@ -32,6 +32,7 @@ use crate::{
             parse_formatted_number, shows_a_day, three_parts, typed_text_gives,
         },
         lexer::is_likely_date_number_format,
+        time_text::{time_in_full, time_reads_back, two_digits_after_colons},
     },
     implicit_intersection::implicit_intersection,
     language::{get_default_language, get_language, Language},
@@ -79,7 +80,7 @@ pub fn get_milliseconds_since_epoch() -> i64 {
 pub(crate) enum DateText {
     /// As the cell shows it
     Shown,
-    /// As the cell shows it, if the same cell reads that back; `yyyy-mm-dd` if not
+    /// As the cell shows it, if the same cell reads that back; all of it, with `yyyy-mm-dd`, if not
     Typed,
 }
 
@@ -3336,7 +3337,8 @@ impl<'a> Model<'a> {
     /// If the cell is date formatted it tries to format it as date
     ///
     /// Entered again in the same cell, the text gives the same date, to the second: a date is
-    /// `yyyy-mm-dd`, with its time, when what the cell shows would not be read back.
+    /// `yyyy-mm-dd`, with its time, when what the cell shows would not be read back. A time that hides
+    /// a date or seconds is written with them.
     pub fn get_localized_cell_content(
         &self,
         sheet: u32,
@@ -3451,10 +3453,23 @@ impl<'a> Model<'a> {
                         let value = cell.value(&self.workbook.shared_strings, self.language);
                         if let CellValue::Number(n) = value {
                             let formatted = format_number(n, &style.num_fmt, self.locale);
-                            if dates == DateText::Typed && shows_a_day(&style.num_fmt) {
-                                let day_first = is_day_first_date_format(&style.num_fmt);
-                                if !typed_text_gives(&formatted.text, n, day_first, self.locale) {
-                                    return Ok(iso_date_text(n).unwrap_or_else(|| {
+                            if dates == DateText::Typed {
+                                let (text, format) = (&formatted.text, &style.num_fmt);
+                                let with_day = shows_a_day(format);
+                                let read_back = if with_day {
+                                    let day_first = is_day_first_date_format(format);
+                                    two_digits_after_colons(text)
+                                        && typed_text_gives(text, n, day_first, self.locale)
+                                } else {
+                                    time_reads_back(text, n, format)
+                                };
+                                if !read_back {
+                                    let whole = if with_day {
+                                        iso_date_text(n)
+                                    } else {
+                                        time_in_full(n, format)
+                                    };
+                                    return Ok(whole.unwrap_or_else(|| {
                                         cell.get_localized_text(
                                             &self.workbook.shared_strings,
                                             self.locale,

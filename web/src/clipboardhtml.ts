@@ -14,10 +14,13 @@
 // carries no formulas at all: their values paste.
 
 import { borderSides, columnWidths, copiedFrom, pixels, toR1C1, type Declarations, type Sides } from "./clipboardshape";
-import type { CellArea, PastedBorder, PastedCell, StylePatch } from "./protocol";
+import { FROM_TABLE } from "./clipboardout";
+import type { CellArea, Kind, PastedBorder, PastedCell, StylePatch } from "./protocol";
+import { tableCell, valueOut } from "./tablevalues";
 
-/** Clipboard HTML larger than this is not read; the plain text is pasted instead. */
-const MAX_HTML = 32 * 1024 * 1024;
+/** Clipboard HTML larger than this is not read; the plain text is pasted instead. A copy from here has at
+ *  most 100,000 cells, of about 300 characters and what they say. */
+const MAX_HTML = 48 * 1024 * 1024;
 const MAX_FORMAT = 255;
 const MAX_FORMULA = 8192;
 
@@ -114,6 +117,9 @@ function clamp(n: number, lo: number, hi: number): number {
 
 function readCell(td: Element, decls: Declarations, source: Source, row: number, column: number): PastedCell {
   const shown = cellText(td);
+  // Copied from a Table here: the text is the value, and its kind says how to read it.
+  const own = valueOut(shown, (td.getAttribute(FROM_TABLE) ?? undefined) as Kind | undefined);
+  if (own.from) return tableCell(own);
   let value = shown;
   let text = false;
   let isNumber = false;

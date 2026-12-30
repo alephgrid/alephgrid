@@ -302,7 +302,9 @@ impl Sheets {
         let code = self.number_format(index, hit.row, hit.column)?;
         let new = if search.formulas && hit.text != self.shown_text(index, hit.row, hit.column)? {
             // The text of the editor was searched, and it is `yyyy-mm-dd`: the result must be one too.
-            let full = after.len() >= 10 && after.bytes().take(5).enumerate().all(|(i, b)| if i < 4 { b.is_ascii_digit() } else { b == b'-' });
+            // A time without a day, `09:15:42`, stays one.
+            let time = |t: &str| t.contains(':') && !t.contains('-');
+            let full = time(&hit.text) && time(&after) || after.len() >= 10 && after.bytes().take(5).enumerate().all(|(i, b)| if i < 4 { b.is_ascii_digit() } else { b == b'-' });
             super::times::date_in(&after, &code).filter(|_| full).map(|n| (n, after))
         } else {
             super::times::replaced(old, &hit.text, &after, &code, !search.match_case)

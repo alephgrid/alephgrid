@@ -1,23 +1,25 @@
 #!/usr/bin/env node
 // Runs the Alephgrid binary for this platform, installed by npm as an optional dependency
-// (alephgrid-<platform>-<arch>). Arguments, input/output and the exit code pass through.
+// (alephgrid-<platform>-<arch>, for Windows @alephgridhq/win32-<arch>; tools/release/npm.mjs
+// writes them). Arguments, input/output and the exit code pass through.
 "use strict";
 const { spawn } = require("node:child_process");
 
-const pkg = `alephgrid-${process.platform}-${process.arch}`;
+const windows = process.platform === "win32";
+const pkg = `${windows ? "@alephgridhq/" : "alephgrid-"}${process.platform}-${process.arch}`;
 let bin;
 try {
-  bin = require.resolve(`${pkg}/bin/alephgrid`);
+  bin = require.resolve(`${pkg}/bin/alephgrid${windows ? ".exe" : ""}`);
 } catch {
-  const hint = process.platform === "win32"
-    ? "Alephgrid does not run natively on Windows yet; use Docker (docker run -p 7878:7878 ghcr.io/alephgrid/alephgrid) or WSL."
-    : `No Alephgrid build for ${process.platform}-${process.arch}, or the optional dependency ${pkg} was not installed (npm install --include=optional).`;
-  console.error(`alephgrid: ${hint}`);
+  console.error(`alephgrid: No Alephgrid build for ${process.platform}-${process.arch}, or the optional dependency ${pkg} was not installed (npm install --include=optional).`);
   process.exit(1);
 }
 
 const child = spawn(bin, process.argv.slice(2), { stdio: "inherit" });
-for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => child.kill(sig));
+// Windows tells every program in the console about Ctrl-C itself, and kill() there ends the
+// child at once: only wait, so that the server can stop cleanly.
+if (windows) for (const sig of ["SIGINT", "SIGBREAK", "SIGHUP"]) process.on(sig, () => {});
+else for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => child.kill(sig));
 child.on("exit", (code, signal) => {
   if (signal) process.kill(process.pid, signal);
   else process.exit(code ?? 1);
