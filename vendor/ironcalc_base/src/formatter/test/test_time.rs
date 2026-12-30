@@ -97,3 +97,29 @@ fn times_that_are_not_exact() {
     assert_eq!(shown((13.0 * 60.0 + 59.7) / 86_400.0, "h:mm:ss"), "0:14:00");
     assert_eq!(shown(46_000.999_999_999_9, "yyyy-mm-dd h:mm"), shown(46_001.0, "yyyy-mm-dd h:mm"));
 }
+
+/// Alephgrid #299: the sign belongs to the duration, including when the hour is zero.
+#[test]
+fn negative_elapsed_times() {
+    let locale = get_default_locale();
+    let shown = |value: f64, format: &str| format_number(value, format, locale).text;
+    for (minutes, expected) in [
+        (10, "-0:10"),
+        (30, "-0:30"),
+        (60, "-1:00"),
+        (75, "-1:15"),
+        (150, "-2:30"),
+        (1584, "-26:24"),
+    ] {
+        assert_eq!(shown(-f64::from(minutes) / 1440.0, "[h]:mm"), expected);
+    }
+    let value = -65.0 / 86_400.0;
+    assert_eq!(shown(value, "[hh]:mm:ss"), "-00:01:05");
+    assert_eq!(shown(value, "[m]:ss"), "-1:05");
+    assert_eq!(shown(value, "[mm]:ss"), "-01:05");
+    assert_eq!(shown(-5.0 / 86_400.0, "[ss]"), "-05");
+    assert_eq!(shown(-86_399.7 / 86_400.0, "[h]:mm:ss"), "-24:00:00");
+    assert_eq!(shown(-0.0, "[h]:mm"), "0:00");
+    // A separate negative section controls its own sign.
+    assert_eq!(shown(-2.5 / 24.0, "[h]:mm;[h]:mm"), "2:30");
+}
