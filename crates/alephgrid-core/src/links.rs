@@ -357,12 +357,14 @@ impl Workbook {
         }
         let mut waiting = self.waiting.clone();
         waiting.retain(|slot, _| in_use.contains(slot));
-        let mut carried = self.carry_over(places)?;
-        carried.used = std::mem::take(&mut self.carried.used);
         let readers = self.db().table_readers()?;
         let at: HashMap<u32, &CellRef> = placed.iter().map(|p| (p.slot, &p.cell)).collect();
         let mut reads: HashMap<u32, Reads> = cells.iter().filter(|c| in_use.contains(&c.slot)).map(|c| (c.slot, places.reads(&c.formula, at.get(&c.slot).copied()))).collect();
         self.check_cross_cycles(&reads, &placed, &in_use, &readers)?;
+        let from_rows = self.asked_from_rows(&placed)?;
+        self.forget_kept(from_rows.iter().filter_map(|slot| reads.get(slot)), &readers);
+        let mut carried = self.carry_over(places)?;
+        carried.used = std::mem::take(&mut self.carried.used);
         let viewed = self.routed.clone().unwrap_or_default();
         let affected = |changed: BTreeSet<String>| -> BTreeSet<String> {
             let mut out = changed.clone();
@@ -391,6 +393,7 @@ impl Workbook {
                 c.value.is_none()
                     || rewritten.contains(&c.slot)
                     || r.always
+                    || (round == 0 && from_rows.contains(&c.slot))
                     || (round == 0 && viewed.get(&c.slot) != Some(&r.view))
                     || r.tables.iter().any(|t| dirty.contains(t) && !(round == 0 && carried.spares(t, r)))
                     || r.cells.iter().any(|r| changed_cells.iter().any(|x| x.same(r)))
@@ -487,6 +490,29 @@ impl Workbook {
             bail!("these cells and the tables they read kept changing each other; check for a circular reference through INDIRECT or OFFSET");
         }
         self.set_waiting(waiting)
+    }
+
+    /// The slots whose formulas someone asked to calculate (see [`Workbook::calculate`]), once.
+    fn asked_from_rows(&mut self, placed: &[SlotCell]) -> Result<BTreeSet<u32>> {
+        let Some(sheet) = self.from_rows.take() else { return Ok(BTreeSet::new()) };
+        let name = sheet.map(|s| self.sheets().name_of(s)).transpose()?;
+        Ok(placed.iter().filter(|p| name.as_ref().is_none_or(|n| p.cell.sheet == *n)).map(|p| p.slot).collect())
+    }
+
+    /// Drop the totals and looked-up columns kept in memory of every Table that formulas with
+    /// these `reads` reach, as if its data had changed.
+    fn forget_kept<'r>(&self, reads: impl Iterator<Item = &'r Reads>, readers: &HashMap<String, Vec<String>>) {
+        let mut tables: BTreeSet<String> = reads.flat_map(|r| r.tables.iter().cloned()).collect();
+        let mut next: Vec<String> = tables.iter().cloned().collect();
+        while let Some(t) = next.pop() {
+            next.extend(readers.iter().filter(|(_, by)| by.contains(&t)).map(|(read, _)| read.clone()).filter(|read| tables.insert(read.clone())));
+        }
+        if tables.is_empty() {
+            return;
+        }
+        let of = |revisions: &[(String, u64)]| revisions.iter().any(|(t, _)| tables.contains(&t.to_lowercase()));
+        self.shared().lookups.lock().unwrap_or_else(|e| e.into_inner()).forget(of);
+        self.shared().routed.lock().unwrap_or_else(|e| e.into_inner()).forget(of);
     }
 
     /// Refuse circular references between table cells: a table cell reads tables (and the

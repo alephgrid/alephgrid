@@ -2559,3 +2559,37 @@ fn issue_290_calculate_now_leaves_right_totals_as_they_are() {
         b.check("opened again, Calculate now");
     }
 }
+
+/// What a column looks up is kept in memory for the grid. Calculate now does not go by that
+/// either: the grid is read before and after, and the file is not opened again.
+#[test]
+fn issue_290_calculate_now_does_not_go_by_looked_up_columns_kept_in_memory() {
+    let formulas = ["=SUM(orders[ctotal])", "=SUM(orders[twice])", "=SUM(E2:E50)"];
+    for (put_off, one) in [(Some(0), false), (Some(0), true), (None, false)] {
+        let (mut t, s) = three_tables(&formulas, put_off);
+        right_or_waiting(&mut t, s, 12, &[334.0, 668.0, 334.0], "entered");
+        let look = |t: &TempWb| scalar(&t.wb, "SELECT sum(ctotal) FROM orders");
+        assert_eq!(look(&t).as_f64(), Some(334.0));
+        assert!(!t.wb.shared.lookups.lock().unwrap().is_empty(), "looked-up columns are kept");
+        behind_the_totals(&t, "UPDATE main.orders SET amount = 0 WHERE amount = 100");
+        t.wb.calculate(one.then_some(s)).unwrap();
+        right_or_waiting(&mut t, s, 12, &[134.0, 268.0, 134.0], &format!("put off {put_off:?}, one sheet {one}"));
+        assert_eq!(look(&t).as_f64(), Some(134.0), "the column itself too");
+    }
+}
+
+/// With formulas calculated by hand, one Calculate now is enough for those that read a total it
+/// puts right.
+#[test]
+fn issue_290_by_hand_what_reads_a_corrected_total_follows_at_once() {
+    for one in [false, true] {
+        let mut b = Book::new(ROWS);
+        b.enter(&["=SUM(sales[amount])", "=I1*2"]);
+        b.t.wb.set_calculation(crate::CalculationOptions { manual: true, ..Default::default() }).unwrap();
+        behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+        let state = b.t.wb.calculate(one.then_some(b.sheet)).unwrap();
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1522.0, 3044.0], &format!("by hand, one sheet {one}"));
+        assert!(!state.pending || one, "nothing is out of date after all sheets");
+        assert_eq!(b.t.wb.sheets().calculation(), state);
+    }
+}

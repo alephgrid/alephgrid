@@ -742,6 +742,9 @@ Formulas follow every change. For a heavy workbook you can calculate by hand.
 - **Manual.** Formulas keep their results. A formula you write gets a result at once, from what the other
   cells hold. The status bar says *Results may be out of date* until someone calculates. *Calculate now*
   (F9) does all sheets, *Calculate sheet* (Shift+F9) the open one.
+- **Formulas over Tables.** Both commands also work these out again from the rows, whatever result was
+  kept before. Over a large Table a cell shows its earlier result, marked as waiting, until the new one is
+  there.
 - **Circular references.** A formula that reads its own result is an error. *Calculate them in rounds*
   allows it: the rounds stop when no result changes by the number you set, or after the most rounds.
 
