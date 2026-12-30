@@ -38,6 +38,13 @@ impl Sheets {
         Ok(())
     }
 
+    /// Say that results may be out of date.
+    pub(crate) fn leave_pending(&mut self) {
+        if let Some(m) = self.model.as_mut() {
+            m.set_calculation_pending(true);
+        }
+    }
+
     /// Calculate as `options` say from now on, and everything once unless that is by hand.
     pub(crate) fn set_calculation(&mut self, options: CalculationOptions) -> Result<()> {
         let before = std::mem::replace(&mut self.calculation, options.into());
