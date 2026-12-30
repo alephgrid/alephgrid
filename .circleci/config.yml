@@ -196,7 +196,7 @@ commands:
             ~/rustup-init.exe -y --profile minimal --default-toolchain none
             v=22.12.0
             # Version and checksum belong together: the line for win-x64.zip in the version's SHASUMS256.txt.
-            sha256=TO-BE-FILLED-BY-THE-ORCHESTRATOR
+            sha256=2b8f2256382f97ad51e29ff71f702961af466c4616393f767455501e6aece9b8
             curl -fsSL -o ~/node.zip "https://nodejs.org/dist/v$v/node-v$v-win-x64.zip"
             got=$(sha256sum < ~/node.zip | cut -d' ' -f1)
             [ "$got" = "$sha256" ] || { echo "Node $v has the sha256 $got, expected $sha256: not using it" >&2; exit 1; }
