@@ -11,7 +11,7 @@ set -euo pipefail
 bin=$1 version=$2
 dir=$(mktemp -d)
 port=$(( 20000 + RANDOM % 20000 ))
-cleanup() { [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null; rm -rf "$dir"; }
+cleanup() { [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null; rm -rf "$dir" 2>/dev/null || true; }
 trap cleanup EXIT
 
 "$bin" --data-dir "$dir/data" --port "$port" --no-browser > "$dir/log" 2>&1 &

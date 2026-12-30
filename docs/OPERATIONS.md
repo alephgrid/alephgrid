@@ -246,6 +246,71 @@ To remove it: Linux `sudo systemctl disable --now alephgrid` and delete the unit
 and the binary; macOS `launchctl bootout gui/$(id -u)/dev.alephgrid.server` and delete the
 plist and the binary. The data and backups stay until you delete them.
 
+## Windows
+
+Versions after 0.6.0 have a native build for 64-bit Windows on Intel and AMD processors. It is tested
+on Windows Server 2022. Nothing else has to be installed first: the C++ runtime is part of the program.
+
+| You have | Type |
+| --- | --- |
+| Node | `npx alephgrid`, or `npm install -g alephgrid` |
+| Python | `uvx alephgrid`, `pipx install alephgrid` or `pip install alephgrid` |
+| Neither | the line below, in PowerShell |
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/alephgrid/alephgrid/vX.Y.Z/tools/install.ps1))) -Version X.Y.Z
+```
+
+[tools/install.ps1](../tools/install.ps1) downloads the zip of that release and stops if its SHA-256
+does not match. It unpacks the program into `%LOCALAPPDATA%\Programs\Alephgrid` and adds that folder
+to your own `PATH`. It needs no administrator rights and does not change the execution policy.
+To read it first, open the address in a browser. Options: `-InstallDir`, `-NoPath`, `-BaseUrl`.
+On an older Windows the line may stop because it "could not create SSL/TLS secure channel". Then type
+`[Net.ServicePointManager]::SecurityProtocol = "Tls12"` in the same window and run the line again.
+
+- **Run it:** `alephgrid --data-dir "$HOME\alephgrid-data"`. Ctrl-C stops it.
+- **Upgrade:** stop Alephgrid, then run the line again with the new version.
+- **Remove it:** run the line again with `-Uninstall` in place of `-Version X.Y.Z`. Your data stays.
+
+It is a program that you start, not a Windows service. The script does not set up backups. Add
+`--backup-every 6h` when you start it ([Backups](#backups)).
+
+**The program is not code-signed yet.** Windows does not know who made it.
+
+- If you download the zip in a browser and start the program, Windows may show "Windows protected
+  your PC" and speak of an unrecognized app. Check the download as shown below. If it matches,
+  choose **More info**, then **Run anyway**. Your organization may have turned that choice off.
+- On Windows 11, Smart App Control may block the program, however it was installed. It has no
+  "Run anyway". Use Docker there.
+
+To check a zip that you downloaded yourself, compare the two values:
+
+```powershell
+certutil -hashfile alephgrid-X.Y.Z-x86_64-pc-windows-msvc.zip SHA256
+type alephgrid-X.Y.Z-x86_64-pc-windows-msvc.zip.sha256
+```
+
+Take the `.sha256` file from the [release page](https://github.com/alephgrid/alephgrid/releases). A
+match shows that you have the file that is on that page. It does not show who built it.
+
+**What is different on Windows:**
+
+- Python functions do not work, because their sandbox does not exist there. Docker and WSL have them.
+- ADBC drivers do not work yet.
+- The master key cannot be kept in the system's credential store. `--master-key-keychain` is refused.
+  Use the default key file, or another place from [Keys](#keys).
+- Only the user who starts Alephgrid can open a data folder that Alephgrid makes. A folder that is
+  already there keeps its access list, and so does the folder for `--backup-dir`: a new one takes the
+  list of the folder it is in. Check who can read them. More: [SECURITY.md](SECURITY.md#the-data-folder-on-windows).
+- Key files need a drive that keeps access lists, such as NTFS. FAT and exFAT drives are refused.
+- If you close the console window, the server has about five seconds to stop. If you sign out of
+  Windows, it has none. Confirmed changes are safe. Ctrl-C lets running work finish.
+- A backup made while a change is running can fail after 30 seconds. Make it again.
+- Deleting or moving a workbook can fail while another program has its files open, such as a virus
+  scanner or a backup program. Try again when it is done.
+- When the database reports a full disk, the server recognizes that only on English Windows.
+- It was tested only on Windows Server 2022, not on Windows 10 or 11.
+
 ## Docker
 
 The image (`ghcr.io/alephgrid/alephgrid`) is published with the first release; until then,
@@ -552,7 +617,7 @@ identity key (`wid.key`) are separate files.
 | (none) | `.control/keys/master.key`, made at first start | yes |
 | `--master-key-file FILE` | a file you manage | yes |
 | `ALEPHGRID_MASTER_KEY` | 64 hex characters in the environment | no |
-| `--master-key-keychain SERVICE[/ACCOUNT]` | the macOS keychain, or the Secret Service (`secret-tool`) on Linux; made at first start | yes |
+| `--master-key-keychain SERVICE[/ACCOUNT]` | the macOS keychain, or the Secret Service (`secret-tool`) on Linux; made at first start; not on Windows | yes |
 | `--master-key-command CMD` | the first line a command prints (Vault, 1Password, a hardware token) | no: rotate it where it is kept |
 | `--master-key-kms KEY` | wrapped by an AWS KMS key: only `.control/keys/master.key.kms` is on disk, and each start calls KMS `Decrypt` | yes |
 
