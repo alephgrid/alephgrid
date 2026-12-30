@@ -25,7 +25,12 @@ archive someone else made or from a data directory someone else could write to.
   different workbook than its manifest. Paths are never built from an id read out of a file:
   a lake result handle must name its own file, and a realm whose name (from the control
   database) is not a plain name is not opened.
-* **Restore copies only plain files** (no links) into a staging directory of its own.
+* **Restore copies only plain files** (no links) into a staging directory of its own. On Windows
+  only the user who restores can open it. An id in the manifest that Windows reads as a device,
+  such as `con`, is refused.
+* **A name from outside never opens a device.** An uploaded or imported file whose name Windows
+  reads as a device (`con.csv`) or cannot hold (`a:b.csv`) is kept on disk under another name, on
+  every system. People see the name that was sent. A new realm cannot have a device's name.
 * **The control database is opened the same way.** `control.duckdb` (users, roles, tokens) can
   come from an archive too: no extensions, and files only in `.control/` and `.backups/`.
 

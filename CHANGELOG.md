@@ -20,6 +20,13 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   were named in it. When it keeps your settings, the script also leaves the owner and mode of data and
   backup folders that exist, and warns when one belongs to another user than the service. It writes the
   settings through a temporary file whose name cannot be prepared by others.
+- **On Windows, a file you import can no longer be opened as a device.** `con.csv` or `com1.csv` is a device
+  there and not a file. On every system the server now keeps a file with such a name, or with characters
+  that Windows does not allow, under another name. You still see the name you sent. A new realm cannot
+  have such a name, and a backup with such a workbook id is not restored. (#335)
+- **On Windows, a restored data folder is private to the user who restored it**, like one the server makes.
+  On every system a restore that is refused no longer removes a folder that was there before, and a data
+  folder that was closed to other users stays closed. (#336)
 
 ### Fixed
 

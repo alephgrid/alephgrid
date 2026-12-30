@@ -33,6 +33,10 @@ use crate::sqlpolicy::{self, QueryParam};
 use crate::steps::Part;
 use crate::storage::{self, HistoryEntry, OpenReport, ID, ORD, ORD_GAP};
 
+fn name_on_disk(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
 pub struct Workbook {
     pub(crate) conn: Connection,
     pub(crate) shared: Arc<Shared>,
@@ -131,6 +135,8 @@ pub struct Workbook {
     pub(crate) txn_summary: Option<String>,
     /// While an import that can be stopped runs (see [`Workbook::stoppable`]).
     stop: Option<Arc<import::ImportStop>>,
+    /// What people call the file being read (see [`Workbook::reading_as`]).
+    file_name: Option<String>,
 }
 
 /// In-memory updates that may only happen once the transaction has committed.
@@ -247,7 +253,7 @@ impl Workbook {
         conn.set_query_progress_tracking(true)?;
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
         let sheets = stored_sheets(&conn)?;
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None, file_name: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -430,6 +436,25 @@ impl Workbook {
         let out = f(self);
         self.stop = before;
         out
+    }
+
+    /// Run `f`, which previews or imports a file that people call `name`: the server may keep it
+    /// under another name on disk, and nobody is shown that one.
+    pub fn reading_as<T>(&mut self, name: &str, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = self.file_name.replace(name.to_string());
+        let out = f(self);
+        self.file_name = before;
+        out
+    }
+
+    /// What people call the file at `path`.
+    fn name_of_file(&self, path: &Path) -> String {
+        self.file_name.clone().unwrap_or_else(|| name_on_disk(path))
+    }
+
+    /// A DuckDB error from reading `path`, as an [`import::ImportProblem`].
+    fn import_error(&self, path: &Path, e: impl std::fmt::Display) -> anyhow::Error {
+        anyhow!(import::explain_error_in(&e.to_string(), Some((&name_on_disk(path), &self.name_of_file(path)))))
     }
 
     pub(crate) fn run_mutation<T>(
@@ -640,12 +665,12 @@ impl Workbook {
             bail!("use import_any for .xlsx and .ods files (they become sheets)");
         }
         self.check_type_overrides(path, types, options)?;
-        let select = import::file_select(&self.db(), path, types, options).map_err(import::import_error)?;
-        let name = self.unique_table_name(table_name.filter(|n| !n.trim().is_empty()).unwrap_or(&import::suggested_name(path)))?;
+        let select = import::file_select(&self.db(), path, types, options).map_err(|e| self.import_error(path, e))?;
+        let name = self.unique_table_name(table_name.filter(|n| !n.trim().is_empty()).unwrap_or(&import::suggested_name(&self.name_of_file(path))))?;
         self.mutating("import", None, |wb| {
             faults::check("import")?;
-            wb.create_table_from_select(&name, &select).map_err(import::import_error)?;
-            wb.place_new_table(&name, &TableSource::file(path))?;
+            wb.create_table_from_select(&name, &select).map_err(|e| wb.import_error(path, e))?;
+            wb.place_new_table(&name, &TableSource::file(wb.name_of_file(path)))?;
             wb.table_info(&name)
         })
         .map_err(|e| self.with_misfits(e, path, types, options))
@@ -672,8 +697,8 @@ impl Workbook {
     /// [`Workbook::preview_file`], reading the file as `options` say.
     pub fn preview_file_as(&self, path: &Path, types: &[ColumnType], options: &import::ImportOptions) -> Result<FilePreview> {
         let db = self.db();
-        let found = import::file_select(&db, path, &[], options).map_err(import::import_error)?;
-        let detected = db.describe(&found).map_err(import::import_error)?;
+        let found = import::file_select(&db, path, &[], options).map_err(|e| self.import_error(path, e))?;
+        let detected = db.describe(&found).map_err(|e| self.import_error(path, e))?;
         self.check_type_overrides(path, types, options)?;
         let changes = |c: &Column, detected: &str| -> Option<import::TypeChanges> {
             if detected == c.sql_type {
@@ -685,8 +710,8 @@ impl Workbook {
             let more = rows as u64 > import::CHECKED_ROWS;
             (count > 0).then(|| import::TypeChanges { count: count as u64, of_first: more.then_some(import::CHECKED_ROWS), from: from.unwrap_or_default(), to: to.unwrap_or_default() })
         };
-        let select = if types.is_empty() { found.clone() } else { import::file_select(&db, path, types, options).map_err(import::import_error)? };
-        let rows = db.run_preview(&select, import::PREVIEW_ROWS).map_err(|e| self.with_misfits(import::import_error(e), path, types, options))?;
+        let select = if types.is_empty() { found.clone() } else { import::file_select(&db, path, types, options).map_err(|e| self.import_error(path, e))? };
+        let rows = db.run_preview(&select, import::PREVIEW_ROWS).map_err(|e| self.with_misfits(self.import_error(path, e), path, types, options))?;
         let columns = rows
             .columns
             .iter()
@@ -703,7 +728,7 @@ impl Workbook {
             .collect();
         Ok(FilePreview {
             format: import::format_label(path).to_string(),
-            suggested_name: import::suggested_name(path),
+            suggested_name: import::suggested_name(&self.name_of_file(path)),
             columns,
             rows: rows.rows,
             type_choices: import::TYPE_CHOICES.iter().map(|t| t.to_string()).collect(),
@@ -715,7 +740,7 @@ impl Workbook {
         if types.is_empty() {
             return Ok(());
         }
-        let detected = self.db().describe(&import::reader_select_with(path, &[], options)?).map_err(import::import_error)?;
+        let detected = self.db().describe(&import::reader_select_with(path, &[], options)?).map_err(|e| self.import_error(path, e))?;
         for t in types {
             if !detected.iter().any(|c| c.name == t.name) {
                 bail!("the file has no column {:?}", t.name);

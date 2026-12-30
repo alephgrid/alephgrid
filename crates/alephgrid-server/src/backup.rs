@@ -314,7 +314,7 @@ pub fn restore_keyed(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeySourc
     }
     // 1. Every file is exactly what was backed up.
     for e in &manifest.workbooks {
-        if !crate::state::valid_id(&e.id) {
+        if !crate::state::valid_new_id(&e.id) {
             bail!("invalid workbook id {:?} in the manifest", e.id);
         }
         let db = src.join(&e.id).join(DB_FILE);
@@ -329,11 +329,14 @@ pub fn restore_keyed(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeySourc
     // 2. Copy into a staging directory next to the target, then check each workbook opens
     //    at the revision the manifest says, bound to its own id.
     let parent = data_dir.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    // As the server makes its data directory: on Windows, what is missing above it is private too.
+    #[cfg(windows)]
+    alephgrid_auth::private::create_dir(&std::fs::DirBuilder::new(), &parent).with_context(|| format!("creating {}", parent.display()))?;
     std::fs::create_dir_all(&parent)?;
     let staging = parent.join(format!(".alephgrid-restore-{}", alephgrid_core::storage::now_ms()));
+    // Outside what is cleaned up: a directory that was there is not ours to remove.
+    make_staging(&staging, data_dir).with_context(|| format!("cannot create the staging directory {}", staging.display()))?;
     let result = (|| -> Result<()> {
-        // A new directory of its own: create_dir fails if anything is already there (SEC.14).
-        std::fs::create_dir(&staging).with_context(|| format!("cannot create the staging directory {}", staging.display()))?;
         for e in &manifest.workbooks {
             for f in [DB_FILE, META_FILE] {
                 let from = src.join(&e.id).join(f);
@@ -386,6 +389,32 @@ pub fn restore_keyed(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeySourc
         return Err(e);
     }
     Ok(manifest)
+}
+
+/// Make the new directory `staging`, which becomes the restored `data_dir`: on Windows open to
+/// the current user only, on Unix with the ordinary mode, or a stricter one that `data_dir` has.
+/// It is an error if anything is already there (SEC.14).
+fn make_staging(staging: &Path, data_dir: &Path) -> Result<()> {
+    // On Windows the function below takes a directory that exists as it is.
+    if staging.symlink_metadata().is_ok() {
+        bail!("it is there already");
+    }
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    if let Ok(there) = std::fs::metadata(data_dir) {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        b.mode((there.permissions().mode() & 0o777) | 0o700);
+    }
+    #[cfg(windows)]
+    let _ = data_dir;
+    alephgrid_auth::private::create_dir(&b, staging)?;
+    // And one that somebody made since the check is not ours.
+    #[cfg(windows)]
+    if !alephgrid_auth::private::is_private(staging)? {
+        bail!("another user made it");
+    }
+    Ok(())
 }
 
 /// Free bytes on the file system holding `dir`, when the platform says.
@@ -789,7 +818,7 @@ pub fn verify_with(src: &Path, deep: bool, evidence_key: Option<&serde_json::Val
         None
     };
     for e in &manifest.workbooks {
-        if !crate::state::valid_id(&e.id) {
+        if !crate::state::valid_new_id(&e.id) {
             problems.push(format!("invalid workbook id {:?} in the manifest", e.id));
             continue;
         }

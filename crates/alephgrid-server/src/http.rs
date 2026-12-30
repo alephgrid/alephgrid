@@ -1139,7 +1139,7 @@ async fn import_file(
     let import_path = path.clone();
     // The job holds the file too: it may outlive a request that is cut off.
     let held = files.clone();
-    let actor = p.actor();
+    let (actor, sent) = (p.actor(), file_name.clone());
     let events = h.events.clone();
     let result = h
         .run(
@@ -1148,7 +1148,7 @@ async fn import_file(
             None,
             Work::Write(Box::new(move |wb| {
                 let _held = held;
-                let imported = wb.acting_as(&actor, |wb| wb.import_any(&import_path, q.table.as_deref()))?;
+                let imported = wb.acting_as(&actor, |wb| wb.reading_as(&sent, |wb| wb.import_any(&import_path, q.table.as_deref())))?;
                 let revision = wb.revision()?;
                 // On the writer, so events go out in revision order.
                 let _ = events.send(ws::Event::TablesChanged { origin: 0, revision });
@@ -1182,12 +1182,17 @@ pub(crate) fn http_job(class: Class, state: &Shared) -> crate::state::Job {
     crate::state::Job { key: (0, N.fetch_add(1, Ordering::Relaxed)), class, deadline: std::time::Instant::now() + timeout }
 }
 
+/// The name of an uploaded file as the person sent it. [`receive`] decides what it is on disk.
 fn upload_name(filename: &str) -> ApiResult<String> {
-    std::path::Path::new(filename)
+    let name = std::path::Path::new(filename)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.starts_with('.'))
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid filename"))
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid filename"))?;
+    if name.len() > 255 {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "the file's name is too long; give it one of at most 255 bytes"));
+    }
+    Ok(name)
 }
 
 /// A refused upload can leave part of its body unread, and the server then closes the
@@ -1201,7 +1206,8 @@ async fn close_if_refused(mut res: Response) -> Response {
 }
 
 /// Stream a request body into its own scratch directory. Same-name uploads cannot
-/// collide, the file keeps its name (DuckDB picks the reader from it), and a broken
+/// collide, the file keeps its name, or at least its ending (DuckDB picks the reader from it;
+/// see [`crate::names::stored_name`]), and a broken
 /// upload leaves nothing behind. The size is checked against `--max-upload-bytes` before
 /// reading (from `Content-Length`) and while streaming, and every byte is reserved from
 /// the temporary-disk budget as it arrives. The directory and the reservation go when the
@@ -1232,7 +1238,7 @@ async fn receive(state: &Shared, workbook: &str, file_name: &str, headers: &Head
         crate::quota::check_storage(u, declared.unwrap_or(0), quota).map_err(ApiError::from)?;
     }
     let files = crate::state::UploadFiles::new(state, state.scratch_dir(crate::state::UPLOADS, workbook)?);
-    let path = files.dir.join(file_name);
+    let path = files.dir.join(&*crate::names::stored_name(file_name));
     let mut reserved = 0u64;
     let received = async {
         let mut file = tokio::fs::File::create(&path).await.map_err(io_error)?;
@@ -1306,9 +1312,9 @@ async fn stage_upload(
         preview_xlsx(path.clone()).await
     } else {
         let read = |encoding: Option<&'static str>| {
-            let p = p.clone();
+            let (p, sent) = (p.clone(), file_name.clone());
             let options = alephgrid_core::ImportOptions { encoding: encoding.map(str::to_string), ..Default::default() };
-            h.run(http_job(Class::Bulk, &state), None, None, Work::Write(Box::new(move |wb| wb.preview_any_as(&p, &[], &options))))
+            h.run(http_job(Class::Bulk, &state), None, None, Work::Write(Box::new(move |wb| wb.reading_as(&sent, |wb| wb.preview_any_as(&p, &[], &options)))))
         };
         encoding = alephgrid_core::guess_encoding(&path, false);
         let mut first = read(encoding).await;
@@ -1326,6 +1332,7 @@ async fn stage_upload(
         Ok(preview) => {
             let upload_id = state.add_upload(crate::state::Upload {
                 workbook: id,
+                name: file_name.clone(),
                 path,
                 files,
                 size_bytes,
@@ -1354,7 +1361,7 @@ async fn preview_upload(
     }
     let work = Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| {
         let _held = u.files;
-        wb.preview_any_as(&u.path, &req.types, &req.options())
+        wb.reading_as(&u.name, |wb| wb.preview_any_as(&u.path, &req.types, &req.options()))
     }));
     Ok(Json(h.run(http_job(Class::Bulk, &state), None, None, work).await?))
 }
@@ -1399,11 +1406,11 @@ async fn import_upload(
     let job = req.job.clone();
     let actor = p.actor();
     let running = named.clone();
-    let (file, bytes) = (u.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), u.size_bytes);
+    let (file, bytes) = (u.name.clone(), u.size_bytes);
     let work = Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| {
         let _held = u.files;
         *h2.job.lock().unwrap() = job;
-        let out = wb.acting_as(&actor, |wb| wb.stoppable(&running.stop.import, |wb| wb.import_any_as(&u.path, req.table.as_deref(), &req.types, &req.options()))).and_then(|i| Ok((i, wb.revision()?)));
+        let out = wb.acting_as(&actor, |wb| wb.stoppable(&running.stop.import, |wb| wb.reading_as(&u.name, |wb| wb.import_any_as(&u.path, req.table.as_deref(), &req.types, &req.options())))).and_then(|i| Ok((i, wb.revision()?)));
         *h2.job.lock().unwrap() = None;
         // On the writer, so events go out in revision order.
         if let Ok((_, revision)) = &out {

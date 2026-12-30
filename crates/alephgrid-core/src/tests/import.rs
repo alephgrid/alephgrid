@@ -310,3 +310,23 @@ fn a_refused_type_counts_every_value_that_does_not_fit() {
     let found = error.downcast_ref::<ImportProblem>().unwrap().misfits.clone().unwrap();
     assert_eq!((found.count, found.rows), (250, (0..20).step_by(2).collect::<Vec<u32>>()));
 }
+
+/// The server can keep a file under another name than the person gave it.
+#[test]
+fn issue_335_the_name_a_person_gave_is_the_one_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(&dir, "_con.csv", "a,b\n1,2\n");
+    let mut wb = Workbook::open_in_memory().unwrap();
+    let p = wb.reading_as("con.csv", |wb| wb.preview_file(&path, &[])).unwrap();
+    assert_eq!(p.suggested_name, "con");
+    let t = wb.reading_as("con.csv", |wb| wb.import_file(&path, None)).unwrap();
+    assert_eq!(t.name, "con");
+    let source = |wb: &Workbook, table: &str| wb.sheet_tables(None).unwrap().into_iter().find(|t| t.table == table).unwrap().source.label;
+    assert_eq!(source(&wb, "con"), "con.csv");
+    let broken = write(&dir, "q_4.json", "{\"a\": 1}\n{\"a\": \n");
+    let error = wb.reading_as("q?4.json", |wb| wb.import_file(&broken, None)).unwrap_err().to_string();
+    assert!(error.contains("\"q?4.json\"") && !error.contains("q_4"), "{error}");
+    // Only while it is read: afterwards a file has its own name again.
+    let t = wb.import_file(&path, None).unwrap();
+    assert_eq!((t.name.as_str(), source(&wb, &t.name).as_str()), ("con_2", "_con.csv"));
+}

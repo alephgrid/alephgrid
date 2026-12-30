@@ -401,3 +401,86 @@ async fn issue_336_a_restored_data_folder_is_private_on_windows() {
         }
     }
 }
+
+/// A restore removes only what it made itself: a folder that was there under the name it wanted
+/// to work in stays, with what is in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_336_a_refused_restore_removes_no_folder_that_was_there() {
+    let parent = tempfile::tempdir().unwrap();
+    let (_, path) = made_and_backed_up(&parent.path().join("made")).await;
+    let target = tempfile::tempdir().unwrap();
+    let now = alephgrid_core::storage::now_ms();
+    let taken: Vec<_> = (now..now + 20_000).map(|ms| target.path().join(format!(".alephgrid-restore-{ms}"))).collect();
+    for dir in &taken {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("mine"), b"x").unwrap();
+    }
+    let done = alephgrid_server::backup::restore(&path, &target.path().join("data"));
+    let after = alephgrid_core::storage::now_ms();
+    assert!(after < now + 20_000, "this machine was too slow for the test: {} ms", after - now);
+    assert!(format!("{:#}", done.unwrap_err()).contains("staging directory"));
+    let gone: Vec<_> = taken.iter().filter(|dir| !dir.join("mine").is_file()).collect();
+    assert!(gone.is_empty(), "removed: {gone:?}");
+}
+
+/// A restore that fails half-way still removes its own folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_336_a_failed_restore_leaves_nothing_of_its_own() {
+    let parent = tempfile::tempdir().unwrap();
+    let (wb, path) = made_and_backed_up(&parent.path().join("made")).await;
+    std::fs::write(path.join(&wb).join("workbook.json"), b"{").unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let err = alephgrid_server::backup::restore(&path, &target.path().join("data")).unwrap_err();
+    assert!(format!("{err:#}").contains("unreadable workbook.json"), "{err:#}");
+    assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
+}
+
+/// An empty folder that is there can be closed to others already: the restored one is as closed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_336_a_stricter_mode_of_the_empty_folder_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    let parent = tempfile::tempdir().unwrap();
+    let (_, path) = made_and_backed_up(&parent.path().join("made")).await;
+    let plain = parent.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    for (there, restored) in [(0o700, 0o700), (0o750, 0o750 & mode(&plain)), (0o777, mode(&plain))] {
+        let data = parent.path().join(format!("data-{there:o}"));
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, PermissionsExt::from_mode(there)).unwrap();
+        alephgrid_server::backup::restore(&path, &data).unwrap();
+        assert_eq!(mode(&data), restored, "{there:o}: {:o}", mode(&data));
+    }
+}
+
+/// Folders that are missing above the data folder are made, on every system.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_336_missing_folders_above_are_made() {
+    let parent = tempfile::tempdir().unwrap();
+    let (wb, path) = made_and_backed_up(&parent.path().join("made")).await;
+    let above = parent.path().join("a").join("b");
+    alephgrid_server::backup::restore(&path, &above.join("data")).unwrap();
+    assert!(above.join("data").join(&wb).join("workbook.json").is_file());
+    #[cfg(windows)]
+    for dir in [above.clone(), parent.path().join("a")] {
+        assert!(alephgrid_auth::private::is_private(&dir).unwrap(), "{}", dir.display());
+    }
+}
+
+/// A workbook's id names a folder, and a backup can be a stranger's.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_a_backup_cannot_make_a_folder_named_like_a_device() {
+    let parent = tempfile::tempdir().unwrap();
+    let (wb, path) = made_and_backed_up(&parent.path().join("made")).await;
+    let manifest = std::fs::read_to_string(path.join("manifest.json")).unwrap();
+    for id in ["con", "NUL", "com1"] {
+        std::fs::write(path.join("manifest.json"), manifest.replace(&wb, id)).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let err = alephgrid_server::backup::restore(&path, &target.path().join("data")).unwrap_err();
+        assert!(format!("{err:#}").contains("invalid workbook id"), "{err:#}");
+        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
+        let problems = alephgrid_server::backup::verify(&path, false).unwrap().problems;
+        assert!(problems.iter().any(|p| p.contains("invalid workbook id")), "{problems:?}");
+    }
+}

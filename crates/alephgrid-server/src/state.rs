@@ -1357,6 +1357,8 @@ impl std::fmt::Debug for UploadFiles {
 #[derive(Debug, Clone)]
 pub struct Upload {
     pub workbook: String,
+    /// The file's name as it was sent; on disk it can have another (names.rs).
+    pub name: String,
     pub path: PathBuf,
     pub files: Arc<UploadFiles>,
     pub size_bytes: u64,
@@ -1502,15 +1504,20 @@ pub fn allowed_dirs(data_dir: &Path, workbook: &str, temp: &Path) -> Result<Vec<
     Ok(dirs)
 }
 
-/// Put `file` into the empty directory `dir` under its own name: a hard link when both are on
-/// one file system (nothing is copied), else a copy. The name keeps its extension, so the
-/// import picks the right reader and table name. Returns `(staged file, dir)`.
+/// Put `file` into the empty directory `dir`: a hard link when both are on one file system
+/// (nothing is copied), else a copy. It keeps its own name, or at least its extension
+/// ([`crate::names::stored_name`]), so the import picks the right reader. Returns
+/// `(staged file, dir)`.
 pub fn stage_file(dir: &Path, file: &Path) -> Result<(PathBuf, PathBuf)> {
     let name = file.file_name().ok_or_else(|| anyhow!("{} is not a file", file.display()))?;
     if !file.is_file() {
         bail!("{} is not a file", file.display());
     }
-    let staged = dir.join(name);
+    let shown = name.to_string_lossy();
+    let staged = match crate::names::stored_name(&shown) {
+        std::borrow::Cow::Borrowed(_) => dir.join(name),
+        std::borrow::Cow::Owned(other) => dir.join(other),
+    };
     if std::fs::hard_link(file, &staged).is_err() {
         if let Err(e) = std::fs::copy(file, &staged) {
             let _ = std::fs::remove_dir_all(dir);
@@ -1527,8 +1534,16 @@ pub fn new_id() -> String {
     crate::auth::random_id()
 }
 
+/// Whether `id` can name a directory. On Windows a device's name cannot; elsewhere a workbook
+/// that has one already still opens.
 pub fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && !(cfg!(windows) && crate::names::is_device(id))
+}
+
+/// Whether an id that comes from outside, in a backup's manifest, may name a new directory: on
+/// no system one that Windows reads as a device.
+pub fn valid_new_id(id: &str) -> bool {
+    valid_id(id) && !crate::names::is_device(id)
 }
 
 pub fn dir_size(dir: &Path) -> u64 {
@@ -2540,6 +2555,20 @@ pub fn write_meta(dir: &Path, meta: &WorkbookMeta) -> Result<()> {
 
 #[cfg(test)]
 mod staging_tests {
+    #[test]
+    fn issue_335_a_new_id_is_not_a_device() {
+        for id in ["con", "NUL", "com1", "lpt9"] {
+            assert!(!super::valid_new_id(id), "{id}");
+            assert_eq!(super::valid_id(id), cfg!(not(windows)), "{id}: one that is there stays usable where it was made");
+        }
+        for id in ["9f86d081884c7d65", "abc123", "console", "com0", "a_b-c"] {
+            assert!(super::valid_new_id(id) && super::valid_id(id), "{id}");
+        }
+        for id in ["", "..", "a/b", "a.b", "con.csv", &"a".repeat(65)] {
+            assert!(!super::valid_new_id(id) && !super::valid_id(id), "{id}");
+        }
+    }
+
     #[test]
     fn a_file_from_the_command_line_is_staged_under_its_own_name() {
         let dir = tempfile::tempdir().unwrap();

@@ -65,8 +65,14 @@ pub struct Realms {
 
 static REALMS: OnceLock<Arc<Realms>> = OnceLock::new();
 
-/// Whether `slug` can name a realm: 2 to 32 of `a-z 0-9 -`, starting with a letter or digit.
+/// Whether `slug` can name a new realm: a plain name that is not a device's name on Windows,
+/// because the realm's directory gets it too.
 pub fn valid_slug(slug: &str) -> bool {
+    plain_slug(slug) && !crate::names::is_device(slug)
+}
+
+/// Whether `slug` can be a realm's name: 2 to 32 of `a-z 0-9 -`, starting with a letter or digit.
+fn plain_slug(slug: &str) -> bool {
     let ok_len = (2..=32).contains(&slug.len());
     let ok_chars = slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     ok_len && ok_chars && !slug.starts_with('-') && !slug.ends_with('-') && !RESERVED.contains(&slug)
@@ -115,7 +121,8 @@ impl Realms {
         let base = root.auth.public_url.as_deref().ok_or_else(|| anyhow!("realms need --public-url"))?;
         // The slug names a directory and comes from the control database, which can come from
         // an archive: never build a path from one that is not a plain name (SEC.02).
-        if !valid_slug(slug) {
+        // A realm made before devices were refused still opens where it can.
+        if !plain_slug(slug) || (cfg!(windows) && !valid_slug(slug)) {
             bail!("realm {slug:?} has a name that is not valid; it is not opened");
         }
         let dir = realm_dir(&self.root, slug);
@@ -252,7 +259,7 @@ async fn forward(slug: &str, inner_path: &str, mut req: Request) -> Response {
 /// `/realms/{slug}` and `/realms/{slug}/{*rest}`.
 pub async fn dispatch(Path(params): Path<HashMap<String, String>>, req: Request) -> Response {
     let slug = params.get("slug").cloned().unwrap_or_default();
-    if !valid_slug(&slug) {
+    if !plain_slug(&slug) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let rest = params.get("rest").map(|r| format!("/{r}")).unwrap_or_else(|| "/".to_string());
@@ -325,7 +332,7 @@ pub async fn create(State(state): State<Shared>, Extension(p): Extension<Princip
         let realms = REALMS.get().ok_or_else(|| anyhow!("realms are not running on this server"))?;
         let slug = b.slug.trim().to_ascii_lowercase();
         if !valid_slug(&slug) {
-            bail!(crate::auth::bad_request("a realm's slug is 2 to 32 lower-case letters, digits and hyphens, and not a reserved word"));
+            bail!(crate::auth::bad_request("a realm's slug is 2 to 32 lower-case letters, digits and hyphens, and not a reserved word or a device on Windows, such as con"));
         }
         let name = b.name.trim();
         if name.is_empty() || name.chars().count() > 100 {
@@ -614,6 +621,17 @@ mod tests {
         assert!(!valid_slug("default"));
         assert!(!valid_slug("api"));
         assert!(!valid_slug("a_b"));
+    }
+
+    /// A realm that has such a name already keeps its address, and opens where it was made.
+    #[test]
+    fn issue_335_a_realm_that_is_there_keeps_its_name() {
+        for slug in ["con", "nul", "com1"] {
+            assert!(plain_slug(slug) && !valid_slug(slug), "{slug}");
+        }
+        for slug in ["api", "a", "-acme", "a_b", "../x"] {
+            assert!(!plain_slug(slug), "{slug}");
+        }
     }
 
     /// Issue 335: a realm's folder is named by its slug, and on Windows these names are devices.

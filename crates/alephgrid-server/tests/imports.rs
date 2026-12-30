@@ -832,3 +832,38 @@ async fn issue_335_the_program_opens_a_file_named_like_a_device_and_shows_its_na
     assert_eq!(unsafe_names(&data, "con.csv"), Vec::<String>::new());
     ws.close().await;
 }
+
+/// A backslash parts folders on Windows. Elsewhere it is a letter of the name, and is not kept.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_a_backslash_is_no_part_of_a_name_on_disk() {
+    let names = [r"a\con.csv", r"C:\data\sales.csv", r"..\up.csv", r"\\?\con"].map(String::from);
+    // `..\up.csv` starts with a dot and is refused, as before.
+    let wrong = stage_each(&names).await;
+    assert_eq!(wrong.len(), 1, "{}", wrong.join("\n"));
+    assert!(wrong[0].contains("was refused: 400") && wrong[0].contains("up.csv"), "{}", wrong[0]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("slashes").await;
+    let (status, body) = stage(&server, &wb, r"a\b.csv", b"a\n1\n".to_vec()).await;
+    assert_eq!((status, &body["filename"]), (200, &json!(r"a\b.csv")), "{body}");
+    let kept = names_under(&dir.path().join(".uploads"));
+    assert!(kept.iter().any(|n| n == "a_b.csv") && !kept.iter().any(|n| n.contains('\\')), "{kept:?}");
+    server.stop().await;
+}
+
+/// A name that no file system holds is refused before anything is read, with words that say why.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_a_name_that_is_too_long_is_refused_in_plain_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("too long").await;
+    for name in [format!("{}.csv", "x".repeat(252)), format!("con.{}.csv", "x".repeat(252))] {
+        let (status, body) = stage(&server, &wb, &name, b"a\n1\n".to_vec()).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("at most 255 bytes"), "{body}");
+    }
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    server.stop().await;
+}
