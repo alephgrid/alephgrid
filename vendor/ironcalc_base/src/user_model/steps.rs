@@ -10,8 +10,9 @@ use std::hash::{Hash, Hasher};
 
 use bitcode::{Decode, Encode};
 
+use crate::expressions::token::Error;
 use crate::formatter::{format::format_number_for_mark, lexer::is_likely_date_number_format};
-use crate::types::Cell;
+use crate::types::{ArrayKind, Cell, FormulaValue};
 use crate::UserModel;
 
 use super::history::{Diff, DiffList};
@@ -139,6 +140,11 @@ fn sheet_of_mut(diff: &mut Diff) -> Option<&mut u32> {
 
 fn is_formula(cell: &Cell) -> bool {
     matches!(cell, Cell::CellFormula { .. } | Cell::ArrayFormula { .. })
+}
+
+/// A formula that would fill cells and has no room.
+fn is_blocked_spill(cell: &Cell) -> bool {
+    matches!(cell, Cell::ArrayFormula { kind: ArrayKind::Dynamic, v: FormulaValue::Error { ei: Error::SPILL, .. }, .. })
 }
 
 /// The sheet lists while a step is replayed: `then` as the step had them, `now` as they are.
@@ -454,11 +460,13 @@ impl<'a> UserModel<'a> {
         let then = if undo { step.after.clone() } else { step.before.clone() };
         let mut sheets = Sheets { then, now: self.sheet_ids(), created: step.created.iter() };
         self.pause_evaluation();
+        let mut emptied = Vec::new();
         let result = (|| {
             if undo {
                 for list in step.lists.iter().rev() {
                     for diff in list.iter().rev() {
                         let diff = sheets.translate(diff, true)?;
+                        emptied.extend(self.style_before_emptying(&diff));
                         self.apply_undo_diff_list(&vec![diff])?;
                     }
                 }
@@ -484,8 +492,54 @@ impl<'a> UserModel<'a> {
             Ok(())
         })();
         self.resume_evaluation();
+        emptied.retain(|c| self.held_cell(c.0).is_none());
         self.evaluate();
+        self.give_filled_cells_their_style(emptied);
         result
+    }
+
+    fn held_cell(&self, at: StepCell) -> Option<Cell> {
+        let sheet = self.model.workbook.worksheets.iter().find(|w| w.sheet_id == at.sheet)?;
+        sheet.cell(at.row, at.column).map(|c| c.into_owned())
+    }
+
+    /// The cell that undoing `diff` takes away because the step says that there was none, with
+    /// the style it has now.
+    fn style_before_emptying(&self, diff: &Diff) -> Option<(StepCell, i32)> {
+        let Diff::SetCellValue { sheet, row, column, old_value, .. } = diff else { return None };
+        if old_value.is_some() {
+            return None;
+        }
+        let at = StepCell { sheet: self.model.workbook.worksheet(*sheet).ok()?.sheet_id, row: *row, column: *column };
+        Some((at, self.held_cell(at)?.get_style()))
+    }
+
+    /// Up to 0.6.0 a step also said that there was no cell where a formula beside it filled one,
+    /// and undo kept the style. Such a cell is filled again by now, and gets its style back: the
+    /// steps before this one go by it. A formula that waits, as calculation is by hand, still
+    /// shows `#SPILL!`; the cells it may fill keep their style too.
+    fn give_filled_cells_their_style(&mut self, emptied: Vec<(StepCell, i32)>) {
+        let waits = self.calculation_pending();
+        let mut blocked: HashMap<u32, Vec<(i32, i32)>> = HashMap::new();
+        for (at, style) in emptied {
+            let Some(sheet) = self.model.workbook.worksheets.iter_mut().find(|w| w.sheet_id == at.sheet) else { continue };
+            let cell = match sheet.cell(at.row, at.column).map(|c| c.into_owned()) {
+                Some(Cell::SpillCell { a, v, .. }) => Cell::SpillCell { s: style, a, v },
+                None if waits => {
+                    let anchors = blocked.entry(at.sheet).or_insert_with(|| {
+                        let cells = sheet.sheet_data.cells();
+                        cells.filter(|(_, _, c)| is_blocked_spill(c)).map(|(row, column, _)| (row, column)).collect()
+                    });
+                    if !anchors.iter().any(|(row, column)| *row <= at.row && *column <= at.column) {
+                        continue;
+                    }
+                    Cell::EmptyCell { s: style }
+                }
+                _ => continue,
+            };
+            // The place was read just now, so it is on the sheet.
+            let _ = sheet.update_cell(at.row, at.column, cell);
+        }
     }
 
     /// What a number below zero in a cell with a date format showed in 0.6.0. Marks are stored, so

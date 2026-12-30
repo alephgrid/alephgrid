@@ -224,6 +224,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   minutes as `-0:10`. Less than the format shows is `0:00`, without a sign. The number in the cell was
   always right. Formats without the brackets, such as `h:mm`, are not corrected yet: they still show
   `-3:30`.
+- **Undo takes a number format away again** (#149). After Undo of a typed `15%`, of a date, of *Split text to
+  columns* or of a fill, the empty cell kept the format, and a `7` typed there showed as `700%`. The cell is
+  now as it was before, with the format of its row or column if that has one. Cells that kept such a format
+  from an earlier Undo keep it until you clear it.
 
 ### New: a plugin for agents
 

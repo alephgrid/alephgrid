@@ -456,6 +456,20 @@ Not changed: `h:mm` without brackets still shows a number below zero with the wr
 
 Regression: `formatter/test/test_time.rs`; alephgrid-core `tests::elapsedtimes` (`issue_299_...`), `tests::carried`.
 
+## Undo of a typed input takes its format away (#149; 30 December 2026)
+
+- `user_model/undo_redo.rs`: undoing a `SetCellValue` over a cell that did not exist removes the cell. It only
+  cleared the contents, so a format that came with the input (`15%`, a date, `[h]:mm` through a formula) stayed
+  on the empty cell. Without the cell, the format of the row or column counts again.
+- `user_model/common.rs`, `user_model/links.rs`: a typed input over a cell that a formula fills records an empty
+  cell with the format of that cell, as deleting rows does. It recorded no cell, and undo would lose the format.
+  The shape of the stored steps is the same.
+- `user_model/steps.rs`: the steps that 0.6.0 stored say "no cell" there. `replay_step` notes the style of each cell
+  that such an undo removes. When a formula fills the cell again, the style goes back on it, or the step before
+  would be refused. The same while a formula waits, in manual calculation. An empty cell stays without a format.
+
+Regression: alephgrid-core `tests::steps`, with steps as 0.6.0 stored them.
+
 ## The engine's own suite (25 December 2026)
 
 Last rerun on 27 December 2026, before "The editor shows all of a time" and with every other patch above:
