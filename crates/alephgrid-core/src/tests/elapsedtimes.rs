@@ -341,3 +341,62 @@ fn a_dragged_time_over_24_hours_goes_on_by_days() {
     let shown = |row: i32| wb.sheets().model().unwrap().get_formatted_cell_value(0, row, 1).unwrap();
     assert_eq!([1, 2, 3].map(shown), ["26:24", "50:24", "74:24"]);
 }
+
+/// What a number shows in a format.
+fn shown(value: f64, code: &str) -> String {
+    ironcalc::base::number_format::format_number(value, code, "en").text
+}
+
+/// A time below zero shows what the same time above zero shows, with a minus sign in front (#299).
+/// What shows as zero has no sign.
+#[test]
+fn issue_299_a_time_below_zero_mirrors_the_one_above() {
+    // To five minutes by the second, then on to 50 hours in steps of 607 seconds.
+    for s in (0..300).chain((300..180_000).step_by(607)) {
+        let (h, m) = (s / 3600, s / 60);
+        for (code, want, zero) in [
+            ("[h]:mm", format!("{h}:{:02}", m % 60), m == 0),
+            ("[hh]:mm", format!("{h:02}:{:02}", m % 60), m == 0),
+            ("[h]:mm:ss", format!("{h}:{:02}:{:02}", m % 60, s % 60), s == 0),
+            ("[m]:ss", format!("{m}:{:02}", s % 60), s == 0),
+            ("[mm]", format!("{m:02}"), m == 0),
+            ("[s]", format!("{s}"), s == 0),
+            ("[hh]", format!("{h:02}"), h == 0),
+        ] {
+            let value = f64::from(s) / 86_400.0;
+            assert_eq!(shown(value, code), want, "{s} seconds in {code}");
+            let below = if zero { want } else { format!("-{want}") };
+            assert_eq!(shown(-value, code), below, "{s} seconds below zero in {code}");
+        }
+    }
+}
+
+#[test]
+fn issue_299_times_below_zero_at_the_edges() {
+    let seconds = |s: f64, code: &str| shown(s / 86_400.0, code);
+    // A day, and many of them.
+    assert_eq!(["[h]:mm", "[h]:mm:ss", "[m]:ss", "[s]", "[hh]"].map(|c| shown(-1.0, c)), ["-24:00", "-24:00:00", "-1440:00", "-86400", "-24"]);
+    assert_eq!(shown(-1_000_000.0 / 24.0, "[h]:mm"), "-1000000:00");
+    // Less than is shown.
+    assert_eq!(["[h]:mm", "[h]:mm:ss", "[m]:ss", "[s]"].map(|c| seconds(-0.4, c)), ["0:00", "0:00:00", "0:00", "0"]);
+    assert_eq!(["[h]:mm", "[h]:mm:ss", "[m]:ss", "[s]"].map(|c| seconds(-0.5, c)), ["0:00", "-0:00:01", "-0:01", "-1"]);
+    assert_eq!(["[h]:mm", "[h]:mm:ss", "[hh]"].map(|c| seconds(-59.0, c)), ["0:00", "-0:00:59", "00"]);
+    assert_eq!(["[h]:mm", "[h]:mm:ss"].map(|c| shown(-0.0, c)), ["0:00", "0:00:00"]);
+    // The sign stands before the words of the format. A section for numbers below zero has its own.
+    assert_eq!(shown(-2.5 / 24.0, "[h]:mm\" h\""), "-2:30 h");
+    assert_eq!(shown(-2.5 / 24.0, "\"T \"[h]:mm"), "-T 2:30");
+    assert_eq!(shown(-2.5 / 24.0, "[h]:mm;([h]:mm)"), "(2:30)");
+    // No day comes before the first one, also beside counted hours.
+    assert_eq!(shown(-1.5, "d [h]:mm"), "#VALUE!");
+}
+
+#[test]
+fn issue_299_a_time_below_zero_is_the_same_after_enter() {
+    for seconds in [-9000.0, -600.0, -615.0, -10.0] {
+        opened_and_entered("[h]:mm", seconds / 86_400.0);
+        opened_and_entered("[h]:mm:ss", seconds / 86_400.0);
+    }
+    let text = |formula: &str| shows(&sheet("general", formula));
+    assert_eq!(text("=TEXT(-2.5/24,\"[h]:mm\")"), "-2:30");
+    assert_eq!(text("=TEXT(-10/86400,\"[h]:mm\")"), "0:00");
+}

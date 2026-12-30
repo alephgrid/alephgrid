@@ -423,6 +423,18 @@ order of the locale. Alephgrid does not use them.
 
 Regression: `formatter/test/test_day_first.rs`; alephgrid-core `sheets::times::tests`, `tests::comments` (rules), `tests::carried`.
 
+## Counted times below zero (#299; 30 December 2026)
+
+- `formatter/format.rs`: a format that counts hours, minutes or seconds (`[h]`, `[m]`, `[s]`) splits the size of
+  a number below zero into its units and puts the sign in front. Ten minutes below zero showed `-1:50` in
+  `[h]:mm` and shows `-0:10`. A section of the format for numbers below zero still has its own sign.
+- What shows as zero has no sign: ten seconds below zero are `0:00` in `[h]:mm`. A day beside counted hours is
+  still an error below zero.
+
+Not changed: `h:mm` without brackets shows a number below zero as before.
+
+Regression: `formatter/test/test_time.rs`; alephgrid-core `tests::elapsedtimes` (`issue_299_...`), `tests::carried`.
+
 ## The engine's own suite (25 December 2026)
 
 Rerun with every patch above: 2787 pass, none fails, 8 ignored (as upstream).
@@ -433,11 +445,3 @@ sheet without meaning to; that case has its own test now).
 Cargo takes this directory for a part of the workspace, so run the suite from a copy: a new folder
 with `Cargo.toml` and `Cargo.lock` copied and `src`, `build.rs`, `examples` and `README.md` linked,
 then `cargo test --manifest-path <folder>/Cargo.toml --lib` in the repository root.
-
-## Negative elapsed times (#299)
-
-In `formatter/format.rs`, split the magnitude into hours, minutes and seconds and show the sign
-once. For example, ten minutes below zero in `[h]:mm` showed `-1:50` and now shows `-0:10`.
-A separate negative format section still controls the sign.
-
-Regression tests: `formatter/test/test_time.rs` and `alephgrid-core`'s `tests::carried`.
