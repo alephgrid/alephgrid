@@ -398,3 +398,26 @@ async fn issue_290_an_edit_right_after_the_calculate_command_can_be_undone() {
     ws.close().await;
     server.stop().await;
 }
+
+/// Calculate now is one revision, with a line in the history that a person can read, and other
+/// open sessions hear of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_290_the_calculate_command_is_one_line_of_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("history").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("sheet_create", json!({ "name": "Plain" })).await;
+    let before = ws.ok("history", json!({ "after": 0 })).await.as_array().unwrap().last().unwrap()["revision"].as_u64().unwrap();
+    let mut other = server.ws(&wb).await;
+    ws.ok("calculate", json!({})).await;
+    let lines = ws.ok("history", json!({ "after": before })).await;
+    assert_eq!(lines.as_array().unwrap().len(), 1, "{lines}");
+    let line = &lines[0];
+    assert_eq!((&line["op"], &line["summary"], &line["step"]["label"]), (&json!("calculate"), &json!("Calculated the sheets"), &json!("calculation")), "{line}");
+    assert_eq!(line["revision"], before + 1);
+    assert_eq!(other.event("sheet_changed").await.unwrap()["revision"], before + 1);
+    other.close().await;
+    ws.close().await;
+    server.stop().await;
+}

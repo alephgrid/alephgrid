@@ -749,7 +749,9 @@ Formulas follow every change. For a heavy workbook you can calculate by hand.
   allows it: the rounds stop when no result changes by the number you set, or after the most rounds.
 
 Limits: formulas of Tables and calculated columns always follow their data. A circular reference
-through an array stays an error. Undo does not take back these options or a calculation.
+through an array stays an error. Undo does not take back these options or a calculation. When you
+calculate by hand, a formula that reads a total which arrives later, or reads one through a chain of
+other Tables, stays out of date until the next *Calculate now*.
 
 ## Links to other workbooks
 

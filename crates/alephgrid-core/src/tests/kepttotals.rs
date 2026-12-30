@@ -2826,3 +2826,23 @@ fn issue_290_calculate_sheet_of_a_missing_sheet_leaves_nothing_behind() {
     server_calculates(&mut b.t, None).unwrap();
     right_or_waiting(&mut b.t, b.sheet, COLUMN, &[522.0], "and Calculate now works");
 }
+
+/// A Calculate now is one revision with one line of history and one step, called "calculation",
+/// whether the server runs it or it runs by itself. A locked sheet refuses neither.
+#[test]
+fn issue_290_each_calculate_now_is_one_recorded_change() {
+    let mut b = Book::new(ROWS);
+    b.enter(&["=SUM(sales[amount])"]);
+    b.t.wb.create_table_from_query("rates", "SELECT * FROM (VALUES (1), (2)) v(x)").unwrap();
+    let home = b.t.wb.sheets().name_of(b.sheet).unwrap();
+    b.t.wb.add_formula_column_as("rates", "y", &format!("=[@x]*'{home}'!I1"), FormulaLanguage::Sheet).unwrap();
+    let locked = b.t.wb.sheet_table("rates").unwrap().unwrap().sheet;
+    b.t.wb.set_sheet_locks(locked, serde_json::from_value(json!({ "sheet": true })).unwrap()).unwrap();
+    for (by_server, more) in [(true, 1000), (false, 1000), (true, 0), (false, 0)] {
+        behind_the_totals(&b.t, &format!("UPDATE main.sales SET amount = amount + {more}"));
+        let (revision, lines, steps) = recorded(&b.t);
+        if by_server { server_calculates(&mut b.t, None).unwrap(); } else { b.t.wb.calculate(None).unwrap(); }
+        assert_eq!(recorded(&b.t), (revision + 1, lines + 1, steps + 1), "by the server {by_server}, {more} more");
+        assert_eq!(b.t.wb.steps(1).unwrap().steps[0].label, "calculation");
+    }
+}

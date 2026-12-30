@@ -85,13 +85,15 @@ impl Workbook {
     /// Calculate now: all sheets, or one. Their formulas over Tables go by the rows, not by any
     /// total kept before; those that read too much for one change wait (see `recalc.rs`).
     pub fn calculate(&mut self, sheet: Option<u32>) -> Result<CalculationState> {
-        // Not named as a recalculation of Table results (`recalc::OP`), which is no revision.
         self.mutating("calculate_sheets", None, |wb| {
             wb.from_rows = Some(sheet);
-            wb.with_sheets(|s| s.calculate(sheet))?;
-            // By hand, the formulas that read a total which is another now kept their results.
-            let state = wb.sheets().calculation();
-            if state.pending && wb.derived_sheets {
+            wb.slots_written = false;
+            if let Err(e) = wb.with_sheets(|s| s.calculate(sheet)) {
+                wb.from_rows = None;
+                return Err(e);
+            }
+            // By hand, formulas that read a corrected total kept their old results.
+            if wb.slots_written && wb.sheets().calculation().pending {
                 wb.with_sheets(|s| s.calculate(sheet))?;
             }
             wb.block_step(crate::steps::CALCULATED);

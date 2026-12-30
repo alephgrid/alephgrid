@@ -458,6 +458,7 @@ impl Workbook {
             }
             self.sheets().set_refusals(refusals(&cells));
             self.sheets().set_slot_values(&writes, &inputs)?;
+            self.slots_written = true;
             wrote = true;
             let next = self.sync_anchors(&mut cells, &in_use)?;
             dirty = affected(next.tables);
@@ -500,7 +501,9 @@ impl Workbook {
     }
 
     /// Drop the totals and looked-up columns kept in memory of every Table that formulas with
-    /// these `reads` reach, as if its data had changed.
+    /// these `reads` reach, as if its data had changed. Not closed: a read that began before this
+    /// can still hold an old looked-up column, and keep what it works out from it afterwards. The
+    /// data revisions are the same, so that value is used until one of its Tables changes.
     fn forget_kept<'r>(&self, reads: impl Iterator<Item = &'r Reads>, readers: &HashMap<String, Vec<String>>) {
         let mut tables: BTreeSet<String> = reads.flat_map(|r| r.tables.iter().cloned()).collect();
         let mut next: Vec<String> = tables.iter().cloned().collect();

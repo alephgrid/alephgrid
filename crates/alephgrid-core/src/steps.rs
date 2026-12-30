@@ -450,7 +450,7 @@ fn label_of(op: &str) -> String {
         "sheet_notes" | "sheet_note_set" => "note",
         "sheet_link_set" => "link",
         "set_calculation" => "calculation options",
-        "calculate_sheets" => "calculation",
+        "calculate" | "calculate_sheets" => "calculation",
         "book_links_break" | "break_book_links" => "break links",
         "sheet_checkboxes" => "checkboxes",
         "sheet_shapes" | "sheet_shapes_edit" => "shape",
