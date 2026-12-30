@@ -398,3 +398,650 @@ async fn arrow_files_go_out_and_come_back_in() {
     assert_eq!(server.get(&format!("/api/workbooks/{wb}")).await.0, 200);
     server.stop().await;
 }
+
+// ------------------------------------------------------------------ issue 335
+//
+// A name that a person sends may mean something else to Windows than a file: `con.csv` is the
+// console there, `a.csv:x` a hidden second content of `a.csv`, and `a.csv.` is `a.csv`. The rule
+// holds on every system, so that these tests mean something everywhere and a data folder can be
+// moved: such a name is never a file's name on disk, and the person still sees what they sent.
+
+/// Every name that is a device in every folder on Windows, in any letter case and with any
+/// extension.
+const DEVICES: [&str; 22] = [
+    "CON", "NUL", "AUX", "PRN", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
+    "LPT8", "LPT9",
+];
+
+/// Devices that few lists name: the console's two ends, and the digits that Windows also reads
+/// as 1, 2 and 3.
+const RARER_DEVICES: [&str; 8] = ["CONIN$", "CONOUT$", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"];
+
+/// Why Windows would not keep a file under `name`, if it would not. Written apart from the
+/// server's own rule, so that one cannot hide a mistake in the other.
+fn unsafe_on_windows(name: &str) -> Option<&'static str> {
+    // Windows looks at what stands before the first dot or colon, without the spaces after it.
+    let base = name.split(['.', ':']).next().unwrap_or("").trim_end_matches(' ').to_uppercase();
+    if DEVICES.contains(&base.as_str()) || RARER_DEVICES.contains(&base.as_str()) {
+        Some("a device")
+    } else if name.contains([':', '<', '>', '"', '|', '?', '*']) {
+        Some("holds a character that Windows does not allow")
+    } else if name.chars().any(|c| c.is_control()) {
+        Some("holds a control character")
+    } else if name.ends_with(['.', ' ']) {
+        Some("ends in a dot or a space")
+    } else {
+        None
+    }
+}
+
+/// The names of all files and folders under `dir`.
+fn names_under(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        out.push(e.file_name().to_string_lossy().to_string());
+        if e.path().is_dir() {
+            out.extend(names_under(&e.path()));
+        }
+    }
+    out
+}
+
+/// What is wrong with the names under `dir`, each with the name that was sent.
+fn unsafe_names(dir: &std::path::Path, sent: &str) -> Vec<String> {
+    names_under(dir).iter().filter_map(|n| unsafe_on_windows(n).map(|why| format!("{sent:?} was stored as {n:?} ({why})"))).collect()
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    e.write_all(bytes).unwrap();
+    e.finish().unwrap()
+}
+
+/// Stage a small table under each name. Each must be accepted, shown under the name that was
+/// sent, and kept under a safe one. Returns everything that was not so.
+async fn stage_each(names: &[String]) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("names").await;
+    let mut wrong = unsafe_names(dir.path(), "(nothing yet)");
+    for name in names {
+        let table = b"city,people\nPune,7\n".to_vec();
+        let (status, body) = stage(&server, &wb, name, if name.ends_with(".gz") { gzip(&table) } else { table }).await;
+        if status != 200 {
+            wrong.push(format!("{name:?} was refused: {status} {body}"));
+            continue;
+        }
+        wrong.extend(unsafe_names(dir.path(), name));
+        if body["filename"] != name.as_str() {
+            wrong.push(format!("{name:?} is shown as {}", body["filename"]));
+        }
+        let preview = &body["preview"]["preview"];
+        let suggested = name.split('.').next().unwrap();
+        if preview["suggested_name"] != suggested {
+            wrong.push(format!("{name:?}: the table is to be called {}, not {suggested:?}", preview["suggested_name"]));
+        }
+        if preview["rows"] != json!([["Pune", 7]]) {
+            wrong.push(format!("{name:?} was read as {preview}"));
+        }
+        let (status, _) = server.send(Method::DELETE, &format!("/api/workbooks/{wb}/uploads/{}", body["upload_id"].as_str().unwrap()), None).await;
+        assert_eq!(status, 204, "{name:?}");
+    }
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    server.stop().await;
+    wrong
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_an_upload_named_like_a_device_is_kept_under_another_name() {
+    let mut names = Vec::new();
+    for d in DEVICES {
+        let mixed = format!("{}{}", &d[..1], d[1..].to_lowercase());
+        names.extend([d.to_string(), format!("{}.csv", d.to_lowercase()), format!("{mixed}.Csv"), format!("{}.tar.gz", d.to_lowercase())]);
+    }
+    // Windows does not count spaces before the dot, nor dots and spaces at the end.
+    names.extend(["con .csv", "nul.", "aux ", "PRN. .", "com1.csv.", "lpt1.csv ", "nul:", "con:x.csv"].map(String::from));
+    let wrong = stage_each(&names).await;
+    assert!(wrong.is_empty(), "{} of {} names:\n{}", wrong.len(), names.len(), wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_the_rarer_device_names_are_devices_too() {
+    let names: Vec<String> = RARER_DEVICES.iter().flat_map(|d| [d.to_string(), format!("{}.csv", d.to_lowercase())]).collect();
+    let wrong = stage_each(&names).await;
+    assert!(wrong.is_empty(), "{} of {} names:\n{}", wrong.len(), names.len(), wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_an_upload_name_that_windows_cannot_hold_is_kept_under_another_name() {
+    // Two letters before the colon: Windows takes one letter for a drive, `a:b.csv` for `b.csv` on it.
+    let mut names: Vec<String> = ["a.csv:x", "ab:c.csv", "sales.csv.", "sales.csv ", "sales.csv. .", "sales."].map(String::from).to_vec();
+    names.extend("<>\"|?*".chars().map(|c| format!("q{c}4.csv")));
+    names.extend(["???.csv".to_string(), "*".to_string()]);
+    names.extend(['\0', '\u{1}', '\t', '\n', '\r', '\u{1f}', '\u{7f}'].map(|c| format!("q{c}4.csv")));
+    let wrong = stage_each(&names).await;
+    assert!(wrong.is_empty(), "{} of {} names:\n{}", wrong.len(), names.len(), wrong.join("\n"));
+}
+
+/// The rule must not reach further than it has to: these are names of files like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_ordinary_names_are_kept_as_they_were_sent() {
+    let names = [
+        "CONFIG.csv", "console.csv", "nulls.csv", "auxiliary.csv", "prn2.csv", "COM0.csv", "COM10.csv", "LPT0.csv", "lpt12.csv", "com.csv", "lpt.csv", "con_.csv", "_con.csv", "con-2024.csv",
+        "my con.csv", "report.con", "data.nul.csv", "Q3 sales (final).csv", "a.b.c.csv", "-x.csv", "it's.csv", "50% & more #1.csv", "日本語.csv", "São Paulo.csv", "данные.csv", "📈.csv", "no extension",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("ordinary").await;
+    for name in names {
+        assert_eq!(unsafe_on_windows(name), None, "{name:?}");
+        let (status, body) = stage(&server, &wb, name, b"city,people\nPune,7\n".to_vec()).await;
+        assert_eq!(status, 200, "{name:?}: {body}");
+        assert_eq!(body["filename"], name);
+        assert_eq!(body["preview"]["preview"]["suggested_name"], name.split('.').next().unwrap());
+        assert_eq!(body["preview"]["preview"]["rows"], json!([["Pune", 7]]), "{name:?}");
+        let kept = files_under(&dir.path().join(".uploads"));
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        // Some file systems write an accent in their own way in a listing, and still find the
+        // file under the name it was given.
+        let same = kept[0].file_name().unwrap() == name || !name.is_ascii() && kept[0].with_file_name(name).is_file();
+        assert!(same, "{name:?} was stored as {kept:?}");
+        let (status, _) = server.send(Method::DELETE, &format!("/api/workbooks/{wb}/uploads/{}", body["upload_id"].as_str().unwrap()), None).await;
+        assert_eq!(status, 204);
+    }
+    // No name at all is refused, as before.
+    for name in ["", ".", "..", "/", "a/..", ".hidden", ".con", "x/.csv"] {
+        let (status, body) = stage(&server, &wb, name, b"a\n1\n".to_vec()).await;
+        assert_eq!((status, &body["error"]), (400, &json!("Invalid filename")), "{name:?}");
+    }
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    server.stop().await;
+}
+
+/// The longest name a file can have, and one more. A device's name that is that long has no
+/// room for anything to be added to it. (Not on Windows, where the whole path has a limit.)
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_very_long_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("long").await;
+    let of = |start: &str, len: usize| format!("{start}{}.csv", "x".repeat(len - start.len() - 4));
+    let probe = dir.path().join(of("probe", 255));
+    std::fs::write(&probe, b"x").expect("this test needs a folder for temporary files that holds names of 255 bytes");
+    std::fs::remove_file(&probe).unwrap();
+    let mut wrong = Vec::new();
+    for name in [of("sales", 255), of("con.", 255), of("sales?", 255)] {
+        let (status, body) = stage(&server, &wb, &name, b"a\n1\n".to_vec()).await;
+        assert_eq!(status, 200, "{name:?}: {body}");
+        assert_eq!(body["filename"], name.as_str());
+        wrong.extend(unsafe_names(dir.path(), &name));
+        server.send(Method::DELETE, &format!("/api/workbooks/{wb}/uploads/{}", body["upload_id"].as_str().unwrap()), None).await;
+    }
+    // Longer than a file's name can be: kept under a shorter one or refused, but nothing is left.
+    for name in [of("sales", 256), of("con.", 5_000)] {
+        let (status, body) = stage(&server, &wb, &name, b"a\n1\n".to_vec()).await;
+        match status {
+            200 => {
+                wrong.extend(unsafe_names(dir.path(), &name));
+                server.send(Method::DELETE, &format!("/api/workbooks/{wb}/uploads/{}", body["upload_id"].as_str().unwrap()), None).await;
+            }
+            400 => assert!(!body["error"].as_str().unwrap().is_empty()),
+            _ => panic!("{status} {body}"),
+        }
+        assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    server.stop().await;
+}
+
+/// What a person sees of the file after the import: the table's name, where the table says it
+/// comes from, and the audit record.
+async fn shown_after_import(server: &TestServer, wb: &str, table: &str) -> (Value, Vec<Value>) {
+    let mut ws = server.ws(wb).await;
+    let sheets = ws.ok("sheets", json!({})).await;
+    ws.close().await;
+    let source = sheets.as_array().unwrap().iter().flat_map(|s| s["tables"].as_array().cloned().unwrap_or_default()).find(|t| t["name"] == table).unwrap_or_else(|| panic!("no table {table} in {sheets}"))["source"]["label"].clone();
+    // Records are written in the background.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, events) = server.get("/api/admin/audit?limit=1000").await;
+        assert_eq!(status, 200, "{events}");
+        let files: Vec<Value> = events.as_array().unwrap().iter().filter(|e| e["workbook"] == wb && e["action"] == "data_imported").map(|e| e["detail"]["file"].clone()).collect();
+        if !files.is_empty() {
+            return (source, files);
+        }
+        assert!(Instant::now() < deadline, "no audit record of the import");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The staged way, to its end: options, the import, and a second try after a refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_a_staged_device_name_is_imported_and_shown_as_it_was_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let mut wrong = Vec::new();
+    for (name, table) in [("con.csv", "con"), ("Nul.csv", "Nul"), ("ab:c.csv", "ab_c"), ("sales.csv.", "sales")] {
+        let wb = server.create_workbook("staged").await;
+        let (status, body) = stage(&server, &wb, name, b"code,amount\n007,1.50\n042,x\n".to_vec()).await;
+        assert_eq!(status, 200, "{name:?}: {body}");
+        wrong.extend(unsafe_names(dir.path(), name));
+        let base = format!("/api/workbooks/{wb}/uploads/{}", body["upload_id"].as_str().unwrap());
+        let as_number = json!({ "types": [{ "name": "amount", "sql_type": "DOUBLE" }] });
+        let (status, err) = server.send(Method::POST, &format!("{base}/import"), Some(as_number)).await;
+        assert_eq!(status, 400, "{err}");
+        let (status, p) = server.send(Method::POST, &format!("{base}/preview"), Some(json!({ "types": [{ "name": "amount", "sql_type": "VARCHAR" }] }))).await;
+        assert_eq!(status, 200, "{p}");
+        assert_eq!(p["preview"]["suggested_name"], name.split('.').next().unwrap(), "asked again, the same name");
+        wrong.extend(unsafe_names(dir.path(), name));
+        let (status, imported) = server.send(Method::POST, &format!("{base}/import"), Some(json!({}))).await;
+        assert_eq!(status, 200, "{imported}");
+        assert_eq!((&imported["table"]["name"], &imported["table"]["row_count"]), (&json!(table), &json!(2)));
+        assert_eq!(shown_after_import(&server, &wb, table).await, (json!(name), vec![json!(name)]), "{name:?}: where the table comes from, and the audit record");
+        wrong.extend(unsafe_names(dir.path(), name));
+    }
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    server.stop().await;
+}
+
+/// `/import` removes its file before it answers, so the folder is looked at while half of the
+/// body is still to come.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_a_direct_import_named_like_a_device_is_kept_under_another_name() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let local = server.request(Method::GET, "/x").build().unwrap().headers().clone();
+    let headers: String = local.iter().map(|(k, v)| format!("{k}: {}\r\n", v.to_str().unwrap())).collect();
+    let body = "city,people\nPune,7\nOslo,3\n";
+    let mut wrong = Vec::new();
+    for (name, table) in [("con.csv", "con"), ("COM1", "COM1"), ("lpt9.old.csv", "lpt9"), ("a.csv:x", "a"), ("q?4.csv", "q_4"), ("q\n4.csv", "q_4"), ("q\x004.csv", "q_4"), ("sales.csv ", "sales"), ("plain.csv", "plain")] {
+        let wb = server.create_workbook("direct").await;
+        let mut c = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        let path = format!("/api/workbooks/{wb}/import?filename={}", urlencode(name));
+        c.write_all(format!("POST {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{}", server.addr, body.len(), &body[..14]).as_bytes()).await.unwrap();
+        eventually("the file to be made", || !files_under(&dir.path().join(".uploads")).is_empty()).await;
+        wrong.extend(unsafe_names(dir.path(), name));
+        c.write_all(&body.as_bytes()[14..]).await.unwrap();
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(60), c.read_to_string(&mut answer)).await.expect("an answer").unwrap();
+        let (head, json) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 "), "{name:?}: {answer}");
+        let imported: Value = serde_json::from_str(json).unwrap();
+        assert_eq!((&imported["table"]["name"], &imported["table"]["row_count"]), (&json!(table), &json!(2)), "{name:?}");
+        assert_eq!(shown_after_import(&server, &wb, table).await, (json!(name), vec![json!(name)]), "{name:?}: where the table comes from, and the audit record");
+        assert!(files_under(&dir.path().join(".uploads")).is_empty(), "{name:?}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    server.stop().await;
+}
+
+/// The reader is picked by the end of the file's name, so a safe name keeps it. The copy that is
+/// made of an Arrow file stands next to it, under a name made from its name.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_every_kind_of_file_is_still_read_under_a_safe_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("kinds").await;
+    let (status, body) = server.upload(&wb, "t.csv", b"city,people\nPune,7\n".to_vec()).await;
+    assert_eq!(status, 200, "{body}");
+    let spec = urlencode(r#"{"table":"t"}"#);
+    let mut files = vec![("aux.tsv", "CSV", b"city\tpeople\nPune\t7\n".to_vec()), ("prn.csv.gz", "CSV", gzip(b"city,people\nPune,7\n")), ("nul.jsonl", "JSON", b"{\"city\":\"Pune\",\"people\":7}\n".to_vec())];
+    for (name, format, label) in [("con.json", "json", "JSON"), ("com1.parquet", "parquet", "Parquet"), ("lpt1.arrow", "arrow", "Arrow"), ("what?.arrow", "arrow", "Arrow")] {
+        let (status, _, bytes) = server.download(&format!("/api/workbooks/{wb}/export?spec={spec}&format={format}")).await;
+        assert_eq!(status, 200);
+        files.push((name, label, bytes));
+    }
+    for (name, kind) in [("com2.xlsx", "xlsx"), ("lpt2.ods", "ods")] {
+        let (status, _, bytes) = server.download(&format!("/api/workbooks/{wb}/export.{kind}?tables=1")).await;
+        assert_eq!(status, 200);
+        files.push((name, "", bytes));
+    }
+    let mut wrong = Vec::new();
+    for (name, label, bytes) in files {
+        let (status, body) = stage(&server, &wb, name, bytes).await;
+        assert_eq!(status, 200, "{name:?}: {body}");
+        assert_eq!(body["filename"], name);
+        wrong.extend(unsafe_names(dir.path(), name));
+        if label.is_empty() {
+            assert_eq!(body["preview"]["kind"], "sheets", "{name:?}: {body}");
+        } else {
+            let p = &body["preview"]["preview"];
+            assert_eq!((&p["format"], &p["rows"]), (&json!(label), &json!([["Pune", 7]])), "{name:?}: {body}");
+            assert_eq!(p["suggested_name"], name.split('.').next().unwrap());
+        }
+        let base = format!("/api/workbooks/{wb}/uploads/{}", body["upload_id"].as_str().unwrap());
+        let (status, imported) = server.send(Method::POST, &format!("{base}/import"), Some(json!({}))).await;
+        assert_eq!(status, 200, "{name:?}: {imported}");
+        wrong.extend(unsafe_names(dir.path(), name));
+    }
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    server.stop().await;
+}
+
+/// A refusal that names the file names the one the person sent, not the one on disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_a_refusal_names_the_file_as_it_was_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("refused").await;
+    for name in ["con.json", "plain.json"] {
+        let (status, body) = stage(&server, &wb, name, b"{\"a\": 1}\n{\"a\": \n".to_vec()).await;
+        assert_eq!(status, 400, "{name:?}: {body}");
+        let error = body["error"].as_str().unwrap();
+        eprintln!("{name}: {error}");
+        assert!(error.contains(&format!("\"{name}\"")), "{error}");
+        assert!(!error.contains(".uploads"), "{error}");
+    }
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    server.stop().await;
+}
+
+/// Names of workbooks and tables are free text too. They do not reach the disk; the file that is
+/// sent is named after them.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_workbooks_and_tables_named_like_devices_reach_no_file_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("CON").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "nul", "sql": "SELECT 7 AS n" })).await;
+    let spec = urlencode(r#"{"table":"nul"}"#);
+    for (path, name) in [
+        (format!("/api/workbooks/{wb}/export?spec={spec}&format=csv&prepare=1"), "nul.csv"),
+        (format!("/api/workbooks/{wb}/export?spec={spec}&format=arrow&prepare=1"), "nul.arrow"),
+        (format!("/api/workbooks/{wb}/export.xlsx?tables=1&prepare=1"), "CON.xlsx"),
+        (format!("/api/workbooks/{wb}/export.ods?tables=1&prepare=1"), "CON.ods"),
+    ] {
+        // Prepared files wait on disk until they are fetched.
+        let (status, body) = server.get(&path).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["file_name"], name);
+        assert_eq!(unsafe_names(dir.path(), name), Vec::<String>::new());
+        let (status, headers, bytes) = server.download(&format!("/api/workbooks/{wb}/downloads/{}", body["download"].as_str().unwrap())).await;
+        assert_eq!((status, bytes.is_empty()), (200, false));
+        assert!(headers["content-disposition"].to_str().unwrap().contains(&format!("\"{name}\"")), "{headers:?}");
+    }
+    ws.close().await;
+    let (status, body) = server.send(Method::POST, "/api/admin/backups", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(unsafe_names(dir.path(), "a backup"), Vec::<String>::new());
+    server.stop().await;
+}
+
+/// `alephgrid FILE` puts the file into the data folder as an upload. (Not on Windows: a file with
+/// such a name cannot be made there to begin with.)
+#[cfg(unix)]
+#[test]
+fn issue_335_a_local_file_named_like_a_device_is_staged_under_another_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = Vec::new();
+    for (i, name) in ["con.csv", "NUL", "Com1.tar.gz", "lpt9.parquet", "aux ", "a:b.csv", "q?4.csv", "sales.csv.", "plain.csv", "日本語 1.csv", "CONFIG.csv"].into_iter().enumerate() {
+        let from = dir.path().join(name);
+        std::fs::write(&from, "a\n1\n").unwrap();
+        let scratch = dir.path().join("scratch").join(i.to_string());
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (staged, d) = alephgrid_server::state::stage_file(&scratch, &from).unwrap();
+        assert_eq!((staged.parent().unwrap(), &d), (scratch.as_path(), &scratch));
+        assert_eq!(std::fs::read_to_string(&staged).unwrap(), "a\n1\n");
+        if unsafe_on_windows(name).is_none() {
+            assert_eq!(staged, scratch.join(name), "an ordinary name stays");
+        }
+        wrong.extend(unsafe_names(&scratch, name));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same with the program itself: what the person sees keeps the file's own name.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_the_program_opens_a_file_named_like_a_device_and_shows_its_name() {
+    use std::io::BufRead;
+    struct Stop(std::process::Child);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let file = dir.path().join("con.csv");
+    // Large enough to be seen in the data folder while it is read: it is gone afterwards.
+    std::fs::write(&file, format!("city,people\n{}", "Pune,7\n".repeat(2_000_000))).unwrap();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watching = {
+        let (uploads, done) = (data.join(".uploads"), done.clone());
+        std::thread::spawn(move || {
+            let mut seen = std::collections::BTreeSet::new();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                seen.extend(names_under(&uploads));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            seen
+        })
+    };
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_alephgrid"))
+        .args(["--data-dir", data.to_str().unwrap(), "--threads", "2", "--memory-budget", "1GB", "--port", "0", "--no-browser", "--unsafe-trust-loopback"])
+        .arg(&file)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = child.stdout.take().unwrap();
+    let _stop = Stop(child);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut tx = Some(tx);
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            if let (Some(at), true) = (line.split("running → http://").nth(1), tx.is_some()) {
+                let _ = tx.take().unwrap().send(at.trim().to_string());
+            }
+        }
+    });
+    // `127.0.0.1:PORT/w/WORKBOOK`
+    let at = tokio::time::timeout(Duration::from_secs(120), rx).await.expect("the server starts").expect("the server says its address");
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = watching.join().unwrap();
+    assert!(seen.iter().any(|n| n.ends_with(".csv")), "the file was never seen in the data folder: {seen:?}");
+    let wrong: Vec<_> = seen.iter().filter_map(|n| unsafe_on_windows(n).map(|why| format!("{n:?} ({why})"))).collect();
+    assert!(wrong.is_empty(), "con.csv was stored as {}", wrong.join(", "));
+    let (addr, wb) = at.split_once("/w/").unwrap();
+    let mut ws = Ws::connect(addr.parse().unwrap(), wb).await;
+    let sheets = ws.ok("sheets", json!({})).await;
+    let table = sheets.as_array().unwrap().iter().flat_map(|s| s["tables"].as_array().cloned().unwrap_or_default()).next().expect("a table");
+    assert_eq!((&table["name"], &table["source"]["label"]), (&json!("con"), &json!("con.csv")), "{table}");
+    assert_eq!(unsafe_names(&data, "con.csv"), Vec::<String>::new());
+    ws.close().await;
+}
+
+/// A backslash parts folders on Windows. Elsewhere it is a letter of the name, and is not kept.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_a_backslash_is_no_part_of_a_name_on_disk() {
+    let names = [r"a\con.csv", r"C:\data\sales.csv", r"..\up.csv", r"\\?\con"].map(String::from);
+    // `..\up.csv` starts with a dot and is refused, as before.
+    let wrong = stage_each(&names).await;
+    assert_eq!(wrong.len(), 1, "{}", wrong.join("\n"));
+    assert!(wrong[0].contains("was refused: 400") && wrong[0].contains("up.csv"), "{}", wrong[0]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("slashes").await;
+    let (status, body) = stage(&server, &wb, r"a\b.csv", b"a\n1\n".to_vec()).await;
+    assert_eq!((status, &body["filename"]), (200, &json!(r"a\b.csv")), "{body}");
+    let kept = names_under(&dir.path().join(".uploads"));
+    assert!(kept.iter().any(|n| n == "a_b.csv") && !kept.iter().any(|n| n.contains('\\')), "{kept:?}");
+    server.stop().await;
+}
+
+/// A name that no file system holds is refused before anything is read, with words that say why.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_a_name_that_is_too_long_is_refused_in_plain_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("too long").await;
+    for name in [format!("{}.csv", "x".repeat(252)), format!("con.{}.csv", "x".repeat(252))] {
+        let (status, body) = stage(&server, &wb, &name, b"a\n1\n".to_vec()).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("at most 255 characters"), "{body}");
+    }
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    server.stop().await;
+}
+
+/// Names that are longer in bytes than in letters: three bytes for a Chinese or Devanagari one,
+/// two for a Cyrillic one, four for an emoji, which Windows and macOS count as two units.
+fn long_names() -> Vec<String> {
+    let of = |letters: &str, n: usize, end: &str| format!("{}{end}", letters.chars().cycle().take(n).collect::<String>());
+    let mut names = Vec::new();
+    for letters in ["数据表格销售", "बिक्रीकासार", "продажи"] {
+        names.extend([of(letters, 100, ".csv"), of(letters, 250, ".csv")]);
+    }
+    names.extend([of("📈", 50, ".csv"), of("📈📊", 125, ".csv"), of("数据表格销售", 248, ".csv.gz")]);
+    assert!(names.iter().all(|n| n.encode_utf16().count() <= 255));
+    names
+}
+
+/// What is wrong with the one file kept under `dir` for `sent`, if anything is.
+fn kept_wrongly(dir: &std::path::Path, sent: &str) -> Option<String> {
+    let kept = names_of_files(dir);
+    let end = if sent.ends_with(".csv.gz") { ".csv.gz" } else { ".csv" };
+    let fits = |n: &String| n.len() <= 255 && n.ends_with(end) && n.len() > end.len() && unsafe_on_windows(n).is_none();
+    (kept.len() != 1 || !kept.iter().all(fits)).then(|| format!("stored as {:?}", kept.iter().map(|n| (n.len(), n)).collect::<Vec<_>>()))
+}
+
+fn names_of_files(dir: &std::path::Path) -> Vec<String> {
+    files_under(dir).iter().map(|f| f.file_name().unwrap().to_string_lossy().to_string()).collect()
+}
+
+/// A name of up to 255 UTF-16 units is accepted on every system, also where a file's name holds
+/// 255 bytes: it is cut on disk and shown whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_long_names_in_any_script_are_accepted_and_shown_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let uploads = dir.path().join(".uploads");
+    let mut wrong = Vec::new();
+    for name in long_names() {
+        let what = format!("{}... ({} letters, {} units, {} bytes)", name.chars().take(6).collect::<String>(), name.chars().count(), name.encode_utf16().count(), name.len());
+        let table = b"city,people\nPune,7\n".to_vec();
+        let table = if name.ends_with(".gz") { gzip(&table) } else { table };
+        let wb = server.create_workbook("staged").await;
+        let (status, body) = stage(&server, &wb, &name, table.clone()).await;
+        if status == 200 {
+            wrong.extend(kept_wrongly(&uploads, &name).map(|w| format!("{what}: {w}")));
+            assert_eq!(body["filename"], name.as_str());
+            assert_eq!(body["preview"]["preview"]["suggested_name"], name.split('.').next().unwrap());
+            let (status, imported) = server.send(Method::POST, &format!("/api/workbooks/{wb}/uploads/{}/import", body["upload_id"].as_str().unwrap()), Some(json!({}))).await;
+            assert_eq!((status, &imported["table"]["row_count"]), (200, &json!(1)), "{what}: {imported}");
+            let shown = shown_after_import(&server, &wb, imported["table"]["name"].as_str().unwrap()).await;
+            assert_eq!(shown, (json!(name), vec![json!(name)]), "{what}");
+        } else {
+            wrong.push(format!("{what}, staged: {status} {body}"));
+        }
+        let wb = server.create_workbook("direct").await;
+        let (status, imported) = server.upload(&wb, &name, table).await;
+        if status == 200 {
+            let shown = shown_after_import(&server, &wb, imported["table"]["name"].as_str().unwrap()).await;
+            assert_eq!(shown, (json!(name), vec![json!(name)]), "{what}");
+        } else {
+            wrong.push(format!("{what}, imported directly: {status} {imported}"));
+        }
+        assert!(files_under(&uploads).is_empty(), "{what}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    server.stop().await;
+}
+
+/// One unit more than any system's file names hold, in any script.
+fn too_long_names() -> Vec<String> {
+    let names = vec![format!("{}.csv", "x".repeat(252)), format!("{}.csv", "表".repeat(252)), format!("{}.csv", "📈".repeat(126)), format!("con.{}.csv", "д".repeat(248))];
+    assert!(names.iter().all(|n| n.encode_utf16().count() == 256));
+    names
+}
+
+/// The refusal says the limit, and not in bytes: a name of more bytes than that is accepted.
+fn says_the_limit(error: &str) -> bool {
+    error.contains("255") && !error.contains("bytes")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_a_name_of_256_units_is_refused_with_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("too long").await;
+    let mut wrong = Vec::new();
+    for name in too_long_names() {
+        for (how, (status, body)) in [("staged", stage(&server, &wb, &name, b"a\n1\n".to_vec()).await), ("direct", server.upload(&wb, &name, b"a\n1\n".to_vec()).await)] {
+            assert_eq!(status, 400, "{how}: {body}");
+            if !says_the_limit(body["error"].as_str().unwrap()) {
+                wrong.push(format!("{how}, {} bytes: {}", name.len(), body["error"]));
+            }
+        }
+    }
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    server.stop().await;
+}
+
+/// `alephgrid FILE` answers the same. A file system that holds 255 bytes a name cannot have the
+/// long ones to begin with; there only the shorter ones are tried.
+#[cfg(unix)]
+#[test]
+fn issue_335_long_names_of_local_files_get_the_same_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = Vec::new();
+    let mut tried = 0;
+    for (i, name) in long_names().into_iter().enumerate() {
+        let from = dir.path().join(&name);
+        if let Err(e) = std::fs::write(&from, "a\n1\n") {
+            assert!(name.len() > 255 && !cfg!(target_os = "macos"), "{} bytes: {e}", name.len());
+            continue;
+        }
+        tried += 1;
+        let scratch = dir.path().join("scratch").join(i.to_string());
+        std::fs::create_dir_all(&scratch).unwrap();
+        match alephgrid_server::state::stage_file(&scratch, &from) {
+            Ok(_) => wrong.extend(kept_wrongly(&scratch, &name).map(|w| format!("{} bytes: {w}", name.len()))),
+            Err(e) => wrong.push(format!("{} bytes: {e:#}", name.len())),
+        }
+    }
+    assert!(tried >= 2, "{tried}");
+    // No file can have these names here; the answer is about the name all the same.
+    for name in too_long_names() {
+        let scratch = dir.path().join("scratch").join("too-long");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let error = format!("{:#}", alephgrid_server::state::stage_file(&scratch, std::path::Path::new(&name)).unwrap_err());
+        if !says_the_limit(&error.replace(&name, "NAME")) {
+            wrong.push(format!("256 units: {}", error.replace(&name, "NAME")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Control characters go no further than the person's own words: the source label, the audit
+/// record and the name offered for the table have them as they were sent, the table's name has `_`.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_a_file_whose_name_holds_a_control_character_is_imported() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    for c in ['\0', '\u{1}', '\t', '\n', '\r', '\u{1b}', '\u{7f}'] {
+        let name = format!("q{c}4.csv");
+        let wb = server.create_workbook("control").await;
+        let (status, body) = stage(&server, &wb, &name, b"city,people\nPune,7\n".to_vec()).await;
+        assert_eq!(status, 200, "{name:?}: {body}");
+        assert_eq!((&body["filename"], &body["preview"]["preview"]["suggested_name"]), (&json!(name), &json!(format!("q{c}4"))));
+        assert_eq!(unsafe_names(dir.path(), &name), Vec::<String>::new());
+        let (status, imported) = server.send(Method::POST, &format!("/api/workbooks/{wb}/uploads/{}/import", body["upload_id"].as_str().unwrap()), Some(json!({}))).await;
+        assert_eq!(status, 200, "{name:?}: {imported}");
+        assert_eq!((&imported["table"]["name"], &imported["table"]["row_count"]), (&json!("q_4"), &json!(1)), "{name:?}");
+        assert_eq!(shown_after_import(&server, &wb, "q_4").await, (json!(name), vec![json!(name)]), "{name:?}");
+        assert_eq!(unsafe_names(dir.path(), &name), Vec::<String>::new());
+    }
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    server.stop().await;
+}

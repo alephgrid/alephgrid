@@ -310,3 +310,53 @@ fn a_refused_type_counts_every_value_that_does_not_fit() {
     let found = error.downcast_ref::<ImportProblem>().unwrap().misfits.clone().unwrap();
     assert_eq!((found.count, found.rows), (250, (0..20).step_by(2).collect::<Vec<u32>>()));
 }
+
+/// The server can keep a file under another name than the person gave it.
+#[test]
+fn issue_335_the_name_a_person_gave_is_the_one_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(&dir, "_con.csv", "a,b\n1,2\n");
+    let mut wb = Workbook::open_in_memory().unwrap();
+    let p = wb.reading_as("con.csv", |wb| wb.preview_file(&path, &[])).unwrap();
+    assert_eq!(p.suggested_name, "con");
+    let t = wb.reading_as("con.csv", |wb| wb.import_file(&path, None)).unwrap();
+    assert_eq!(t.name, "con");
+    let source = |wb: &Workbook, table: &str| wb.sheet_tables(None).unwrap().into_iter().find(|t| t.table == table).unwrap().source.label;
+    assert_eq!(source(&wb, "con"), "con.csv");
+    let broken = write(&dir, "q_4.json", "{\"a\": 1}\n{\"a\": \n");
+    let error = wb.reading_as("q?4.json", |wb| wb.import_file(&broken, None)).unwrap_err().to_string();
+    assert!(error.contains("\"q?4.json\"") && !error.contains("q_4"), "{error}");
+    // Only while it is read: afterwards a file has its own name again.
+    let t = wb.import_file(&path, None).unwrap();
+    assert_eq!((t.name.as_str(), source(&wb, &t.name).as_str()), ("con_2", "_con.csv"));
+}
+
+/// The server goes on with the same workbook after a panic: the next person's import must not
+/// carry the name, the person or the stop of the one that ended so.
+#[test]
+fn issue_335_a_panic_in_an_import_leaves_no_name_behind() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(&dir, "next.csv", "a\n1\n");
+    let mut wb = Workbook::open_in_memory().unwrap();
+    let stop = std::sync::Arc::new(crate::import::ImportStop::default());
+    let stopped = catch_unwind(AssertUnwindSafe(|| {
+        wb.acting_as("first", |wb| {
+            wb.stoppable(&stop, |wb| {
+                wb.reading_as("first.csv", |wb| {
+                    wb.preview_file(&path, &[])?;
+                    panic!("a bug that a file reaches");
+                    #[allow(unreachable_code)]
+                    Ok(())
+                })
+            })
+        })
+    }));
+    assert!(stopped.is_err());
+    assert!(stop.stop());
+    assert_eq!(wb.preview_file(&path, &[]).unwrap().suggested_name, "next");
+    let t = wb.import_file(&path, None).unwrap();
+    assert_eq!(t.name, "next");
+    assert_eq!(wb.sheet_tables(None).unwrap()[0].source.label, "next.csv");
+    assert_eq!(wb.actor, None);
+}
