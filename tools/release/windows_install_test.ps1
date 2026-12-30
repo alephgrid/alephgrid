@@ -54,6 +54,13 @@ try {
     Check (($code -eq 0) -and -not (Test-Path $dir)) "uninstalls"
     Check ((Stored-Path) -ceq $before) "the PATH is as it was before"
     Check (Test-Path $data) "data is left alone"
+
+    $key.SetValue("Path", "$before;", [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    Run-Installer "-Version $version -BaseUrl $site"
+    Check (($code -eq 0) -and ((Stored-Path) -ceq "$before;$dir;")) "a PATH that ends in ; still does"
+    Check (-not (Get-ChildItem $dir -Filter *.new)) "no half-copied files are left"
+    Run-Installer "-Uninstall"
+    Check (($code -eq 0) -and ((Stored-Path) -ceq "$before;")) "and is as it was after uninstalling"
 } finally {
     if ($original) { $key.SetValue("Path", $original, [Microsoft.Win32.RegistryValueKind]::ExpandString) } else { $key.DeleteValue("Path", $false) }
     $key.Close()

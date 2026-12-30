@@ -102,13 +102,25 @@ try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $work "new"))
     $new = Join-Path $work "new\$name"
-    $reported = & (Join-Path $new "alephgrid.exe") --version
-    if ($reported -ne "alephgrid $Version") { throw "The program reports '$reported', expected 'alephgrid $Version'. Nothing was installed." }
+    $reported = try { & (Join-Path $new "alephgrid.exe") --version } catch { $_.Exception.Message }
+    if ($reported -ne "alephgrid $Version") {
+        if ("ARM64" -in $env:PROCESSOR_ARCHITECTURE, $env:PROCESSOR_ARCHITEW6432) {
+            throw "This computer has an ARM processor, and Alephgrid did not start on it. It is built for Intel and AMD processors: Windows 11 on ARM can run such programs, Windows 10 on ARM cannot. Nothing was installed. ($reported)"
+        }
+        throw "The program reports '$reported', expected 'alephgrid $Version'. Nothing was installed."
+    }
 
+    # All new files are in the folder, under other names, before anything old goes.
     [void][IO.Directory]::CreateDirectory($InstallDir)
+    foreach ($f in $files) { [IO.File]::Copy((Join-Path $new $f), (Join-Path $InstallDir "$f.new"), $true) }
     Remove-Program   # an older version; fails, with nothing changed, while it runs
-    foreach ($f in $files) { [IO.File]::Copy((Join-Path $new $f), (Join-Path $InstallDir $f), $true) }
+    foreach ($f in $files) {
+        $path = Join-Path $InstallDir $f
+        [IO.File]::Delete($path)
+        [IO.File]::Move("$path.new", $path)
+    }
 } finally {
+    foreach ($f in $files) { Remove-Item -LiteralPath (Join-Path $InstallDir "$f.new") -Force -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 
@@ -116,7 +128,9 @@ if (-not $NoPath) {
     Update-UserPath {
         param($old)
         if (@($old -split ";" | Where-Object { $_ -and (Test-SameFolder $_) }).Count) { return $old }
-        if ($old) { $old.TrimEnd(";") + ";" + $InstallDir } else { $InstallDir }
+        if (-not $old) { return $InstallDir }
+        # A ";" at the end stays at the end.
+        if ($old.EndsWith(";")) { $old + $InstallDir + ";" } else { $old + ";" + $InstallDir }
     }
     if (-not @($env:Path -split ";" | Where-Object { $_ -and (Test-SameFolder $_) }).Count) { $env:Path = $env:Path.TrimEnd(";") + ";" + $InstallDir }
 }

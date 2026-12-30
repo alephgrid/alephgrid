@@ -24,6 +24,7 @@ import base64
 import hashlib
 import os
 import re
+import stat
 import struct
 import sys
 import tarfile
@@ -52,7 +53,7 @@ MANYLINUX_LIBS = {
     "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1",
 }
 # The Visual C++ runtime, a separate download on Windows.
-VC_RUNTIME = re.compile(r"(vcruntime|msvcp|concrt|vcomp|vccorlib)\d", re.I)
+VC_RUNTIME = re.compile(r"(vcruntime|msvcp|msvcr|concrt|vcomp|vccorlib)\d", re.I)
 NOTICES = ["LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"]
 SUMMARY = ("Open-source spreadsheet for data that doesn't fit in a spreadsheet: tens of "
            "millions of rows, Excel formulas, SQL when you want it.")
@@ -299,6 +300,11 @@ def read_archive(path, folder, names):
     """{name: bytes} of plain files in the archive's folder."""
     if path.endswith(".zip"):
         with zipfile.ZipFile(path) as z:
+            for name in names:
+                info = z.getinfo(f"{folder}/{name}")
+                # Files that a Windows program zipped carry no kind.
+                if info.is_dir() or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG):
+                    raise SystemExit(f"{path}: {name} is not a regular file")
             return {name: z.read(f"{folder}/{name}") for name in names}
     with tarfile.open(path, "r:gz") as tar:
         out = {}
