@@ -437,11 +437,13 @@ Regression: `formatter/test/test_day_first.rs`; alephgrid-core `sheets::times::t
 
 Not changed: formats that the lexer does not take for a date, such as `[mm]:ss` and `h AM/PM`, give the number.
 
-Regression: alephgrid-core `tests::elapsedtimes`, `tests::carried`.
+Regression: alephgrid-core `tests::elapsedtimes`, `tests::carried`. Only the tests of alephgrid-core and the
+server suites `api` and `sheettables` were run with this patch, not the engine's own suite.
 
 ## The engine's own suite (25 December 2026)
 
-Rerun with every patch above: 2787 pass, none fails, 8 ignored (as upstream).
+Last rerun on 27 December 2026, before "The editor shows all of a time" and with every other patch above:
+2787 pass, none fails, 8 ignored (as upstream).
 Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
 `fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
 sheet without meaning to; that case has its own test now).

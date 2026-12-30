@@ -56,7 +56,7 @@ import { staysInside } from "./clipboardshape";
 import { FormulaChecks } from "./formulachecks";
 import { PointMode } from "./pointmode";
 import { clipboardHtml, readClipboard, writeClipboard, type OutCell } from "./clipboardout";
-import { sheetTime, valueOut, type ClipCell } from "./tablevalues";
+import { sheetCell, tableClip, valueOut, type ClipCell } from "./tablevalues";
 import { store, stored } from "./storage";
 import { refused, SheetRuleView } from "./sheetrules";
 import { CellCard } from "./cellcard";
@@ -200,30 +200,16 @@ const serialDay = (v: CellValue | undefined): string | undefined => {
 /** A date from the server, short: midnight goes without its time. */
 const dayText = (v: CellValue | undefined): string => (v === null || v === undefined ? "–" : String(v).replace("T", " ").replace(/\.\d+$/, "").replace(/ 00:00:00$/, ""));
 
-/** What a copied cell pastes as: its value; a date (a number with a date format) in the one order that
- *  is read the same everywhere, with its format, and a time without a day as shown. */
+/** What a copied cell pastes as in a Table: its value; a date (a number with a date format) in the one
+ *  order that is read the same everywhere, with its format, and a time without a day as shown. */
 function pastedValue(c: OutCell): ClipCell {
   if (c.kind === "text") return { value: c.display, text: true };
+  if (c.from) return tableClip(c);
   const code = c.style?.num_fmt;
-  if (c.typed !== undefined) return { value: c.typed, ...(code ? { style: { num_fmt: code } } : {}), ...(c.typed !== c.display ? { exact: c.display } : {}) };
   if (c.kind !== "number") return { value: c.display };
   if (!dateFormat(code)) return { value: String(c.number) };
   const day = c.number !== undefined && c.number >= 1 && /[yd]/i.test(bare(code)) ? serialDay(c.number) : undefined;
   return { value: day ? dayText(day) : c.display, style: { num_fmt: code } };
-}
-
-/** What a pasted cell is entered as where a Table is: its format does not go along, so a date or time that
- *  comes as a number (from another workbook) is written out. `into`: the kind of the Table's column;
- *  undefined for the cells beside it. */
-function enteredValue(c: ClipCell, into: Kind | undefined): string {
-  const code = c.style?.num_fmt, n = Number(c.value), isNumber = c.value.trim() !== "" && Number.isFinite(n);
-  if (c.text || (isNumber && into && isNumericKind(into))) return c.value;
-  if (c.exact !== undefined) return into ? c.exact : sheetTime(c.exact)?.typed ?? c.value;
-  // The name of a format, such as Currency, has these letters too.
-  if (!isNumber || !dateFormat(code) || !/^[ymdhsap0\s:/.,\-;@_*()]+$/i.test(bare(code))) return c.value;
-  const day = serialDay(n), shows = /[yd]/i.test(bare(code));
-  if (!day || shows !== n >= 1) return c.value;
-  return shows ? dayText(day) : day.slice(11);
 }
 
 /** What a dialog says about undo: the log keeps a step of up to 64 MB of cells. */
@@ -5055,14 +5041,15 @@ export class WorkbookScreen {
   private async pasteValues(at: Cell, cells: ClipCell[][], transpose: boolean, typed = false, from: SheetRange[] = []): Promise<void> {
     const edits: GridEdit[] = [];
     let r1 = at.r, c1 = at.c;
-    cells.forEach((row, i) => row.forEach((cell, j) => {
+    cells.forEach((row, i) => row.forEach((copied, j) => {
       const r = at.r + (transpose ? j : i), c = at.c + (transpose ? i : j);
       r1 = Math.max(r1, r);
       c1 = Math.max(c1, c);
-      const area = this.model.at(c);
-      let value = enteredValue(cell, area && (area.column(c)?.kind ?? "text")) || null;
+      // A Table reads the exact text. Beside it no format goes along.
+      const inTable = !!this.model.at(c), cell = inTable ? { ...copied, value: copied.exact ?? copied.value } : sheetCell(copied, "values");
+      let value = cell.value === "" ? null : cell.value;
       // Text stays text in an ordinary cell too: no formula, and no number made of "007".
-      if (value !== null && !typed && !area && (value.startsWith("=") || (cell.text && /^[\s+\-'(.$€£\d]|^(true|false)$/i.test(value)))) value = `'${value}`;
+      if (value !== null && !typed && !inTable && (value.startsWith("=") || (cell.text && /^[\s+\-'(.$€£\d]|^(true|false)$/i.test(value)))) value = `'${value}`;
       edits.push({ r, c, value, ...(from.length && value !== null ? { from: transpose ? from : [from[j]] } : {}) });
     }));
     if (at.r === 0 && edits.length > 1 && edits.some((e) => this.model.at(e.c))) { this.refuse("Nothing was pasted: row 1 holds the column names. Paste from row 2 down."); return; }
@@ -5080,8 +5067,7 @@ export class WorkbookScreen {
   private async pasteForeign(at: Cell, from: ClipCell[][], formats: boolean, mode: PasteMode = "all", transpose = false, formulasLeft = false, shape: PasteShape = {}, reads: SheetRange[] = []): Promise<void> {
     if (!this.active) return;
     const sheet = this.active.index;
-    // `exact` is for Tables, and there is none here.
-    let cells: PastedCell[][] = from.map((r) => r.map(({ exact: _, ...c }) => c));
+    let cells: PastedCell[][] = from.map((r) => r.map((c) => sheetCell(c, mode)));
     if (transpose) {
       const width = cells.reduce((n, r) => Math.max(n, r.length), 0);
       cells = Array.from({ length: width }, (_, j) => cells.map((r) => {

@@ -1326,6 +1326,30 @@ test("days of early 1900 from a Table are the same days in another workbook, in 
   ws.close();
 });
 
+// Before and after #226: such a date is a number with a format, and not a date of the database.
+test("a date of an ordinary cell of another workbook is still stored as its number in a number column", async ({ page }) => {
+  await recordClipboard(page);
+  const from = await server.createWorkbook("A sheet date from here"), source = await server.connect(from);
+  await source.call("sheet_create", { name: "Data" });
+  await source.call("sheet_set", { sheet: 0, inputs: [{ row: 0, column: 0, value: "2026-12-01" }] });
+  await source.call("sheet_style", { sheet: 0, area: { row: 0, column: 0, rows: 1, columns: 1 }, style: { num_fmt: "yyyy-mm-dd" } });
+  const to = await server.createWorkbook("Whole numbers there"), ws = await server.connect(to);
+  await ws.call("create_table_from_query", { name: "stock", sql: "SELECT 1::INTEGER AS pieces" });
+  await page.goto(`${server.url}/w/${from}`);
+  await expect(page.locator(".cell-ref")).toHaveText("A1");
+  await go(page, "A1");
+  await page.keyboard.press("ControlOrMeta+c");
+  await expect.poll(() => copied(page)).toBe("2026-12-01");
+  const text = await copied(page), html = await copiedHtml(page);
+  await page.goto(`${server.url}/w/${to}`);
+  await openTable(page, "stock");
+  await go(page, "A2");
+  await paste(page, text, html);
+  await expect.poll(async () => (await ws.call("query", { sql: "SELECT pieces FROM stock" })).rows).toEqual([[46357]]);
+  source.close();
+  ws.close();
+});
+
 test("issue_226: a decimal from a Table of another workbook keeps its last zero as text", async ({ page }) => {
   await recordClipboard(page);
   const from = await server.createWorkbook("Prices from here"), source = await server.connect(from);

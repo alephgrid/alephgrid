@@ -9,7 +9,11 @@
 // value is set as text or as an attribute value, so the serializer escapes it and no cell
 // can add markup.
 
-import type { CellStyle } from "./protocol";
+import type { CellStyle, Kind } from "./protocol";
+
+/** Where the attribute says what column of a Table a value is from: its text is then the exact value.
+ *  Short, because a copy of 100,000 moments comes near the size that `clipboardhtml.ts` reads. */
+export const FROM_TABLE = "data-ag-kind";
 
 /** One copied cell. `number` is its computed number when it is one (formulas included). */
 export type OutCell = {
@@ -17,8 +21,8 @@ export type OutCell = {
   kind: "number" | "text" | "boolean" | "error" | "empty";
   number?: number;
   style?: CellStyle;
-  /** For a date, time or decimal of a Table: how it is typed in a cell of a sheet. */
-  typed?: string;
+  /** For a date, time or decimal of a Table, which sends it as text: what its column holds. */
+  from?: Kind;
 };
 
 /** The clipboard HTML for `rows` (a rectangle of cells). */
@@ -42,6 +46,9 @@ export function clipboardHtml(rows: OutCell[][]): string {
 
 function td(doc: Document, cell: OutCell): HTMLTableCellElement {
   const td = doc.createElement("td");
+  if (cell.from) td.setAttribute(FROM_TABLE, cell.from);
+  // Other spreadsheets count a 29 February 1900, so before March their numbers are for other days.
+  if ((cell.from === "date" || cell.from === "datetime") && cell.number! < 61) cell = { display: cell.display, kind: "text" };
   // Line breaks inside a cell are <br>, as other spreadsheets write them.
   cell.display.split("\n").forEach((line, i) => {
     if (i) td.append(doc.createElement("br"));

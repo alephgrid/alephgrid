@@ -14,8 +14,9 @@
 // carries no formulas at all: their values paste.
 
 import { borderSides, columnWidths, copiedFrom, pixels, toR1C1, type Declarations, type Sides } from "./clipboardshape";
-import type { CellArea, PastedBorder, StylePatch } from "./protocol";
-import { sheetTime, type ClipCell } from "./tablevalues";
+import { FROM_TABLE } from "./clipboardout";
+import type { CellArea, Kind, PastedBorder, StylePatch } from "./protocol";
+import { tableClip, valueOut, type ClipCell } from "./tablevalues";
 
 /** Clipboard HTML larger than this is not read; the plain text is pasted instead. */
 const MAX_HTML = 32 * 1024 * 1024;
@@ -115,6 +116,9 @@ function clamp(n: number, lo: number, hi: number): number {
 
 function readCell(td: Element, decls: Declarations, source: Source, row: number, column: number): ClipCell {
   const shown = cellText(td);
+  // Copied from a Table here: the text is the value, and its kind says how to read it.
+  const own = valueOut(shown, (td.getAttribute(FROM_TABLE) ?? undefined) as Kind | undefined);
+  if (own.from) return tableClip(own);
   let value = shown;
   let text = false;
   let isNumber = false;
@@ -175,9 +179,6 @@ function readCell(td: Element, decls: Declarations, source: Source, row: number,
     ?? (a1?.startsWith("=") && a1.length <= MAX_FORMULA ? toR1C1(a1, source.from && { row: source.from.row + row, column: source.from.column + column }) : undefined);
   if (formula && formula.startsWith("=") && formula.length <= MAX_FORMULA) cell.formula = formula;
   if (Object.keys(style).length) cell.style = style;
-  // A date or time written out in full: a Table takes that, with all its digits.
-  const time = isNumber && style.num_fmt ? sheetTime(shown) : undefined;
-  if (time && Math.abs(time.number - Number(value)) < 1 / 86_400) cell.exact = shown;
   return cell;
 }
 
