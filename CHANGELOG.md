@@ -192,7 +192,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   earlier value and says nothing. (#291)
 - An agent connection that only reads, used with its own key, sees only the tools it can call. Its tool
   list is about 60% smaller. (#326)
-- **File names are ready for Windows**, for which there is no release yet. There `con.csv` is the console and
+- **A file name that Windows reads as a device is kept safely.** On Windows `con.csv` is the console and
   not a file. On every system the server now keeps a file with such a name, or with a character that
   Windows does not allow, under another name while it reads it. You still see the name you sent. On macOS
   and Linux too, a new realm cannot be named like a device, such as `con`, and a backup with such a
@@ -200,8 +200,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   Chinese or Hindi is no longer refused: a name can have 255 characters. (#335)
 - **A restore that is refused no longer removes a folder that was there before.** This was so on macOS and
   Linux when a folder already had the name that the restore wanted to work in. An empty data folder that
-  was closed to other users now stays closed when you restore into it. In the coming Windows version the
-  restored folder is private to the user who restores, like one that the server makes. (#336)
+  was closed to other users now stays closed when you restore into it. On Windows the restored folder is
+  private to the user who restores, like one that the server makes. (#336)
 - THIRD-PARTY-NOTICES.md now lists the libraries that only the macOS and Windows programs hold. Before,
   only those of the Linux x86_64 program were listed.
 
@@ -217,8 +217,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - Alephgrid runs on 64-bit Windows (Intel and AMD) without Docker or WSL: `npx alephgrid`,
   `uvx alephgrid`, or a zip from the release page. `tools/install.ps1` installs the zip for your user
   account, checks its SHA-256 and can remove it again. It was tested on Windows Server 2022.
-- Python functions, and the master key in the system's credential store, are not available on Windows.
-  The data folder must be on a drive that keeps access lists, such as NTFS.
+- Python functions, ADBC drivers, and the master key in the system's credential store, are not available
+  on Windows. The data folder must be on a drive that keeps access lists, such as NTFS.
+  docs/OPERATIONS.md, "Windows", lists what else is different.
 - The Windows program is not code-signed yet. Windows may show "Windows protected your PC", and Smart
   App Control may block it. docs/OPERATIONS.md, "Windows", says how to check a download.
 

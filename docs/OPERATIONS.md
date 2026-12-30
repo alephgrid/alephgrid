@@ -293,15 +293,21 @@ match shows that you have the file that is on that page. It does not show who bu
 
 **What is different on Windows:**
 
-- Python functions are not available, because their sandbox does not exist there. Docker and WSL have
-  them.
+- Python functions do not work, because their sandbox does not exist there. Docker and WSL have them.
+- ADBC drivers do not work yet.
 - The master key cannot be kept in the system's credential store. `--master-key-keychain` is refused.
   Use the default key file, or another place from [Keys](#keys).
-- The data folder must be on a drive that keeps access lists, such as NTFS. FAT and exFAT drives are
-  refused. Who may read the folder: [SECURITY.md](SECURITY.md#the-data-folder-on-windows).
-- If you close the console window, Windows ends the server within seconds. Confirmed changes are safe.
-  Ctrl-C lets running work finish.
-- A full disk that the database reports is recognized only on English Windows.
+- Only the user who starts Alephgrid can open a data folder that Alephgrid makes. A folder that is
+  already there keeps its access list, and so does the folder for `--backup-dir`: a new one takes the
+  list of the folder it is in. Check who can read them. More: [SECURITY.md](SECURITY.md#the-data-folder-on-windows).
+- Key files need a drive that keeps access lists, such as NTFS. FAT and exFAT drives are refused.
+- If you close the console window, the server has about five seconds to stop. If you sign out of
+  Windows, it has none. Confirmed changes are safe. Ctrl-C lets running work finish.
+- A backup made while a change is running can fail after 30 seconds. Make it again.
+- Deleting or moving a workbook can fail while another program has its files open, such as a virus
+  scanner or a backup program. Try again when it is done.
+- When the database reports a full disk, the server recognizes that only on English Windows.
+- It was tested only on Windows Server 2022, not on Windows 10 or 11.
 
 ## Docker
 
