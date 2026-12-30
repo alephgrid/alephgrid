@@ -2846,3 +2846,295 @@ fn issue_290_each_calculate_now_is_one_recorded_change() {
         assert_eq!(b.t.wb.steps(1).unwrap().steps[0].label, "calculation");
     }
 }
+
+// ------------------------------------------ #290: files of the programs before it was put right
+//
+// They ran the server's Calculate now as if it stored results: no revision and no line of history,
+// and yet a step, under the number after the last revision. The next change got that number too.
+
+/// Write the step of such a Calculate now by `actor` with SQL, numbered `step`, column by column
+/// as `finish_step` of those programs did.
+fn old_calculation(t: &TempWb, step: u64, actor: &str) {
+    let sql = "INSERT INTO _rf_steps (step, actor, agent, run, op, label, at_ms, flips, last, done, blocked, parts, sheets, cells, marks, rows_kept, cells_kept)
+        SELECT n, ?, NULL, NULL, 'calculate', 'calculate', 1767000000000, [n], n, true, 'calculating changes no input', '[]', NULL, NULL, NULL, 0, 0 FROM (SELECT ?::BIGINT AS n)";
+    assert_eq!(t.wb.conn.execute(sql, duckdb::params![actor, step as i64]).unwrap(), 1);
+}
+
+/// Calculate now was the last thing done: its step waits above the revision.
+fn old_calculation_last(t: &TempWb) {
+    old_calculation(t, t.wb.revision().unwrap() + 1, ADA);
+}
+
+/// Calculate now by `actor`, then the edit that is step `step` already: two steps of one number.
+/// They lie in the file as they were written, or the other way round.
+fn old_calculation_before(t: &TempWb, step: u64, actor: &str, as_written: bool) {
+    if as_written {
+        t.wb.conn.execute_batch(&format!("CREATE TEMP TABLE own AS SELECT * FROM _rf_steps WHERE step = {step}; DELETE FROM _rf_steps WHERE step = {step};")).unwrap();
+    }
+    old_calculation(t, step, actor);
+    if as_written {
+        t.wb.conn.execute_batch("INSERT INTO _rf_steps SELECT * FROM temp.own; DROP TABLE temp.own;").unwrap();
+    }
+    let ops: Vec<bool> = steps_in_file(t).iter().filter(|(n, ..)| *n == step as i64).map(|(_, op, _)| op == CALCULATE_NOW).collect();
+    assert_eq!(ops, [as_written, !as_written], "the edit has one step, and lies where the test wants it");
+}
+
+/// Number, operation and every column of each step, in the order they lie in the file.
+fn steps_in_file(t: &TempWb) -> Vec<(i64, String, String)> {
+    let mut s = t.wb.conn.prepare("SELECT step, op, CAST(s AS VARCHAR) FROM _rf_steps s").unwrap();
+    let all = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    all.collect::<std::result::Result<_, _>>().unwrap()
+}
+
+/// A workbook with a total, and the edits Ada makes in it one after the other.
+fn with_a_total() -> Book {
+    let mut b = Book::new(ROWS);
+    b.enter(&["=SUM(sales[amount])"]);
+    b
+}
+
+/// Edit `n` of Ada: an amount, or for every third a cell of the sheet.
+fn ada_edits(b: &mut Book, n: usize) {
+    if n % 3 == 2 {
+        let (sheet, cell) = (b.sheet, sheet_input(10, COLUMN, &format!("note {n}")));
+        by_ada(&mut b.t, "set_cells", |wb| wb.set_sheet_cells(sheet, &[cell]).map(|_| ())).unwrap();
+    } else {
+        ada_sets(b, n as i64 % 6, "amount", &format!("{}", 1000 + n));
+    }
+    settle(&mut b.t);
+}
+
+fn ada_redoes(b: &mut Book) -> anyhow::Result<()> {
+    by_ada(&mut b.t, "step_redo", |wb| {
+        anyhow::ensure!(wb.undo_step(None, true)?.is_some(), "there was nothing to redo");
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// The amounts and the cell that Ada edits. The total is that of the amounts.
+fn seen(b: &mut Book, when: &str) -> (Vec<Option<f64>>, String) {
+    let amounts: Vec<Option<f64>> = all_rows(&b.t.wb, b.whole).iter().map(|r| number(&r[1])).collect();
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[amounts.iter().flatten().sum()], when);
+    (amounts, b.text(10))
+}
+
+/// Open the file with the program of now. That changes no value.
+fn opened(b: &mut Book, when: &str) {
+    let before = (seen(b, when), results_saved(&b.t), b.t.wb.revision().unwrap());
+    b.rebuild(Rebuilt::Opened);
+    assert_eq!((seen(b, when), results_saved(&b.t), b.t.wb.revision().unwrap()), before, "{when}: opening the file changed something");
+}
+
+/// Undo each edit down to `states[0]`, the latest first, and redo them all. `states` is what was
+/// seen before the first edit and after each.
+fn undo_all_and_redo(b: &mut Book, states: &[(Vec<Option<f64>>, String)], when: &str) -> std::result::Result<(), String> {
+    for (n, want) in states.iter().enumerate().rev().skip(1) {
+        ada_undoes(b).map_err(|e| format!("{when}: Undo of edit {}: {e:#}", n + 1))?;
+        if seen(b, when) != *want {
+            return Err(format!("{when}: Undo of edit {} left {:?}, not {want:?}", n + 1, seen(b, when)));
+        }
+    }
+    for (n, want) in states.iter().enumerate().skip(1) {
+        ada_redoes(b).map_err(|e| format!("{when}: Redo of edit {n}: {e:#}"))?;
+        if seen(b, when) != *want {
+            return Err(format!("{when}: Redo of edit {n} left {:?}, not {want:?}", seen(b, when)));
+        }
+    }
+    Ok(())
+}
+
+/// The step written with SQL here is the one the engine writes, but for its name and its time: a
+/// calculation has the same reason, no parts, no cells and nothing kept.
+#[test]
+fn issue_290_the_step_of_an_old_calculation_is_as_the_engine_writes_it() {
+    let mut b = with_a_total();
+    server_calculates(&mut b.t, None).unwrap();
+    let revision = b.t.wb.revision().unwrap();
+    old_calculation(&b.t, revision, ADA);
+    let same = "SELECT count(*), count(DISTINCT s) FROM (SELECT * EXCLUDE (label, at_ms) FROM _rf_steps WHERE step = ?) s";
+    let found: (i64, i64) = b.t.wb.conn.query_row(same, [revision as i64], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(found, (2, 1), "{:#?}", steps_in_file(&b.t));
+}
+
+/// Calculate now, then an edit, both in the old program: Undo takes the edit back, Redo brings it
+/// again, and the next Undo goes to the edit before. Whoever calculated, and in whichever order
+/// the two steps lie.
+#[test]
+fn issue_290_an_edit_that_shares_its_number_with_an_old_calculation_can_be_undone() {
+    let mut failed = Vec::new();
+    for (as_written, actor, last) in [(true, ADA, 1), (false, ADA, 1), (true, "user:bob", 1), (true, ADA, 2), (false, ADA, 2)] {
+        let when = format!("as written {as_written}, calculated by {actor}, edit {last} last");
+        let mut b = with_a_total();
+        let mut states = vec![seen(&mut b, "before")];
+        for n in last - 1..=last {
+            ada_edits(&mut b, n);
+            states.push(seen(&mut b, "edited"));
+        }
+        let step = b.t.wb.revision().unwrap();
+        old_calculation_before(&b.t, step, actor, as_written);
+        opened(&mut b, &when);
+        failed.extend(undo_all_and_redo(&mut b, &states, &when).err());
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The same edit, taken back by its revision, as from the history.
+#[test]
+fn issue_290_a_revision_that_shares_its_number_with_an_old_calculation_can_be_undone() {
+    let mut failed = Vec::new();
+    for as_written in [true, false] {
+        let mut b = with_a_total();
+        let before = seen(&mut b, "before");
+        ada_edits(&mut b, 0);
+        let step = b.t.wb.revision().unwrap();
+        old_calculation_before(&b.t, step, ADA, as_written);
+        opened(&mut b, "opened");
+        match by_ada(&mut b.t, "undo", |wb| wb.undo_change(Some(step), false).map(|_| ())) {
+            Ok(_) => assert_eq!(seen(&mut b, "undone"), before),
+            Err(e) => failed.push(format!("as written {as_written}: {e:#}")),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Two such pairs in one file, with an edit between them and one after.
+#[test]
+fn issue_290_two_old_calculations_in_one_file_leave_every_edit_to_undo() {
+    let mut failed = Vec::new();
+    for as_written in [true, false] {
+        let mut b = with_a_total();
+        let (mut states, mut steps) = (vec![seen(&mut b, "before")], Vec::new());
+        for n in 0..5 {
+            ada_edits(&mut b, n);
+            states.push(seen(&mut b, "edited"));
+            steps.push(b.t.wb.revision().unwrap());
+        }
+        for n in [1, 3] {
+            old_calculation_before(&b.t, steps[n], ADA, as_written);
+        }
+        let when = format!("as written {as_written}");
+        opened(&mut b, &when);
+        failed.extend(undo_all_and_redo(&mut b, &states, &when).err());
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Calculate now, once or three times, was the last thing done in the old program. The edits made
+/// with the program of now can all be undone, and so can the one from before.
+#[test]
+fn issue_290_edits_after_an_old_calculation_that_came_last_can_be_undone() {
+    let mut failed = Vec::new();
+    for (times, edits, calculate) in [(1, 1, false), (1, 4, false), (3, 1, false), (1, 2, true)] {
+        let when = format!("calculated {times} times, then {edits} edits, Calculate now first {calculate}");
+        let mut b = with_a_total();
+        let mut states = vec![seen(&mut b, "before")];
+        ada_edits(&mut b, 0);
+        states.push(seen(&mut b, "edited"));
+        for _ in 0..times {
+            old_calculation_last(&b.t);
+        }
+        opened(&mut b, &when);
+        if calculate {
+            server_calculates(&mut b.t, None).unwrap();
+        }
+        for n in 1..=edits {
+            ada_edits(&mut b, n);
+            states.push(seen(&mut b, &when));
+        }
+        if let Err(e) = undo_all_and_redo(&mut b, &states, &when) {
+            failed.push(e);
+            continue;
+        }
+        b.rebuild(Rebuilt::Opened);
+        assert_eq!(seen(&mut b, &when), *states.last().unwrap(), "{when}: opened again");
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Calculate now came last, and the first thing done with the program of now is Undo.
+#[test]
+fn issue_290_undo_right_after_opening_a_file_with_an_old_calculation_last() {
+    let mut b = with_a_total();
+    let mut states = vec![seen(&mut b, "before")];
+    for n in 0..3 {
+        ada_edits(&mut b, n);
+        states.push(seen(&mut b, "edited"));
+    }
+    old_calculation_last(&b.t);
+    opened(&mut b, "opened");
+    undo_all_and_redo(&mut b, &states, "opened").unwrap();
+}
+
+/// A file without such steps keeps every one of its steps as it is, the calculations of the
+/// program of now among them, and the next edit adds one.
+#[test]
+fn issue_290_the_steps_of_a_file_without_old_calculations_stay() {
+    let mut b = with_a_total();
+    let mut states = vec![seen(&mut b, "before")];
+    for n in 0..4 {
+        ada_edits(&mut b, n);
+        states.push(seen(&mut b, "edited"));
+        server_calculates(&mut b.t, None).unwrap();
+    }
+    ada_undoes(&mut b).unwrap();
+    states.pop();
+    let had = steps_in_file(&b.t);
+    assert_eq!(had.iter().filter(|(_, op, _)| op == CALCULATE_NOW).count(), 4);
+    opened(&mut b, "opened");
+    assert_eq!(steps_in_file(&b.t), had, "opened");
+    ada_edits(&mut b, 4);
+    states.push(seen(&mut b, "edited"));
+    let now = steps_in_file(&b.t);
+    assert_eq!((now.len(), &now[..had.len()]), (had.len() + 1, &had[..]), "one more edit");
+    undo_all_and_redo(&mut b, &states, "opened").unwrap();
+}
+
+// ------------------------------------------------- #290: a change that stores results and fails
+
+/// A Table's column reads a total that is about to be corrected, so storing the result is recorded.
+fn about_to_store() -> (Book, crate::recalc::WaitingResults) {
+    let mut b = with_a_total();
+    b.t.wb.create_table_from_query("rates", "SELECT * FROM (VALUES (1), (2)) v(x)").unwrap();
+    let home = b.t.wb.sheets().name_of(b.sheet).unwrap();
+    b.t.wb.add_formula_column_as("rates", "y", &format!("=[@x]*'{home}'!I1"), FormulaLanguage::Sheet).unwrap();
+    b.t.wb.put_off_results(Some(0));
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    server_calculates(&mut b.t, None).unwrap();
+    let read = b.t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+    (b, read)
+}
+
+/// Storing results fails: the next change is a person's again, and recorded as one.
+#[test]
+fn issue_290_a_change_after_results_that_could_not_be_stored_is_recorded() {
+    for point in ["history", "commit"] {
+        let (mut b, read) = about_to_store();
+        crate::faults::fail_next(point);
+        let done = b.t.wb.store_results(read);
+        crate::faults::reset();
+        assert!(done.is_err(), "{point}: the fault was met");
+        assert!(!b.t.wb.storing, "{point}");
+        let (revision, lines, steps) = recorded(&b.t);
+        server_calculates(&mut b.t, None).unwrap();
+        assert_eq!(recorded(&b.t), (revision + 1, lines + 1, steps + 1), "{point}");
+    }
+}
+
+/// The same when the change panics while it is recorded, which nothing in it catches. Only the
+/// mark is looked at: such a panic leaves the transaction open too, whatever kind of change it was.
+#[test]
+fn issue_290_a_panic_while_results_are_stored_leaves_no_mark() {
+    let mut failed = Vec::new();
+    for point in ["history", "commit"] {
+        let (mut b, read) = about_to_store();
+        crate::faults::run_at(point, || panic!("a panic made by the test"));
+        let wb = &mut b.t.wb;
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wb.store_results(read).is_ok()));
+        assert!(done.is_err(), "{point}: the panic was met");
+        if b.t.wb.storing {
+            failed.push(format!("{point}: the mark is still set"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
