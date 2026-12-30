@@ -3548,3 +3548,254 @@ fn issue_290_by_hand_a_note_that_waits_for_nothing_goes_with_the_next_change() {
     let sheet = b.sheet;
     assert_eq!((shows(&b.t, sheet, 0, COLUMN).0, shows(&b.t, sheet, 1, COLUMN).0), (Some(1522.0), Some(1044.0)));
 }
+
+// ------------------------------------------ #290: a calculation by hand that does not come to rest
+//
+// A cell gives another number each time it is calculated, a Table's column reads it, and a total
+// reads that column. Following it would never end. Calculate now stops, and the workbook says that
+// its results may be out of date.
+
+/// How often one Calculate now may calculate the sheets, its results stored later included.
+const MOST_CALCULATIONS: f64 = 3.0;
+/// How many times results may be stored until none waits.
+const MOST_STORES: usize = 4;
+
+/// By hand: the sheet `Far` with `moving` in A10, the Table `rates` with a column that reads it,
+/// and `totals` sums of that column in B10 and below, each with a reader beside it. A21 counts how
+/// often the sheets are calculated: it adds 1 to itself, one round at a time.
+fn restless(moving: &str, totals: u32) -> (TempWb, u32) {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("rates", "SELECT * FROM (VALUES (1.0::DOUBLE), (2.0)) v(x)").unwrap();
+    let far = t.wb.with_sheets(|s| s.create("Far")).unwrap().index;
+    t.wb.set_calculation(crate::CalculationOptions { manual: true, iterate: true, max_rounds: 1, ..Default::default() }).unwrap();
+    t.wb.set_sheet_cells(far, &[sheet_input(9, 0, "1"), sheet_input(20, 0, "=A21+1")]).unwrap();
+    t.wb.add_formula_column_as("rates", "y", "=[@x]*Far!A10", FormulaLanguage::Sheet).unwrap();
+    let cells: Vec<SheetInput> = (0..totals).flat_map(|n| [sheet_input(9 + n, 1, &format!("=SUM(rates[y])+{n}")), sheet_input(9 + n, 2, &format!("=B{}+1", 10 + n))]).collect();
+    t.wb.set_sheet_cells(far, &cells).unwrap();
+    t.wb.set_sheet_cells(far, &[sheet_input(9, 0, moving)]).unwrap();
+    settle(&mut t);
+    (t, far)
+}
+
+/// How often the sheets were calculated.
+fn calculations_made(t: &TempWb, far: u32) -> f64 {
+    shows(t, far, 20, 0).0.expect("the counter is a number")
+}
+
+/// Calculate now, and store results until none waits, as the server does: when storing fails, the
+/// cells are to say why. `pause` before each store stands for the time a large Table takes to
+/// read. Gives what is not as it must be.
+fn ends(t: &mut TempWb, far: u32, totals: u32, pause: std::time::Duration, when: &str) -> Vec<String> {
+    let before = calculations_made(t, far);
+    if let Err(e) = server_calculates(t, None) {
+        return vec![format!("{when}: Calculate now was refused: {e:#}")];
+    }
+    let (mut failed, mut stores) = (Vec::new(), 0);
+    while t.wb.waiting_cells() > 0 && stores < 2 * MOST_STORES {
+        std::thread::sleep(pause);
+        let read = t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+        stores += 1;
+        if let Err(e) = t.wb.store_results(read) {
+            let tickets = t.wb.waiting_tickets();
+            let told = t.wb.fail_results(&tickets, "it could not be stored").is_ok();
+            // One such message is enough.
+            if failed.is_empty() {
+                failed.push(format!("{when}, store {stores} (the cells were told why: {told}): {e:#}"));
+            }
+        }
+    }
+    if stores > MOST_STORES {
+        failed.push(format!("{when}: results were stored {stores} times, and {} cells still wait", t.wb.waiting_cells()));
+    }
+    let made = calculations_made(t, far) - before;
+    if !(1.0..=MOST_CALCULATIONS).contains(&made) {
+        failed.push(format!("{when}: the sheets were calculated {made} times"));
+    }
+    let mut right = true;
+    let all = scalar(&t.wb, "SELECT sum(y) FROM rates").as_f64().expect("the column has numbers");
+    for n in 0..totals {
+        let ((total, waits), (reader, follows)) = (shows(t, far, 9 + n, 1), shows(t, far, 9 + n, 2));
+        if total.is_none() || reader.is_none() || waits || follows {
+            failed.push(format!("{when}: total {n} shows {total:?} (waits {waits}), what reads it {reader:?} (waits {follows})"));
+        }
+        right &= same(total, all + n as f64) && total.is_some_and(|total| same(reader, total + 1.0));
+    }
+    if !right && t.wb.waiting_cells() == 0 && !t.wb.sheets().calculation().pending {
+        failed.push(format!("{when}: numbers are old, and nothing says so"));
+    }
+    failed
+}
+
+/// Press twice, then change the Table: nothing of a press is left that would calculate then.
+fn ends_each_time(moving: &str, totals: u32, put_off: bool, pause: u64) -> Vec<String> {
+    let when = format!("{moving}, {totals} totals, put off {put_off}");
+    let (mut t, far) = restless(moving, totals);
+    t.wb.put_off_results(put_off.then_some(0));
+    let mut failed = Vec::new();
+    for press in 1..=2 {
+        failed.extend(ends(&mut t, far, totals, std::time::Duration::from_millis(pause), &format!("{when}, press {press}")));
+        if moving != "=NOW()" && !t.wb.sheets().calculation().pending {
+            failed.push(format!("{when}, press {press}: nothing says that results may be out of date"));
+        }
+    }
+    if failed.is_empty() {
+        let before = calculations_made(&t, far);
+        set_in(&mut t, "rates", 0, "x", "5");
+        settle(&mut t);
+        assert_eq!(calculations_made(&t, far), before, "{when}: an edit alone calculates nothing");
+    }
+    failed
+}
+
+/// The totals are worked out within the change. With twenty of them it takes no more calculations
+/// than with one.
+#[test]
+fn issue_290_by_hand_a_calculation_that_never_rests_ends_within_the_change() {
+    let failed: Vec<String> = [("=RAND()", 1), ("=RAND()", 20), ("=INDIRECT(\"B10\")+1", 1), ("=INDIRECT(\"B10\")+1", 20)].into_iter().flat_map(|(moving, totals)| ends_each_time(moving, totals, false, 0)).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The totals are put off, as for a large Table: storing them ends too, and nothing is read again
+/// and again afterwards.
+#[test]
+fn issue_290_by_hand_a_calculation_that_never_rests_ends_when_results_are_put_off() {
+    let failed: Vec<String> = [("=RAND()", 1), ("=RAND()", 5), ("=INDIRECT(\"B10\")+1", 1)].into_iter().flat_map(|(moving, totals)| ends_each_time(moving, totals, true, 0)).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// `NOW()` counts whole seconds. Within a change it gives the same time, so the calculation comes
+/// to rest. When reading the Table takes longer than a second it gives another one at each store.
+#[test]
+fn issue_290_by_hand_a_calculation_with_the_time_ends() {
+    let mut failed = ends_each_time("=NOW()", 1, false, 0);
+    failed.extend(ends_each_time("=NOW()", 1, true, 1100));
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The other side: a chain of Tables with ordinary formulas in between comes to rest, however
+/// often a total at its end is worked out on the way. One Calculate now finishes it. Looked at only
+/// at the end: on the way a total two Tables further on is old and does not say so.
+#[test]
+fn issue_290_by_hand_a_chain_of_tables_that_comes_to_rest_is_finished() {
+    let mut failed = Vec::new();
+    for put_off in [None, Some(0)] {
+        let (mut b, far) = by_hand(ROWS);
+        let home = b.t.wb.sheets().name_of(b.sheet).unwrap();
+        for (n, from) in [(0, format!("'{home}'!I2")), (1, "Far!B4".to_string()), (2, "Far!B5".to_string())] {
+            let table = format!("link{n}");
+            b.t.wb.create_table_from_query(&table, "SELECT * FROM (VALUES (1), (2)) v(x)").unwrap();
+            b.t.wb.add_formula_column_as(&table, "y", &format!("=[@x]*{from}"), FormulaLanguage::Sheet).unwrap();
+            b.t.wb.set_sheet_cells(far, &[sheet_input(3 + n, 0, &format!("=SUM({table}[y])")), sheet_input(3 + n, 1, &format!("=A{}+1", 4 + n))]).unwrap();
+        }
+        settle(&mut b.t);
+        behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+        b.t.wb.put_off_results(put_off);
+        server_calculates(&mut b.t, None).unwrap();
+        let mut wants = by_hand_wants(b.sheet, far, 1522.0, 1300.0);
+        let mut before = 3044.0;
+        for (n, what) in ["the first link", "the second link", "the third link"].into_iter().enumerate() {
+            wants.extend([(far, 3 + n as u32, 0, before * 3.0, what), (far, 3 + n as u32, 1, before * 3.0 + 1.0, what)]);
+            before = before * 3.0 + 1.0;
+        }
+        settle(&mut b.t);
+        failed.extend(wrong_and_silent(&b.t, &wants, &format!("put off {put_off:?}, at rest")));
+        assert!(!b.t.wb.sheets().calculation().pending, "put off {put_off:?}: nothing is left to calculate");
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+// ------------------------------------------ #290: what can come between Calculate now and its end
+
+/// What reads the total is too much to calculate once the total is there. The total is stored all
+/// the same, and the workbook says that results may be out of date. The next Calculate now is
+/// refused, as it says why, and changes nothing.
+#[test]
+fn issue_290_by_hand_results_are_kept_when_what_reads_them_is_too_much() {
+    let (mut b, far) = by_hand(ROWS);
+    let home = b.t.wb.sheets().name_of(b.sheet).unwrap();
+    let wide = b.t.wb.with_sheets(|s| s.create("Wide")).unwrap().index;
+    b.t.wb.set_sheet_cells(wide, &[sheet_input(1_048_575, 16_383, "1")]).unwrap();
+    b.t.wb.set_sheet_cells(far, &[sheet_input(7, 0, &format!("=IF('{home}'!I1>1000,SUM(Wide!A1:XFD1048576),0)"))]).unwrap();
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    server_calculates(&mut b.t, None).unwrap();
+    settle(&mut b.t);
+    let sheet = b.sheet;
+    let kept = |t: &TempWb| ((shows(t, sheet, 0, COLUMN), shows(t, sheet, 3, COLUMN)), t.wb.sheets().calculation().pending, asked_in_file(t));
+    let want = (((Some(1522.0), false), (Some(1300.0), false)), true, "[]".to_string());
+    assert_eq!(kept(&b.t), want, "the totals, whether results may be out of date, and what is asked for");
+    let refused = server_calculates(&mut b.t, None).unwrap_err();
+    assert!(refused.downcast_ref::<crate::limits::TooLarge>().is_some(), "{refused:#}");
+    assert_eq!(kept(&b.t), want, "refused");
+}
+
+/// An older program left the note of a Calculate now, and an edit whose results wait. They are
+/// calculated on once, which an edit by hand would not do otherwise. Then the note is gone.
+#[test]
+fn issue_290_by_hand_a_note_of_an_older_program_calculates_once() {
+    let (mut b, far) = by_hand(ROWS);
+    *b.t.wb.shared().routed.lock().unwrap() = Default::default();
+    ada_sets(&mut b, 5, "amount", "1300");
+    assert!(b.t.wb.waiting_cells() > 0, "the edit put results off");
+    crate::storage::meta_set(&b.t.wb.conn, "calculation_asked", "[null]").unwrap();
+    b.rebuild(Rebuilt::Opened);
+    b.t.wb.put_off_results(Some(0));
+    let failed = finishes(&mut b.t, &by_hand_wants(b.sheet, far, 1522.0, 1300.0), "opened");
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(asked_in_file(&b.t), "[]");
+    ada_sets(&mut b, 5, "amount", "2300");
+    settle(&mut b.t);
+    let sheet = b.sheet;
+    assert_eq!((shows(&b.t, sheet, 0, COLUMN).0, shows(&b.t, sheet, 1, COLUMN).0), (Some(2522.0), Some(3044.0)), "the next edit alone calculates nothing");
+    assert!(b.t.wb.sheets().calculation().pending);
+}
+
+/// Calculated with every change again while results of Calculate now wait: all is worked out, the
+/// request is over, and it does not come back with calculation by hand.
+#[test]
+fn issue_290_by_hand_calculated_with_every_change_ends_a_waiting_calculate_now() {
+    let (mut b, far) = by_hand(ROWS);
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    server_calculates(&mut b.t, None).unwrap();
+    assert_eq!(asked_in_file(&b.t), "[null]");
+    manually(&mut b.t, false);
+    assert_eq!((asked_in_file(&b.t), b.t.wb.waiting_cells()), ("[]".into(), 2), "the totals still wait");
+    let failed = finishes(&mut b.t, &by_hand_wants(b.sheet, far, 1522.0, 1300.0), "with every change");
+    assert!(failed.is_empty(), "{failed:#?}");
+    manually(&mut b.t, true);
+    ada_sets(&mut b, 5, "amount", "2300");
+    settle(&mut b.t);
+    let sheet = b.sheet;
+    assert_eq!((shows(&b.t, sheet, 0, COLUMN).0, shows(&b.t, sheet, 1, COLUMN).0), (Some(2522.0), Some(3044.0)), "by hand again");
+    assert!(b.t.wb.sheets().calculation().pending);
+}
+
+fn restore(t: &mut TempWb, file: &std::path::Path) {
+    t.wb.restore_version(file, crate::Mutation { id: None, op: "restore_version", actor: Some(ADA), summary: "restore".into() }).unwrap();
+}
+
+/// A version kept while a Calculate now waited goes on when it is restored, and one kept before it
+/// ends the one that waits today. Undo of the restore brings today's back, which goes on too.
+#[test]
+fn issue_290_by_hand_a_restored_version_has_its_own_calculate_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let (rested, waits) = (dir.path().join("rested.duckdb"), dir.path().join("waits.duckdb"));
+    let (mut b, far) = by_hand(ROWS);
+    let sheet = b.sheet;
+    b.t.wb.backup_to(&rested).unwrap();
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    server_calculates(&mut b.t, None).unwrap();
+    b.t.wb.backup_to(&waits).unwrap();
+
+    restore(&mut b.t, &rested);
+    assert_ne!(asked_in_file(&b.t), "[null]", "nothing was asked for in that version");
+    let mut failed = finishes(&mut b.t, &by_hand_wants(sheet, far, 522.0, 300.0), "the version from before");
+    by_ada(&mut b.t, "step_undo", |wb| wb.undo_step(None, false).map(|_| ())).unwrap();
+    assert_eq!(asked_in_file(&b.t), "[null]", "it waits again");
+    failed.extend(finishes(&mut b.t, &by_hand_wants(sheet, far, 1522.0, 1300.0), "the restore undone"));
+
+    restore(&mut b.t, &waits);
+    assert_eq!(asked_in_file(&b.t), "[null]", "it waited in that version");
+    failed.extend(finishes(&mut b.t, &by_hand_wants(sheet, far, 1522.0, 1300.0), "the version that waited"));
+    assert_eq!(asked_in_file(&b.t), "[]");
+    assert!(failed.is_empty(), "{failed:#?}");
+}
