@@ -63,6 +63,18 @@ impl Sheets {
         self.calculated_sheets().into_iter().find(|(_, n)| n.to_lowercase() == wanted)
     }
 
+    /// The stable id of the calculated sheet called `name`.
+    pub(crate) fn id_of_sheet(&self, name: &str) -> Option<u32> {
+        let (index, _) = self.calculated_sheet(name)?;
+        self.model.as_ref()?.get_model().workbook.worksheet(index).ok().map(|w| w.sheet_id)
+    }
+
+    /// What the sheet engine holds as the result of a slot: a value, or a formula in which the
+    /// ordinary cells have been followed.
+    pub(crate) fn slot_content(&self, slot: u32) -> String {
+        self.model.as_ref().zip(self.link_sheet()).and_then(|(m, sheet)| m.get_cell_content(sheet, slot as i32, RESULT_COLUMN).ok()).unwrap_or_default()
+    }
+
     pub fn anchor(&self, anchor: u32) -> Anchor {
         let (Some(m), Some(sheet)) = (self.model.as_ref(), self.link_sheet()) else { return Anchor::Missing };
         let content = m.get_cell_content(sheet, anchor as i32, 1).unwrap_or_default();

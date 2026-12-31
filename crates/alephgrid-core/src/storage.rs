@@ -681,6 +681,24 @@ pub fn set_table_cell_value(conn: &Connection, slot: u32, value: &crate::table_f
     Ok(())
 }
 
+/// [`set_table_cell_value`] for many cells: a statement for each would take most of a change.
+pub fn set_table_cell_values(conn: &Connection, values: &[(u32, crate::table_formula::CellValue)]) -> Result<()> {
+    for some in values.chunks(500) {
+        let mut params: Vec<Box<dyn duckdb::ToSql>> = Vec::with_capacity(some.len() * 4);
+        for (slot, value) in some {
+            let (kind, num, text) = encode_value(value);
+            params.push(Box::new(*slot as i32));
+            params.push(Box::new(kind));
+            params.push(Box::new(num));
+            params.push(Box::new(text));
+        }
+        let rows = vec!["(?::INTEGER, ?::VARCHAR, ?::DOUBLE, ?::VARCHAR)"; some.len()].join(", ");
+        let sql = format!("UPDATE _rf_table_cells SET kind = v.kind, num = v.num, text = v.text FROM (VALUES {rows}) v(slot, kind, num, text) WHERE _rf_table_cells.slot = v.slot");
+        conn.prepare_cached(&sql)?.execute(duckdb::params_from_iter(params.iter().map(|p| p.as_ref())))?;
+    }
+    Ok(())
+}
+
 pub fn link_value(conn: &Connection, cell: &crate::table_formula::CellRef) -> Result<Option<crate::table_formula::CellValue>> {
     // Few rows; compare names as the sheet engine does (Unicode, case-insensitive).
     Ok(links(conn)?.into_iter().find(|l| l.cell.same(cell)).map(|l| l.value))

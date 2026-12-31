@@ -88,6 +88,7 @@ pub use functions::{FunctionDefinition, FunctionDependent, FunctionKind, Functio
 pub mod import;
 pub mod limits;
 mod links;
+mod mend;
 pub mod model;
 mod queries;
 mod reads;

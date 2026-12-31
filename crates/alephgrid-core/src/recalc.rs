@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use duckdb::Connection;
 
 use crate::formula_route::{gather, Carried, CellsSet, Inputs, Places, Reads, Router};
@@ -267,7 +267,9 @@ impl Workbook {
     ///
     /// A cell in use without any result waits too. Versions up to 0.6.0 dropped the results of
     /// formulas on hidden sheets, and the sheets kept showing the earlier ones (#393).
-    pub(crate) fn doubt_shown_rows(&mut self) {
+    /// Nor are they marked in the file when it could not be `mended` ([`crate::mend`]): the next
+    /// opening goes by what is missing there.
+    pub(crate) fn doubt_shown_rows(&mut self, mended: bool) {
         let noted = shown_rows(&self.conn);
         self.shown_rows = noted.clone();
         let lost = self.without_result().unwrap_or_else(|e| {
@@ -287,7 +289,8 @@ impl Workbook {
             self.sheets().slot_cells().into_iter().map(|p| p.slot).collect()
         });
         doubted.extend(lost);
-        match self.mark_doubted(&doubted) {
+        let marked = if mended { self.mark_doubted(&doubted) } else { Err(anyhow!("the formulas on hidden sheets were not checked")) };
+        match marked {
             Ok(()) => self.doubted.clear(),
             Err(e) => {
                 eprintln!("alephgrid-core: could not mark the formulas over rows that were still shown: {e:#}");
@@ -299,7 +302,7 @@ impl Workbook {
     }
 
     /// The cells in use that have no result and do not wait for one.
-    fn without_result(&self) -> Result<BTreeSet<u32>> {
+    pub(crate) fn without_result(&self) -> Result<BTreeSet<u32>> {
         let mut lost: BTreeSet<u32> = storage::table_cells(&self.conn)?.into_iter().filter(|c| c.value.is_none() && !self.waiting.contains_key(&c.slot)).map(|c| c.slot).collect();
         // Those of deleted formulas are kept for undo and are on no sheet.
         if !lost.is_empty() {
@@ -323,7 +326,8 @@ impl Workbook {
         let in_use: BTreeSet<u32> = self.sheets().slot_cells().into_iter().map(|p| p.slot).collect();
         let cells = storage::table_cells(&self.conn)?;
         let counts = |r: Reads| self.doubts(&r) || all && (r.always || !r.tables.is_empty());
-        Ok(cells.iter().filter(|c| c.value.is_some() && in_use.contains(&c.slot) && counts(places.reads(&c.formula, None))).map(|c| c.slot).collect())
+        // One in a circle has no other result to wait for.
+        Ok(cells.iter().filter(|c| c.value.is_some() && !crate::links::is_circle(c) && in_use.contains(&c.slot) && counts(places.reads(&c.formula, None))).map(|c| c.slot).collect())
     }
 
     /// Have `cells` wait and note that no Table shows other rows, in one transaction.

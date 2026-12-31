@@ -790,3 +790,94 @@ fn hiding_a_sheet_rewrites_none_of_its_formulas() {
     assert_eq!((texts(&b), stored(&b)), (formulas.map(String::from).to_vec(), kept), "shown again");
     follows(&mut b, "4", 46999, "shown again");
 }
+
+/// Leave `b` as 0.6.0 left a workbook with a hidden sheet: no result for the formulas in `slots`, no row
+/// for the cells they read, and none of the notes this version keeps.
+fn as_060_left_it(b: &mut Book, slots: &str) {
+    b.t.wb.conn.execute_batch(&format!("UPDATE _rf_table_cells SET kind = NULL, num = NULL, text = NULL WHERE slot IN ({slots}); DELETE FROM _rf_links; DELETE FROM _rf_meta WHERE key IN ('shown_rows', 'waiting_cells');")).unwrap();
+    b.t.reopen();
+}
+
+/// The other side of case C: where no cell moved since the sheet was hidden, the address is the right one
+/// and stays, and it is followed from the moment the workbook is opened.
+#[test]
+fn an_address_060_stopped_following_stays_where_nothing_moved() {
+    for moved in ["nothing", "another sheet", "the sheet it reads"] {
+        let mut b = Book::new();
+        let (report, calc) = (b.report, b.calc);
+        let more = b.t.wb.with_sheets(|s| s.create("More")).unwrap().index;
+        b.set(report, &[(0, 1, "r1"), (2, 1, "=Calc!A2")]);
+        b.set(calc, &[(1, 0, "=COUNTIFS(sales[region],Report!B1)")]);
+        b.hide(calc);
+        b.t.wb.conn.execute("UPDATE _rf_history SET op = 'sheet_hide' WHERE revision = (SELECT max(revision) FROM _rf_history)", []).unwrap();
+        match moved {
+            "nothing" => {}
+            "another sheet" => b.t.wb.with_sheets(|s| s.insert_rows(more, 0, 1)).unwrap(),
+            _ => b.t.wb.with_sheets(|s| s.insert_rows(report, 8, 1)).unwrap(),
+        }
+        as_060_left_it(&mut b, "1, 2");
+        assert!(seen(&b.t.wb, report, 2, 1).1, "{moved} moved: marked when it is opened");
+        // The first thing after opening it is an insert above the cell.
+        b.t.wb.with_sheets(|s| s.insert_rows(report, 0, 1)).unwrap();
+        b.settle();
+        let right = if moved == "the sheet it reads" { "#REF!" } else { "50" };
+        assert_eq!(seen(&b.t.wb, report, 3, 1), (right.into(), false), "{moved} moved");
+        show_again(&mut b.t.wb, "Calc");
+        let formula = if moved == "the sheet it reads" { "=COUNTIFS(sales[region],#REF!)" } else { "=COUNTIFS(sales[region],Report!B2)" };
+        assert_eq!(b.t.wb.sheets().cell_detail(calc, 1, 0).unwrap().input, formula, "{moved} moved");
+    }
+}
+
+/// When the check at opening fails, the workbook opens as it is, and the next opening makes it.
+#[test]
+fn a_failed_check_at_opening_changes_nothing() {
+    let mut t = written_by_060("B2");
+    crate::faults::fail_next("mend");
+    t.reopen();
+    t.reopen();
+    show_again(&mut t.wb, "Calc");
+    work_out(&mut t.wb);
+    assert_eq!(seen(&t.wb, OLD_CALC, 0, 1), ("25500".into(), false));
+}
+
+/// A list of allowed values on a hidden sheet, where such lists are usually kept, offers its values.
+#[test]
+fn a_list_on_a_hidden_sheet_offers_its_values() {
+    use crate::SheetRules;
+    for hide in [false, true] {
+        let mut b = Book::new();
+        let (report, calc) = (b.report, b.calc);
+        b.set(calc, &[(4, 0, "red"), (5, 0, "blue")]);
+        let id = b.t.wb.sheets().sheet_id(calc).unwrap();
+        let rule = serde_json::json!({ "area": { "row": 0, "column": 0, "rows": 1, "columns": 1 }, "kind": "list", "from": { "sheet_id": id, "area": { "row": 4, "column": 0, "rows": 2, "columns": 1 } } });
+        b.t.wb.set_sheet_rules(report, SheetRules { validations: vec![serde_json::from_value(rule).unwrap()], ..Default::default() }).unwrap();
+        if hide {
+            b.hide(calc);
+        }
+        assert_eq!(b.t.wb.reader().unwrap().sheet_rule_list(report, 0, 0).unwrap().values, ["red", "blue"], "hidden {hide}");
+        let breaks = |value: &str| b.t.wb.reader().unwrap().sheet_rule_check(report, 0, 0, value).unwrap().is_some();
+        assert_eq!((breaks("blue"), breaks("green")), (false, true), "hidden {hide}");
+    }
+}
+
+/// In B2 and E2 the sheet engine still holds `=12750*Calc!A1` for `SUM(sales[amount])*#REF!`: the
+/// reference comes back, with the number and all that reads it, and it follows its cell again.
+#[test]
+fn a_reference_060_lost_comes_back_where_the_file_still_says_it() {
+    let cases: [(Lost, [&str; 4]); 2] = [(LOST[0], ["25500", "25520", "=SUM(sales[amount])*A1", "=SUM(sales[amount])*A2"]), (LOST[2], ["26500", "25520", "=SUM(sales[amount])*$A$1", ""])];
+    each(&cases, |((case, (r, c), (row, column)), [opened, edited, formula, moved])| {
+        let mut t = from_060(case);
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, row, column), (opened.into(), false), "opened");
+        change_record(&mut t.wb, "sales", "amount", "20");
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, row, column), (edited.into(), false), "edited");
+        t.reopen();
+        show_again(&mut t.wb, "Calc");
+        assert_eq!(t.wb.sheets().cell_detail(OLD_CALC, r, c).unwrap().input, formula);
+        if case == "B2" {
+            t.wb.with_sheets(|s| s.insert_rows(OLD_CALC, 0, 1)).unwrap();
+            assert_eq!(t.wb.sheets().cell_detail(OLD_CALC, r + 1, c).unwrap().input, moved);
+        }
+    });
+}

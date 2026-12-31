@@ -11,12 +11,13 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use ironcalc::base::expressions::parser::Node;
 use ironcalc::base::expressions::token::TokenType;
-use ironcalc::base::types::Cell;
+use ironcalc::base::types::{Cell, SheetState};
 
 use super::links::{slot_of, tokens};
 use super::Sheets;
 
-/// Formulas looked at, at most, for one answer.
+/// Formulas looked at, at most, for one answer, on the visible sheets. As many again on hidden ones:
+/// those take nothing from what a workbook could do before they were looked at.
 const MAX_FORMULAS: usize = 300_000;
 /// Times the formulas are gone through while waiting spreads. A chain that runs down or to the
 /// right needs one.
@@ -111,8 +112,10 @@ impl Sheets {
         let model = self.model.as_ref()?.get_model();
         let mut out = Vec::new();
         let mut parsed: HashMap<(u32, i32), (Vec<Ref>, Vec<Block>)> = HashMap::new();
+        let mut looked = [0usize; 2];
         for (index, _) in self.calculated_sheets() {
             let Ok(ws) = model.workbook.worksheet(index) else { continue };
+            let looked = &mut looked[usize::from(ws.state != SheetState::Visible)];
             for (row, column, cell) in ws.sheet_data.cells() {
                 let reads = match &*cell {
                     Cell::CellFormula { f, .. } | Cell::ArrayFormula { f, .. } => {
@@ -130,7 +133,8 @@ impl Sheets {
                     Cell::SpillCell { a, .. } => vec![Block { sheet: index, r0: a.0, c0: a.1, r1: a.0, c1: a.1 }],
                     _ => continue,
                 };
-                if out.len() >= MAX_FORMULAS {
+                *looked += 1;
+                if *looked > MAX_FORMULAS {
                     return None;
                 }
                 out.push(((index, row, column), reads));
@@ -176,7 +180,15 @@ impl Sheets {
                     waiting.add(sheet, c.cell.row as i32, c.cell.column as i32);
                 }
             }
-            let formulas = self.formula_reads().unwrap_or_default();
+            let Some(formulas) = self.formula_reads() else {
+                // Too many to tell which of them read a cell that waits: any may.
+                for (sheet, _) in self.calculated_sheets() {
+                    let Ok(ws) = m.get_model().workbook.worksheet(sheet) else { continue };
+                    let formulas = ws.sheet_data.cells().filter(|(_, _, c)| matches!(**c, Cell::CellFormula { .. } | Cell::ArrayFormula { .. } | Cell::SpillCell { .. }));
+                    out.extend(formulas.filter(|(row, column, _)| waiting.has(sheet, *row, *column) || slot_of(&m.get_cell_content(sheet, *row, *column).unwrap_or_default()).is_none()).map(|(row, column, _)| (sheet, row, column)));
+                }
+                return out;
+            };
             for _ in 0..MAX_ROUNDS {
                 let mut spread = false;
                 for ((sheet, row, column), reads) in &formulas {

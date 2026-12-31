@@ -249,11 +249,22 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   when that Table's sheet is hidden, for pivot tables and data tables on a hidden sheet, and for exported
   files, where such a result was `#REF!`. A change of a Table that a pivot table on a hidden sheet reads
   was refused. Now it goes through.
-  - Totals that are wrong for this reason are marked as waiting when the workbook is opened, and are then
-    worked out. You do not have to show the sheet.
-  - **One thing is not repaired.** When a sheet was hidden, formulas over Tables and calculated columns that
-    read a cell on it had that reference replaced by `#REF!` for good. Hiding no longer does this, but look
-    for `#REF!` in workbooks with hidden sheets and enter those references again.
+  - **If you hid a sheet in 0.6.0 or earlier, read this.** Hiding a sheet could damage the formulas on it,
+    and formulas elsewhere that read it. This version checks such a workbook once, when you open it. You do
+    not have to show the sheet. Results that were left behind are marked as waiting and then worked out,
+    also in data tables and in formulas that you typed while the sheet of the Table was hidden. Where the
+    earlier version replaced a reference by `#REF!`, the reference comes back if the file still says which
+    cell it was. If it does not, the formula keeps `#REF!`, and its cell and every cell that reads it show
+    that error. The same happens when a formula reads a cell by an address that may be out of date, because
+    cells moved while the sheet was hidden. This version never guesses a number. **To find what is left to
+    do, show your hidden sheets and look for `#REF!`**, in calculated columns too, and enter those references
+    again.
+  - A circle of formulas that went through a hidden sheet was accepted before. Now its cell shows `#CIRC!`
+    and says why. The workbook takes all other changes, and the circle ends when you change one of its cells.
+    New circles are refused, as before.
+  - A formula over a Table that holds `#REF!` could stop a change with an internal error, or count 0. Now it
+    shows `#REF!`, also when the error is inside `IFERROR`, and it stops no change.
+  - A list of allowed values that is kept on a hidden sheet offers its values again.
   - A column that a formula on a hidden sheet reads can no longer be deleted, as with a visible sheet.
 
 ### New: a plugin for agents

@@ -285,7 +285,11 @@ impl Workbook {
         wb.set_function_runtime(None, None)?;
         wb.sheets().follow_clock(crate::clock::zone())?;
         wb.load_waiting();
-        wb.doubt_shown_rows();
+        let mended = wb.mend_hidden();
+        if let Err(e) = &mended {
+            eprintln!("alephgrid-core: could not check the formulas on hidden sheets: {e:#}");
+        }
+        wb.doubt_shown_rows(mended.is_ok());
         Ok(wb)
     }
 

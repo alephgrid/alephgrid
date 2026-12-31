@@ -72,6 +72,12 @@ fn change(conn: &Connection, f: impl FnOnce(&mut Places, u64)) -> Result<()> {
     storage::meta_set(conn, KEY, &serde_json::to_string(&p)?)
 }
 
+/// When cells last moved on each sheet, by its id, and since when that is noted: 0 when it is not
+/// known.
+pub(crate) fn last_moved(conn: &Connection) -> Result<(u64, BTreeMap<u32, u64>)> {
+    Places::of(conn).map(|p| (p.all, p.moved))
+}
+
 /// These Tables, or columns of them, have other names than before this change, or their values
 /// were cells before it.
 pub(crate) fn renamed(conn: &Connection, tables: &[&str]) -> Result<()> {
