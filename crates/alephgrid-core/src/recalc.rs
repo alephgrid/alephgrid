@@ -21,7 +21,7 @@ use anyhow::{bail, Result};
 use duckdb::Connection;
 
 use crate::formula_route::{gather, Carried, CellsSet, Inputs, Places, Reads, Router};
-use crate::links::{cells_read, tables_read};
+use crate::links::cells_read;
 use crate::model::ViewSpec;
 use crate::storage::{self, TableCell};
 use crate::table_formula::{CellRef, CellValue};
@@ -74,12 +74,34 @@ pub struct WaitingResults {
 pub enum CellsBehind {
     /// No: they read no sheet cell, or none that waits.
     AtRest,
-    /// Yes: a cell that they read waits for a new result.
+    /// Yes: a cell that they read waits for a new result. Or that could not be told without waiting
+    /// for a change that is being made on the sheets.
     Waiting,
     /// They read sheet cells, and the workbook changed since the read began. The rows can be from
     /// a moment when such a cell waited, although none does now.
     Moved,
 }
+
+/// What [`Reader::rows_behind`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowsBehind {
+    pub state: CellsBehind,
+    /// The cells that wait, by sheet and place. Empty unless `Waiting`, and also then when it could
+    /// not be told which.
+    pub cells: Vec<WaitingCell>,
+}
+
+/// A sheet cell that waits, and a Table with a formula column that reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingCell {
+    /// As a formula names it: `Report!B1`.
+    pub cell: String,
+    pub table: String,
+}
+
+/// How long a read tries to get at the sheets while others hold them. A change that is being made is
+/// not waited for at all.
+const SHEETS_WITHIN: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// What [`Workbook::store_results`] did.
 #[derive(Debug, Default)]
@@ -118,6 +140,18 @@ impl Reader {
         Ok(waiting(self.connection())?.len())
     }
 
+    /// The revision now, and whether no cell waited at it. Rows read at that revision are final when
+    /// none did, whatever has changed since.
+    pub fn nothing_waits(&self) -> Result<(u64, bool)> {
+        let db = self.db();
+        db.snapshot(|| Ok((storage::revision(db.conn)?, waiting(db.conn)?.is_empty() && !db.shared.marks_unsaved.load(Ordering::SeqCst))))
+    }
+
+    /// [`Self::rows_behind`] without the cells.
+    pub fn cells_behind_rows(&self, read: &[(String, Option<Vec<String>>)], since: u64) -> Result<CellsBehind> {
+        Ok(self.rows_behind(read, since)?.state)
+    }
+
     /// Whether the rows that a read has just taken go by earlier results of sheet cells that wait
     /// (#321). The rows hold what was saved of those cells and cannot tell it themselves.
     ///
@@ -126,30 +160,18 @@ impl Reader {
     /// `since`: the revision before the rows were read. Asked after them, so that a result stored
     /// in between is noticed: rows and marks belong together only at one revision.
     ///
-    /// Reads no rows. A Table whose formulas read no sheet cell takes one query of the formulas.
-    pub fn cells_behind_rows(&self, read: &[(String, Option<Vec<String>>)], since: u64) -> Result<CellsBehind> {
+    /// Reads no rows, and never waits for a change that is being made. A Table whose formulas read
+    /// no sheet cell takes one query of the formulas.
+    pub fn rows_behind(&self, read: &[(String, Option<Vec<String>>)], since: u64) -> Result<RowsBehind> {
+        let only = |state| Ok(RowsBehind { state, cells: Vec::new() });
         if read.is_empty() {
-            return Ok(CellsBehind::AtRest);
+            return only(CellsBehind::AtRest);
         }
         let db = self.db();
         let found = db.snapshot(|| {
-            let mut formulas: HashMap<String, Vec<(String, String)>> = HashMap::new();
-            let mut stmt = db.conn.prepare("SELECT table_name, name, formula FROM _rf_columns WHERE language = 'sheet'")?;
-            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
-                let (table, name, formula) = row?;
-                formulas.entry(table.to_lowercase()).or_default().push((name.to_lowercase(), formula));
-            }
-            // First by whole Tables: most read no cell, and to follow columns describes every Table.
-            let mut tables: Vec<String> = read.iter().map(|(t, _)| t.to_lowercase()).collect();
-            let mut seen: HashSet<String> = tables.iter().cloned().collect();
-            let mut reads_cells = false;
-            while let Some(t) = tables.pop() {
-                for (_, f) in formulas.get(&t).into_iter().flatten() {
-                    reads_cells |= !cells_read(f).is_empty();
-                    tables.extend(tables_read(f).into_iter().filter(|t| seen.insert(t.clone())));
-                }
-            }
-            if !reads_cells {
+            // First by whole Tables: most read no cell, and to follow columns describes the Tables.
+            let formulas = db.formulas_reached(read.iter().map(|(t, _)| t.clone()))?;
+            if formulas.values().flatten().all(|f| cells_read(&f.formula).is_empty()) {
                 return Ok(None);
             }
             let slots: HashSet<u32> = waiting(db.conn)?.into_keys().collect();
@@ -162,24 +184,39 @@ impl Reader {
                 let table = table.to_lowercase();
                 match names {
                     Some(names) => columns.extend(names.iter().map(|n| (table.clone(), n.to_lowercase()))),
-                    None => columns.extend(formulas.get(&table).into_iter().flatten().map(|(n, _)| (table.clone(), n.clone()))),
+                    None => columns.extend(formulas.get(&table).into_iter().flatten().map(|f| (table.clone(), f.column.to_lowercase()))),
                 }
             }
             let from: Vec<(String, String)> = columns.iter().cloned().collect();
-            columns.extend(db.graph()?.closure(&from));
-            let cells: Vec<CellRef> = formulas.iter().flat_map(|(t, list)| list.iter().map(move |(n, f)| ((t.clone(), n.clone()), f))).filter(|(c, _)| columns.contains(c)).flat_map(|(_, f)| cells_read(f)).collect();
+            columns.extend(db.graph_of(|t| formulas.contains_key(t))?.closure(&from));
+            let mut cells: Vec<(CellRef, String)> = Vec::new();
+            for (table, list) in &formulas {
+                for f in list.iter().filter(|f| columns.contains(&(table.clone(), f.column.to_lowercase()))) {
+                    cells.extend(cells_read(&f.formula).into_iter().map(|c| (c, f.table.clone())));
+                }
+            }
             Ok((!cells.is_empty()).then_some((cells, slots, any)))
         })?;
-        let Some((cells, slots, any)) = found else { return Ok(CellsBehind::AtRest) };
+        let Some((cells, slots, any)) = found else { return only(CellsBehind::AtRest) };
         if any {
-            let sheets = db.shared.committed_sheets();
+            // The change that stores results can take long, and nothing could end a wait for it.
+            let Some(sheets) = db.shared.try_committed_sheets(SHEETS_WITHIN) else { return only(CellsBehind::Waiting) };
             let waiting = sheets.waiting_cells_with(&slots);
-            if cells.iter().any(|c| sheets.visible_sheet(&c.sheet).is_some_and(|(sheet, _)| waiting.contains(&(sheet, c.row as i32, c.column as i32)))) {
-                return Ok(CellsBehind::Waiting);
+            let mut behind: Vec<WaitingCell> = Vec::new();
+            for (c, table) in cells {
+                if sheets.visible_sheet(&c.sheet).is_some_and(|(sheet, _)| waiting.contains(&(sheet, c.row as i32, c.column as i32))) {
+                    let cell = c.text((false, false));
+                    if !behind.iter().any(|b| b.cell.eq_ignore_ascii_case(&cell)) {
+                        behind.push(WaitingCell { cell, table });
+                    }
+                }
+            }
+            if !behind.is_empty() {
+                return Ok(RowsBehind { state: CellsBehind::Waiting, cells: behind });
             }
         }
         // After the sheets, which can be of a later revision than the snapshot.
-        Ok(if self.revision()? == since { CellsBehind::AtRest } else { CellsBehind::Moved })
+        only(if self.revision()? == since { CellsBehind::AtRest } else { CellsBehind::Moved })
     }
 
     /// Work out every waiting cell from one snapshot; `None` when none waits. Interrupting

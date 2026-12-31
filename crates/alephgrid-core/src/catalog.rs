@@ -338,6 +338,27 @@ impl Shared {
         sheets
     }
 
+    /// [`Self::committed_sheets`] without waiting for the writer: `None` when its open transaction
+    /// has changed the sheets, or when someone holds them for longer than `within`. Others hold them
+    /// for a moment all the time (a grid being shown), which is no reason to give up.
+    pub(crate) fn try_committed_sheets(&self, within: std::time::Duration) -> Option<MutexGuard<'_, Sheets>> {
+        let started = std::time::Instant::now();
+        let mut sheets = loop {
+            match self.sheets.try_lock() {
+                Ok(s) => break s,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) if started.elapsed() < within => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            }
+        };
+        let base = self.sheets_base.load(Ordering::SeqCst);
+        if base != NO_TRANSACTION && sheets.changes() != base {
+            return None;
+        }
+        sheets.veil = Default::default();
+        Some(sheets)
+    }
+
     fn catalog(&self) -> std::sync::MutexGuard<'_, Catalog> {
         self.catalog.lock().unwrap_or_else(|e| e.into_inner())
     }

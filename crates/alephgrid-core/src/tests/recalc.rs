@@ -303,6 +303,22 @@ fn issue_321_what_asking_costs() {
     time("a cell waits, plain Table", "sales", None);
     time("another cell waits", "offers", Some(vec!["fixed".into()]));
     time("a cell it reads waits", "offers", None);
+    // One change, or each Table would go through all the others.
+    let m = crate::workbook::Mutation { id: None, op: "many", actor: None, summary: "Many Tables".into() };
+    let at = std::time::Instant::now();
+    t.wb.mutate(m, None, |wb| {
+        for i in 0..2_000 {
+            wb.conn.execute_batch(&format!("CREATE TABLE main.many{i} (_rf_id BIGINT, _rf_ord BIGINT, id BIGINT);"))?;
+        }
+        Ok(serde_json::Value::Null)
+    })
+    .unwrap();
+    println!("2,000 more Tables made in {:?}", at.elapsed());
+    time("many Tables, plain one", "sales", None);
+    time("many Tables, another cell waits", "offers", Some(vec!["fixed".into()]));
+    time("many Tables, a cell it reads waits", "offers", None);
+    let took = |f: &dyn Fn()| { let at = std::time::Instant::now(); f(); at.elapsed() };
+    println!("many Tables: tables_read_by {:?}, the graph of all {:?}, nothing_waits {:?}", took(&|| { r.tables_read_by("offers").unwrap(); }), took(&|| { r.db().graph().unwrap(); }), took(&|| { r.nothing_waits().unwrap(); }));
 }
 
 /// `offers` with a column over a cell that waits after a change of an amount, and one over a

@@ -103,17 +103,35 @@ A Table can have a formula column that reads a sheet cell. While that cell waits
 worked out from its earlier result. `preview_table`, `read_range`, `run_query`, `run_saved_query` and
 `run_analysis` then say `"exact": false`, and `details.outdated` says why. This counts the columns a read
 shows, sorts by or filters by, and the columns and Tables that those look up. A query or an analysis counts
-every column of the Tables it reads. When the workbook keeps changing during such a read, the answer is
-marked in the same way.
+every column of the Tables it reads. The answer does not wait for the cell, nor for a change that is being
+saved (only `read_sheet` and `read_range` do, for the cells of the sheet). `details.outdated` names a cell that waits.
+When it cannot tell which, because the sheets are being changed at that moment, it says so.
+
+Read again later for the new values. But a cell that changes at every calculation, for example because it
+goes by `RAND()` and by a total over the same rows, may never settle. If a second read says the same, an agent
+should stop, and report the values as not final.
 
 `exact` is true when no cell waited, the result was not cut short (`truncated`), no Table in it was
 sorted or filtered by formula results that are out of date, and no column in it reads a cell that waits. In
 the last two cases `details.outdated` says why, and whether reading again helps; the pages, the receipt,
 the ledger entry and `verify_result` say `"exact": false` too.
 
-Two cases are not marked yet. A total over such a Table shows its earlier value without a mark while the
-first cell waits, and so do rows that read that total (#361). `describe_workbook` shows sample values
-without saying whether they wait.
+Some earlier values are not marked yet, and are given as exact:
+
+- totals over a Table whose column reads a waiting cell (#361);
+- formulas over a Table that use a waiting cell, for example as a condition;
+- cells that depend on a waiting cell through a hidden sheet, `INDIRECT` or `OFFSET`;
+- cells at the end of a long chain of formulas that runs up or to the left, over more than 40 cells;
+- in a workbook with more than 300,000 formulas in its sheets, all cells that only depend on a waiting cell;
+- in a workbook that is calculated by hand, cells that were not calculated since a change (#392).
+
+Rows whose columns read such a cell are not marked either. Samples of values, key figures and checks do not say
+whether they wait.
+
+An answer can also be marked although nothing it shows waited: when some cell of the workbook waits and the sheets
+are being changed at that moment, and when a read takes long and the workbook changes meanwhile. A query or an
+analysis is marked for a later change only if a cell of the workbook waited when it began, or the change came just
+as it began.
 
 ## Changing a workbook
 
