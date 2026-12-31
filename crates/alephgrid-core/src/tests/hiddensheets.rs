@@ -1491,3 +1491,43 @@ fn a_circle_behind_ranges_of_plain_numbers_does_not_refuse_changes() {
         assert!(waits || text.starts_with('#'), "B1 is in a circle and shows {text} without a mark");
     });
 }
+
+/// The file whose number comes from a stale address, with a step that cannot be read at all. Then neither the
+/// check at opening nor the look at what must be held back can tell which numbers are wrong, so every formula
+/// over a Table is held back: none is worked out from the wrong cell and shown as if it were right.
+#[test]
+fn every_total_is_held_back_when_the_steps_cannot_be_read() {
+    each(&["changed", "changed twice", "the Table changed", "worked out"], |case| {
+        let mut t = shown_again_by_060();
+        t.wb.conn
+            .execute_batch(
+                "ALTER TABLE _rf_steps ALTER COLUMN parts DROP NOT NULL;
+                 INSERT INTO _rf_steps BY NAME SELECT * REPLACE (1000 AS step, NULL AS parts) FROM _rf_steps WHERE step = 9;",
+            )
+            .unwrap();
+        t.reopen();
+        assert!(t.wb.unmended.is_some(), "the check failed");
+        let told = |wb: &Workbook, when: &str| {
+            let (text, waits) = seen(wb, OLD_REPORT, 3, 1);
+            assert!(waits || text == "16" || text == "#REF!", "{when}: B4 shows {text} without a mark; right is 16");
+        };
+        told(&t.wb, "opened");
+        match case {
+            "worked out" => {}
+            "the Table changed" => change_record(&mut t.wb, "sales", "amount", "7"),
+            _ => type_in(&mut t.wb, OLD_REPORT, 9, 5, "1"),
+        }
+        if case == "changed twice" {
+            type_in(&mut t.wb, OLD_REPORT, 9, 5, "2");
+        }
+        told(&t.wb, "after that");
+        work_out_or_leave(&mut t.wb);
+        told(&t.wb, "worked out");
+        // Once the steps can be read the address is found.
+        t.wb.conn.execute("DELETE FROM _rf_steps WHERE parts IS NULL", []).unwrap();
+        t.reopen();
+        work_out(&mut t.wb);
+        let (text, waits) = seen(&t.wb, OLD_REPORT, 3, 1);
+        assert!(!waits && (text == "16" || text == "#REF!"), "checked, B4 shows {text}, waiting {waits}; right is 16");
+    });
+}

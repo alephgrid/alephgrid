@@ -166,3 +166,5 @@ mod catalog;
 mod hiddenguard;
 
 mod hidden070;
+
+mod hiddendoubt;

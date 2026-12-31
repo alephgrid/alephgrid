@@ -1836,3 +1836,113 @@ async fn rows_that_read_a_cell_with_a_random_number_are_exact() {
     drop(held);
     server.stop().await;
 }
+
+// ------------------------------------------------------------------ #393: data tables that are marked
+
+/// On `Plan`, in A3:B5, `A1` times ten plus `B1` for the values 1 and 2 of `A1`: the results 110 and 120
+/// are in B4:B5, and D1 adds them up. `offers[price]` is `id` (1 to 3) plus D1.
+async fn planned(ws: &mut Ws) -> u64 {
+    ws.ok("sheet_create", json!({ "name": "Plan" })).await;
+    let plan = plan_of(ws).await;
+    let cell = |row: u32, column: u32, value: &str| json!({ "row": row, "column": column, "value": value });
+    ws.ok("sheet_set", json!({ "sheet": plan, "inputs": [cell(0, 0, "7"), cell(0, 1, "100"), cell(2, 1, "=A1*10+B1"), cell(3, 0, "1"), cell(4, 0, "2")] })).await;
+    let area = json!({ "row": 2, "column": 0, "rows": 3, "columns": 2 });
+    ws.ok("sheet_data_table_set", json!({ "sheet": plan, "table": { "area": area, "column_input": { "row": 0, "column": 0 } } })).await;
+    ws.ok("sheet_set", json!({ "sheet": plan, "inputs": [cell(0, 3, "=B4+B5")] })).await;
+    plan
+}
+
+async fn plan_of(ws: &mut Ws) -> u64 {
+    let sheets = ws.ok("sheets", json!({})).await;
+    sheets.as_array().unwrap().iter().find(|s| s["name"] == "Plan").expect("the sheet Plan")["index"].as_u64().unwrap()
+}
+
+/// Close the workbook, change its file and open it again.
+async fn with_the_file(server: TestServer, dir: &std::path::Path, wb: &str, change: &str) -> TestServer {
+    server.stop().await;
+    let file = files_under(dir).into_iter().find(|p| p.extension().is_some_and(|e| e == "duckdb") && p.to_string_lossy().contains(wb)).unwrap();
+    let file = duckdb::Connection::open(&file).unwrap();
+    file.execute_batch(change).unwrap();
+    drop(file);
+    governed(dir).await
+}
+
+/// `B1` becomes 200, so D1 is 430 and the prices are 431 to 433. The results of the data table are still
+/// those of before, and marked: it is too slow to follow, or the file could not be checked. No total over
+/// a Table waits. The agent is told the same of the rows as of the cell.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_rows_that_go_by_a_marked_data_table_are_not_passed_off_as_exact() {
+    let mut failed = Vec::new();
+    for case in ["too slow to follow", "the file could not be checked"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = governed(dir.path()).await;
+        let wb = server.create_workbook("Plan").await;
+        let mut ws = server.ws(&wb).await;
+        planned(&mut ws).await;
+        ws.ok("create_table_from_query", json!({ "name": "offers", "sql": "SELECT i AS id FROM range(1, 4) t(i)" })).await;
+        ws.ok("add_formula_column", json!({ "table": "offers", "name": "price", "formula": "=[@id]+Plan!$D$1", "language": "sheet" })).await;
+        let (sheet, _) = placed(&mut ws, "offers").await;
+        ws.close().await;
+        // The second hides the data table from the change, then breaks a step so that the check fails.
+        let before = match case {
+            "too slow to follow" => r#"UPDATE _rf_meta SET value = replace(value, '"stale":false', '"stale":true') WHERE starts_with(key, 'sheet_data_tables:')"#,
+            _ => "UPDATE _rf_meta SET key = 'away:' || key WHERE starts_with(key, 'sheet_data_tables:')",
+        };
+        let mut server = with_the_file(server, dir.path(), &wb, before).await;
+        let mut ws = server.ws(&wb).await;
+        let plan = plan_of(&mut ws).await;
+        ws.ok("sheet_set", json!({ "sheet": plan, "inputs": [{ "row": 0, "column": 1, "value": "200" }] })).await;
+        if case != "too slow to follow" {
+            ws.close().await;
+            let broken = r#"UPDATE _rf_meta SET key = substr(key, 6) WHERE starts_with(key, 'away:');
+                DELETE FROM _rf_meta WHERE key = 'shown_rows';
+                INSERT INTO _rf_meta (key, value) VALUES ('shown_rows', '[]');
+                ALTER TABLE _rf_steps ALTER COLUMN parts DROP NOT NULL;
+                INSERT INTO _rf_steps BY NAME SELECT 1000 AS step, 'local' AS actor, 'sheet_set' AS op, 'edit' AS label, 1798689415519 AS at_ms, [1] AS flips, 1 AS last, true AS done,
+                    NULL AS parts, '{"moved":[],"settings":[],"formulas":false}' AS sheets, 0 AS rows_kept, 0 AS cells_kept"#;
+            server = with_the_file(server, dir.path(), &wb, broken).await;
+        }
+        let mut mcp = agent(&server, &wb).await;
+        let cell = mcp.read(&mut None, "read_range", json!({ "workbook": wb, "sheet": "Plan", "range": "D1:D1" })).await;
+        assert!(numbers(&cell) == [[Some(230.0)]] && says_not_final(&cell), "{case}: the cell itself is marked: {cell}");
+        let right: Vec<_> = (1..=3).map(|id| vec![Some(id as f64), Some(id as f64 + 430.0)]).collect();
+        let reads = [
+            ("preview_table", json!({ "workbook": wb, "table": "offers", "limit": 100 }), right.clone()),
+            ("run_query", json!({ "workbook": wb, "sql": "SELECT id, price FROM offers ORDER BY id" }), right.clone()),
+            ("run_query", json!({ "workbook": wb, "sql": "SELECT sum(price) AS total FROM offers" }), vec![vec![Some(1296.0)]]),
+            ("read_range", json!({ "workbook": wb, "sheet": sheet, "range": "A2:B4" }), right),
+        ];
+        for (tool, args, right) in reads {
+            let answer = mcp.read(&mut None, tool, args.clone()).await;
+            failed.extend(silent(&format!("{case}: {tool} {args}"), &answer, &right));
+        }
+        server.stop().await;
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// More formulas than are looked at to tell what reads what, and one small data table. What an agent reads
+/// of the other formulas is exact, after a change and in a file that arrives with the data table marked.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_one_data_table_does_not_make_a_large_workbook_inexact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let wb = server.create_workbook("Large").await;
+    let mut ws = server.ws(&wb).await;
+    let plan = planned(&mut ws).await;
+    // F1 to F300100, each its row and H1.
+    ws.ok("sheet_set", json!({ "sheet": plan, "inputs": [{ "row": 0, "column": 7, "value": "1000" }, { "row": 0, "column": 5, "value": "=ROW()+$H$1" }] })).await;
+    ws.ok("sheet_fill", json!({ "sheet": plan, "area": { "row": 0, "column": 5, "rows": 300_100, "columns": 1 }, "direction": "down" })).await;
+    ws.ok("sheet_set", json!({ "sheet": plan, "inputs": [{ "row": 0, "column": 7, "value": "2000" }] })).await;
+    let mut mcp = agent(&server, &wb).await;
+    let args = json!({ "workbook": wb, "sheet": "Plan", "range": "F1:F3" });
+    let right = json!([["2001"], ["2002"], ["2003"]]);
+    let changed = mcp.read(&mut None, "read_range", args.clone()).await;
+    assert_eq!(numbers(&changed), numbers(&json!({ "rows": right })), "{changed}");
+    ws.close().await;
+    let server = with_the_file(server, dir.path(), &wb, r#"UPDATE _rf_meta SET value = replace(value, '"stale":false', '"stale":true') WHERE starts_with(key, 'sheet_data_tables:')"#).await;
+    let opened = agent(&server, &wb).await.read(&mut None, "read_range", args).await;
+    assert_eq!(numbers(&opened), numbers(&json!({ "rows": right })), "{opened}");
+    assert_eq!([&changed["exact"], &opened["exact"]], [&json!(true), &json!(true)], "after a change, and in a file that arrives so: {changed} {opened}");
+    server.stop().await;
+}
