@@ -417,3 +417,40 @@ fn a_formula_elsewhere_that_reads_the_same_address_does_not_let_a_damaged_sheet_
     assert_eq!(t.wb.sheets().hidden_sheets(), ["Calc"]);
     assert_eq!(evidence(&t.wb), kept);
 }
+
+/// A lost reference counts whatever the names in the formula are: `#` in the name of a column is written
+/// `'#`, and `"` stands there as it is.
+#[test]
+fn a_lost_reference_is_found_beside_any_column_name() {
+    each(&["B2 Amount #1", "B2 Size 5\"", "B Amount #1", "B Size 5\""], |case| {
+        let (file, name) = case.split_once(' ').unwrap();
+        let mut t = from_060(file);
+        t.wb.rename_column("sales", if file == "B" { "region" } else { "amount" }, name).unwrap();
+        let (before, kept) = (stored(&t.wb), evidence(&t.wb));
+        let formula = &kept.formulas[0];
+        assert!(formula.contains(&format!("sales[{}]", name.replace('#', "'#"))) && formula.contains("#REF!"), "{formula}");
+        let shown = t.wb.with_sheets(|s| s.unhide_sheet("Calc")).map_err(|e| format!("{e:#}"));
+        assert!(shown.is_err(), "shown, and the formulas are now {:?}", rows_of(&t.wb, "_rf_table_cells"));
+        let why = shown.unwrap_err();
+        assert!(why.contains("\"Calc\" cannot be shown in this version") && why.contains("may have damaged"), "{why}");
+        assert_eq!(evidence(&t.wb), kept);
+        assert!(stored(&t.wb) == before, "the refused request changed what is stored");
+    });
+}
+
+/// 0.6.0 hid the sheet and kept the undo step. Undoing it would show the damaged sheet.
+#[test]
+fn undoing_the_hiding_of_a_damaged_sheet_is_refused_as_an_undo() {
+    let mut t = written_by_060("C");
+    // The hiding is the newest step then.
+    t.wb.conn.execute("DELETE FROM _rf_steps WHERE step > 7", []).unwrap();
+    t.reopen();
+    let (before, kept) = (stored(&t.wb), evidence(&t.wb));
+    let why = format!("{:#}", t.wb.acting_as("local", |wb| wb.undo_sheet_step(false)).unwrap_err());
+    for part in ["this step cannot be undone in this version because it would show the sheet \"Calc\"", "may have damaged", "The steps before it cannot be undone either"] {
+        assert!(why.contains(part), "{part:?} is not in: {why}");
+    }
+    assert_eq!(t.wb.sheets().hidden_sheets(), ["Calc"]);
+    assert_eq!(evidence(&t.wb), kept);
+    assert!(stored(&t.wb) == before, "the refused request changed what is stored");
+}

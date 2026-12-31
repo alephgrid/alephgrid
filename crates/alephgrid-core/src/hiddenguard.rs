@@ -26,20 +26,6 @@ fn names(formula: &str, sheet: &str) -> bool {
     })
 }
 
-/// Whether a formula has lost a cell. The same letters in a text or in the name of a sheet are none.
-fn lost_reference(formula: &str) -> bool {
-    let mut quote = None;
-    formula.char_indices().any(|(at, c)| {
-        match quote {
-            // A doubled quote closes and opens again.
-            Some(q) if q == c => quote = None,
-            None if c == '"' || c == '\'' => quote = Some(c),
-            _ => {}
-        }
-        quote.is_none() && formula[at..].starts_with("#REF!")
-    })
-}
-
 impl Workbook {
     /// Refuse a change that hid or showed a sheet that has to stay as it is. `before` are the sheets by
     /// id, with whether each was hidden. Goes by what is stored, before anything follows the change.
@@ -120,7 +106,8 @@ let why = "formulas that an earlier version may have damaged when the sheet was 
         let trackers = self.sheets().trackers(&slots.iter().copied().collect::<Vec<_>>());
         Ok(storage::table_cells(&self.conn)?.iter().filter(|c| slots.contains(&c.slot)).any(|c| {
             let ranges = tracker(&c.formula).is_some() && trackers.get(&c.slot).and_then(|t| tracked(&c.formula, t)).is_none();
-            lost_reference(&c.formula) || ranges || references(&c.formula).map_or(true, |refs| refs.iter().any(|r| matches!(r, Reference::Cell { .. })))
+            // Also in a text or a name: telling those apart is not worth missing a lost cell.
+            c.formula.contains("#REF!") || ranges || references(&c.formula).map_or(true, |refs| refs.iter().any(|r| matches!(r, Reference::Cell { .. })))
         }))
     }
 
@@ -244,18 +231,5 @@ mod tests {
         let why = format!("{:#}", t.wb.acting_as("ann", |wb| wb.undo_sheet_step(true)).unwrap_err());
         assert!(why.contains("cannot be redone in this version") && !why.contains("undone"), "{why}");
         assert!(t.wb.sheets().hidden_sheets().is_empty());
-    }
-
-    #[test]
-    fn only_a_reference_that_is_lost_counts_as_one() {
-        for (formula, lost) in [
-            ("SUM(s[a])*#REF!", true),
-            ("COUNTIFS(s[a],\"#REF!\")", false),
-            ("COUNTIFS(s[a],\"a\"\"#REF!\")&\"\"", false),
-            ("COUNTIFS(s[a],\"x\")*#REF!", true),
-            ("SUM('it''s #REF!'!A1:A3)", false),
-        ] {
-            assert_eq!(super::lost_reference(formula), lost, "{formula}");
-        }
     }
 }
