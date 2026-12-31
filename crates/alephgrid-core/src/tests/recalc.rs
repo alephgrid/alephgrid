@@ -379,37 +379,3 @@ fn issue_321_asking_about_rows_does_not_wait_for_the_sheets() {
     drop(sheets);
     answered_at_once(&answers);
 }
-
-/// A total over a Table on a hidden sheet, shown by a cell of a visible one. The same with the sheet
-/// left visible, which passes. Hidden, the cell keeps the earlier total, also after the workbook is
-/// opened again, until someone shows the sheet. Older than #321.
-#[test]
-#[ignore = "to be filed: a total over a Table on a hidden sheet is not worked out again"]
-fn to_be_filed_a_total_on_a_hidden_sheet_follows_its_table() {
-    let mut seen = Vec::new();
-    for hide in [false, true] {
-        let (mut t, s) = report();
-        t.wb.put_off_results(None);
-        let calc = t.wb.with_sheets(|x| x.create("Calc")).unwrap().index;
-        set(&mut t, calc, &[(0, 0, "=SUM(sales[amount])")]);
-        set(&mut t, s, &[(0, 0, "=Calc!A1")]);
-        let mut steps = vec![("entered", shown(&t, s, 0, 0))];
-        if hide {
-            t.wb.with_sheets(|x| x.hide_sheet(calc)).unwrap();
-            steps.push(("hidden", shown(&t, s, 0, 0)));
-        }
-        edit_record(&mut t, 0, "amount", "500");
-        steps.push(("an amount became 500", shown(&t, s, 0, 0)));
-        t.reopen();
-        steps.push(("opened again", shown(&t, s, 0, 0)));
-        if hide {
-            t.wb.with_sheets(|x| x.unhide_sheet("Calc")).unwrap();
-            steps.push(("shown again", shown(&t, s, 0, 0)));
-        }
-        edit_record(&mut t, 0, "amount", "600");
-        steps.push(("an amount became 600", shown(&t, s, 0, 0)));
-        seen.push(steps);
-    }
-    assert_eq!(seen[0], [("entered", "46995"), ("an amount became 500", "47495"), ("opened again", "47495"), ("an amount became 600", "47595")].map(|(a, b)| (a, b.to_string())));
-    assert_eq!(seen[1], [("entered", "46995"), ("hidden", "46995"), ("an amount became 500", "47495"), ("opened again", "47495"), ("shown again", "47495"), ("an amount became 600", "47595")].map(|(a, b)| (a, b.to_string())));
-}

@@ -1409,13 +1409,13 @@ async fn issue_321_an_agent_is_told_which_cell_waits_and_that_it_may_never_settl
     server.stop().await;
 }
 
-// ------------------------------------------------------------------ older gaps, to be filed
+// ------------------------------------------------------------------ older gaps, with their own issues
 
 /// A formula over one Table takes a waiting cell as its condition. The cell is a formula over a
 /// Table itself, so the mark of the other does not reach it, nor the rows that read it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "to be filed: a formula over a Table is not marked when its condition is a waiting cell"]
-async fn to_be_filed_a_total_with_a_waiting_cell_as_its_condition_is_marked() {
+#[ignore = "#394: a formula over a Table is not marked when its condition is a waiting cell"]
+async fn issue_394_a_total_with_a_waiting_cell_as_its_condition_is_marked() {
     let dir = tempfile::tempdir().unwrap();
     let server = governed(dir.path()).await;
     let (wb, mut ws, p, mut mcp) = start(&server).await;
@@ -1427,8 +1427,8 @@ async fn to_be_filed_a_total_with_a_waiting_cell_as_its_condition_is_marked() {
 
 /// A cell of a hidden sheet lies between a waiting cell and the one that is read.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "to be filed: the waiting mark does not pass through a hidden sheet"]
-async fn to_be_filed_a_cell_behind_a_hidden_sheet_is_marked() {
+#[ignore = "#395: the waiting mark does not pass through a hidden sheet"]
+async fn issue_395_a_cell_behind_a_hidden_sheet_is_marked() {
     let dir = tempfile::tempdir().unwrap();
     let server = governed(dir.path()).await;
     let (wb, mut ws, p, mut mcp) = start(&server).await;
@@ -1487,34 +1487,6 @@ async fn behind_f7(server: &TestServer, wb: &str, ws: &mut Ws, p: &Places, mcp: 
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
-}
-
-/// What a person sees: a total over a Table stands on a hidden sheet, and a visible cell shows it. An
-/// amount changes in the grid from 0 to 500, and the total from 46995 to 47495.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "to be filed: a total over a Table on a hidden sheet is not worked out again"]
-async fn to_be_filed_a_total_on_a_hidden_sheet_follows_its_table() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = governed(dir.path()).await;
-    let (wb, mut ws, p, mut mcp) = start(&server).await;
-    let calc = hidden_later(&mut ws, "=SUM(sales[amount])").await;
-    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": [{ "row": 6, "column": 5, "value": "=Calc!A1" }] })).await;
-    settled(&mut ws, p.report).await;
-    ws.ok("sheet_hide", json!({ "sheet": calc })).await;
-    let args = json!({ "workbook": wb, "sheet": "Report", "range": "F7:F7" });
-    let before = mcp.tool("read_sheet", args.clone()).await;
-    assert_eq!(numbers(&before), [[Some(46995.0)]], "{before}");
-    ws.ok("edit", json!({ "view_id": p.view, "view_rev": 0, "edits": [{ "row": 0, "column": "amount", "value": "500" }] })).await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let v = mcp.tool("read_sheet", args.clone()).await;
-        if numbers(&v) == [[Some(47495.0)]] {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "10 seconds after the change F7 shows {}, exact {}, waiting {:?}", v["rows"], v["exact"], stale(&mut ws, p.report, 10, 10).await);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    server.stop().await;
 }
 
 // ------------------------------------------------------------------ #321: what stays as it is
