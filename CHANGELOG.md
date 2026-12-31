@@ -52,7 +52,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - An imported `.xlsx` or `.ods` file can have a hidden sheet with formulas over a Table. The import now
     says so and names the sheet.
 - **Hiding works again for every sheet: formulas on a hidden sheet are calculated like all others** (#393).
-  The refusals of 0.7.0 are gone, also those of Undo and Redo. In 0.6.0 and earlier, a formula over
+  The refusals of 0.7.0 are gone, also those of Undo and Redo. In 0.7.0 and earlier, a formula over
   a Table was not worked out again while its sheet was hidden. A cell on another sheet that showed the
   result kept the earlier number, with no mark, and an agent was told that the number was exact. Now
   hiding a sheet changes only what you see. The same is corrected for formulas that read a Table by address
@@ -60,8 +60,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   files, where such a result was `#REF!`. A change of a Table that a pivot table on a hidden sheet reads
   was refused. Now it goes through.
   - **If you hid a sheet in 0.6.0 or earlier, read this.** Hiding a sheet could damage the formulas on it,
-    and formulas elsewhere that read it. This version checks such a workbook when you open it, and checks what
-    comes back when you undo a restore. You do not have to show the sheet. Results that were left behind are
+    and formulas elsewhere that read it. So could a change of cells made in 0.7.0 while such a sheet was still
+    hidden. This version checks such a workbook when you open it, and checks what comes back when you undo a
+    restore. You do not have to show the sheet. Results that were left behind are
     marked as waiting and then worked out, also in data tables and in formulas that you typed while the sheet
     of the Table was hidden. Where the earlier version replaced a reference by `#REF!`, the reference comes
     back if the file still says which cell it was. If it does not, the formula keeps `#REF!`, and its cell and
@@ -69,13 +70,14 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     may be out of date, because cells moved while the sheet was hidden. **Show your hidden sheets and look for
     `#REF!`**, in calculated columns too, and enter those references again.
   - **A sheet that 0.7.0 refused to show** is checked in the same way, the first time this version opens the
-    workbook. 0.7.0 left it as it was, so nothing that the check needs is lost. Afterwards you can show it.
-    Its formulas have their right numbers, or `#REF!` where a cell cannot be told.
+    workbook. 0.7.0 did not show it, but changes made in 0.7.0 could still damage its formulas, as in 0.6.0.
+    Afterwards you can show it. Its formulas have their right numbers, or `#REF!` where a cell cannot be told.
   - A hidden sheet that comes with an imported `.xlsx` or `.ods` file follows its Tables too. So the import
     no longer says that it does not.
-  - **Some workbooks can hold a wrong number that no program can find.** This is so if, in 0.6.0 or earlier,
-    you hid a sheet, then inserted, deleted or moved rows, columns or cells on any sheet, and then showed the
-    hidden sheet again. The formulas on it can read the wrong cell since then, and they look like any other
+  - **Some workbooks can hold a wrong number that no program can find.** This is so if you hid a sheet in
+    0.6.0 or earlier, then inserted, deleted or moved rows, columns or cells on any sheet, in that version
+    or in 0.7.0, and then showed the hidden sheet again before this version. The formulas on it can read the
+    wrong cell since then, and they look like any other
     formula. This version corrects to `#REF!` what the undo steps still show. It cannot do so when the hiding
     or the move is no longer among the last 200 steps, when a version was restored since, or when the steps
     leave open whether the formula was entered again after the move. It also cannot do so when the sheet came
@@ -88,7 +90,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - **Undo and Redo of a change made in 0.7.0 or earlier** give a data table its right results. Such a change
     could leave the data table out, when its sheet was hidden, and undoing it brought old results back with no
     mark. A data table that takes too long to follow a change now has the waiting mark on its results, and on
-    every cell that reads them, until you choose *Recalculate*.
+    every cell that reads them, until you choose *Recalculate* on the sheet of the data table. If that sheet is
+    hidden, show it first. Rows of Tables that read such a cell are marked for agents too. In a workbook with
+    more than 300,000 formulas only the results themselves are marked, not what reads them.
+  - A data table that reads a total has the waiting mark while the total waits for its new result.
   - A circle of formulas that went through a hidden sheet was accepted before. Now its cell shows `#CIRC!`
     and says why. The workbook takes all other changes, and the circle ends when you change one of its cells.
     New circles are refused, as before.
