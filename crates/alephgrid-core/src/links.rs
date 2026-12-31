@@ -46,9 +46,17 @@ pub(crate) fn sheets_read(formula: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What a cell says whose formula lost a reference.
+const LOST: &str = "a cell this formula reads is gone, or an earlier version lost track of it: enter the reference again where the formula says #REF!";
+
 /// Why table cells have no value, by slot.
 pub(crate) fn refusals(cells: &[storage::TableCell]) -> HashMap<u32, String> {
-    cells.iter().filter_map(|c| match &c.value { Some(CellValue::Refused(why)) => Some((c.slot, why.clone())), _ => None }).collect()
+    let why = |c: &storage::TableCell| match &c.value {
+        Some(CellValue::Refused(why)) => Some(why.clone()),
+        Some(CellValue::Error(e)) if e == "#REF!" && crate::table_formula::lost_reference(&c.formula) => Some(LOST.to_string()),
+        _ => None,
+    };
+    cells.iter().filter_map(|c| Some((c.slot, why(c)?))).collect()
 }
 
 /// What one pass over the anchors changed.

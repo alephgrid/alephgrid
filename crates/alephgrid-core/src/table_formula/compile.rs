@@ -1544,6 +1544,20 @@ fn references_of(ast: &Expr) -> Vec<Reference> {
     out
 }
 
+/// Whether a formula holds a reference that was lost: a literal `#REF!`, not one in a text.
+pub(crate) fn lost_reference(formula: &str) -> bool {
+    fn walk(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Error(ErrorCode::Ref) => true,
+            ExprKind::Unary { expr, .. } => walk(expr),
+            ExprKind::Binary { left, right, .. } => walk(left) || walk(right),
+            ExprKind::Call { args, .. } => args.iter().any(walk),
+            _ => false,
+        }
+    }
+    formula.to_ascii_uppercase().contains("#REF!") && parsed(formula).is_ok_and(|p| walk(&p.ast))
+}
+
 /// Columns of its own table a formula reads (for rename/delete dependency checks).
 pub fn referenced_columns(formula: &str) -> Result<Vec<(String, Span)>, FormulaError> {
     Ok(references(formula)?.into_iter().filter_map(|r| match r { Reference::Own { column, span } => Some((column, span)), _ => None }).collect())

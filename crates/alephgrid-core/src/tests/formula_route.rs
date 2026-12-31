@@ -368,3 +368,43 @@ fn a_sparkline_draws_cells_of_a_table() {
     assert!(refused.is_err() || shown.starts_with('#'), "{shown}");
     assert_eq!(t.wb.reader().unwrap().sparklines(s).unwrap().len(), 1);
 }
+
+/// A lost reference (`#REF!`) in a formula over a Table is an error in its cell, in the cells that
+/// read it and in a data table over it, never a count of 0. The workbook goes on taking changes,
+/// also with the sheet hidden, and after it was opened again (#393).
+#[test]
+fn a_lost_reference_is_an_error_and_refuses_no_change() {
+    use crate::{CellSpot, DataTable};
+    let (mut t, s) = flights();
+    let other = t.wb.with_sheets(|s| s.create("Other")).unwrap().index;
+    // The error at the end, in front, in the middle, as a criterion and as an argument.
+    let lost = ["=SUM(flights[fare])*#REF!", "=#REF!+SUM(flights[fare])", "=SUM(flights[fare])*#ref!*2", "=COUNTIFS(flights[carrier],#REF!)", "=SUM(flights[fare],#REF!)"];
+    for (row, f) in lost.iter().enumerate() {
+        t.wb.set_sheet_cells(other, &[sheet_input(row as u32, 0, f), sheet_input(row as u32, 1, &format!("=A{}+1", row + 1))]).unwrap_or_else(|e| panic!("{f}: {e:#}"));
+    }
+    // A text with those letters is a text.
+    t.wb.set_sheet_cells(other, &[sheet_input(9, 0, "=COUNTIFS(flights[carrier],\"#REF!\")"), sheet_input(0, 4, "=A1+D1"), sheet_input(1, 3, "5")]).unwrap();
+    let area = crate::sheets::CellArea { row: 0, column: 3, rows: 2, columns: 2 };
+    t.wb.set_data_table(other, DataTable::new(area, None, Some(CellSpot { row: 5, column: 5 }))).unwrap();
+    let wrong = |t: &TempWb, when: &str| {
+        for row in 0..lost.len() as u32 {
+            assert_eq!([0, 1].map(|c| value(&t.wb, other, row, c)), ["#REF!", "#REF!"], "{when}, {}", lost[row as usize]);
+            let why = t.wb.sheets().cell_detail(other, row, 0).unwrap().error.unwrap().message;
+            assert!(why.contains("enter the reference again"), "{when}: {why}");
+        }
+        assert_eq!((value(&t.wb, other, 9, 0), value(&t.wb, other, 1, 4)), ("0".into(), "#REF!".into()), "{when}");
+    };
+    wrong(&t, "typed");
+    for round in 0..2 {
+        let view = t.wb.shared.table_view("flights").id;
+        t.wb.edit(view, &[edit(0, "fare", ["7", "8"][round])]).unwrap();
+        wrong(&t, "the Table was edited");
+        t.wb.with_sheets(|s| s.hide_sheet(other)).unwrap();
+        t.wb.edit(view, &[edit(1, "fare", ["7", "8"][round])]).unwrap();
+        t.wb.with_sheets(|s| s.unhide_sheet("Other")).unwrap();
+        wrong(&t, "hidden and shown again");
+        t.reopen();
+        wrong(&t, "opened again");
+    }
+    assert_eq!(shows(&mut t, s, "=SUM(flights[fare])"), "466");
+}
