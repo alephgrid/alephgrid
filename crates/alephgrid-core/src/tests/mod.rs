@@ -164,3 +164,5 @@ mod analysis;
 mod catalog;
 
 mod hiddenguard;
+
+mod hidden070;

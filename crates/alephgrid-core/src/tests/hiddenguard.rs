@@ -56,6 +56,8 @@ fn seen(wb: &Workbook, sheet: u32, row: u32, column: u32) -> (String, bool) {
 #[track_caller]
 fn hidden_and_right(mut t: TempWb, right: fn(u32) -> u32) {
     let formulas = formulas_of(&t.wb);
+    let all_of_calc = |wb: &Workbook| -> Vec<Vec<Option<String>>> { wb.sheets().fetch(CALC, 0, 30, 10).unwrap().rows.iter().map(|r| r.iter().map(|c| c.as_ref().map(|c| c.0.clone())).collect()).collect() };
+    let (cells, links) = (all_of_calc(&t.wb), rows_of(&t.wb, "_rf_links"));
     let check = |wb: &Workbook, total: u32, hidden: bool, when: &str| {
         // A pivot table writes `46,995`.
         let (text, waits) = seen(wb, REPORT, 0, 0);
@@ -66,11 +68,16 @@ fn hidden_and_right(mut t: TempWb, right: fn(u32) -> u32) {
     check(&t.wb, 46995, false, "before");
     hide(&mut t.wb, CALC).unwrap_or_else(|e| panic!("hiding was refused: {e:#}"));
     check(&t.wb, 46995, true, "hidden");
+    assert_eq!(rows_of(&t.wb, "_rf_links"), links, "the cells that formulas read are followed as before");
     t.wb.undo_sheet_step(false).unwrap();
     check(&t.wb, 46995, false, "the hiding undone");
     t.wb.undo_sheet_step(true).unwrap();
     check(&t.wb, 46995, true, "and done again");
-    first_amount(&mut t.wb, "500");
+    let view = t.wb.shared.table_view("sales").id;
+    t.wb.edit(view, &[edit(0, "amount", "500")]).unwrap();
+    let (text, waits) = seen(&t.wb, REPORT, 0, 0);
+    assert!(waits || text.replace(',', "") == right(47495).to_string(), "right after the change it shows {text} without a mark");
+    work_out(&mut t.wb);
     check(&t.wb, 47495, true, "after a change of the Table");
     t.reopen();
     work_out(&mut t.wb);
@@ -80,6 +87,9 @@ fn hidden_and_right(mut t: TempWb, right: fn(u32) -> u32) {
     t.wb.with_sheets(|s| s.unhide_sheet("Calc")).unwrap();
     work_out(&mut t.wb);
     check(&t.wb, 47595, false, "shown");
+    // With the first amount as it was, all of the sheet is as before it was hidden.
+    first_amount(&mut t.wb, "0");
+    assert_eq!(all_of_calc(&t.wb), cells);
 }
 
 #[test]
@@ -430,7 +440,7 @@ fn showing_a_damaged_sheet_never_stops_the_program() {
 /// Undoing the showing hides the sheet again. Its total goes on following the Table.
 #[test]
 fn undoing_the_showing_of_a_sheet_over_a_table_hides_it_and_its_total_follows() {
-    each(&["A", "B2", "C"], |case| {
+    each(&["A", "B2", "C", "B", "E2", "D"], |case| {
         let mut t = from_060(case);
         t.wb.with_sheets(|s| s.unhide_sheet("Calc")).unwrap();
         let formulas = formulas_of(&t.wb);
@@ -592,6 +602,21 @@ fn a_sheet_with_a_data_table_of_its_own_cells_is_hidden() {
     hide(&mut t.wb, CALC).unwrap();
     t.wb.with_sheets(|s| s.unhide_sheet("Calc")).unwrap();
     assert_eq!(cell_text(&t.wb, CALC, 3, 1).as_deref(), Some("30"));
+}
+
+/// The same data table, read from a sheet that is shown: it goes on being worked out while it is hidden.
+#[test]
+fn a_data_table_of_a_hidden_sheet_follows_the_cells_it_reads() {
+    let mut t = ten();
+    t.wb.set_sheet_cells(REPORT, &[sheet_input(0, 2, "1"), sheet_input(0, 0, "=Calc!B4")]).unwrap();
+    t.wb.set_sheet_cells(CALC, &[sheet_input(2, 1, "=A1*3+Report!C1"), sheet_input(3, 0, "10")]).unwrap();
+    let area = CellArea { row: 2, column: 0, rows: 2, columns: 2 };
+    t.wb.set_data_table(CALC, DataTable::new(area, None, Some(CellSpot { row: 0, column: 0 }))).unwrap();
+    hide(&mut t.wb, CALC).unwrap();
+    assert_eq!(seen(&t.wb, REPORT, 0, 0), ("31".into(), false));
+    t.wb.set_sheet_cells(REPORT, &[sheet_input(0, 2, "2")]).unwrap();
+    work_out(&mut t.wb);
+    assert_eq!(seen(&t.wb, REPORT, 0, 0), ("32".into(), false));
 }
 
 /// Somebody else typed the formula, so the redo is still there. It hides the sheet, and the formula follows.
