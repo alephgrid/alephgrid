@@ -425,33 +425,46 @@ async fn sheet_memory_comes_out_of_duckdbs_share() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_workbooks_close_and_reopen_but_not_while_in_use() {
+    const TIMEOUT_MS: u64 = 500;
     let dir = tempfile::tempdir().unwrap();
-    let server = TestServer::start_with(dir.path(), |c| c.idle_timeout = Duration::from_millis(500)).await;
+    let server = TestServer::start_with(dir.path(), |c| c.idle_timeout = Duration::from_millis(TIMEOUT_MS)).await;
     let idle = server.create_workbook("idle").await;
     let busy = server.create_workbook("busy").await;
+    // Taken before each request is sent, so its activity on the server is never earlier.
+    let mut last_use = alephgrid_core::storage::now_ms();
     let mut ws = server.ws(&busy).await;
-    ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 7 AS x" })).await;
-    // Used all the while: left alone it would reach the timeout just after the idle one.
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while server.state.controller.handle(&idle).is_some() {
-        assert!(std::time::Instant::now() < deadline, "the idle workbook was not closed");
-        ws.ok("query", json!({ "sql": "SELECT x FROM t" })).await;
+    let epoch = status(&server, &busy).await["allocation"]["epoch"].as_u64().unwrap();
+    // Use one workbook until the other one closed, and for at least three timeouts. A machine
+    // that stops this test for a whole timeout leaves the used workbook idle too, and it may
+    // close then: what is tested is that it never closes sooner after a use. (An open
+    // connection alone does not keep it open: compute.rs.)
+    let started = std::time::Instant::now();
+    let mut closings = 0;
+    while server.state.controller.handle(&idle).is_some() || started.elapsed() < Duration::from_millis(3 * TIMEOUT_MS) {
+        assert!(started.elapsed() < Duration::from_secs(60), "the idle workbook was not closed");
+        let sent = alephgrid_core::storage::now_ms();
+        match ws.call("query", json!({ "sql": "SELECT 7 AS x" })).await {
+            Ok(v) => {
+                assert_eq!(v["rows"], json!([[7]]));
+                last_use = sent;
+            }
+            Err(e) => {
+                let s = status(&server, &busy).await;
+                let draining = s["allocation"]["transitions"].as_array().unwrap().iter().find(|t| t["to"] == "draining").unwrap_or_else(|| panic!("refused, but not closed: {e}: {s}"));
+                assert!(draining["operation"].as_str().unwrap().starts_with("evict"), "{e}: {draining}");
+                assert!(draining["at_ms"].as_u64().unwrap() >= last_use + TIMEOUT_MS, "closed while in use (last use {last_use}): {e}: {draining}");
+                closings += 1;
+                last_use = alephgrid_core::storage::now_ms();
+                ws = server.ws(&busy).await;
+            }
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    ws.ok("query", json!({ "sql": "SELECT x FROM t" })).await;
     let s = status(&server, &idle).await;
     assert_eq!(state_of(&s), "stopped");
     assert!(s["allocation"]["transitions"].as_array().unwrap().iter().any(|t| t["operation"].as_str().unwrap().starts_with("evict")));
-    // A workbook in use (an operation every 50 ms) stays open well past the timeout. An
-    // open connection alone does not keep it open (compute.rs).
-    let epoch = status(&server, &busy).await["allocation"]["epoch"].clone();
-    for _ in 0..30 {
-        assert_eq!(ws.ok("query", json!({ "sql": "SELECT x FROM t" })).await["rows"], json!([[7]]));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
     let s = status(&server, &busy).await;
-    assert_eq!(state_of(&s), "ready");
-    assert_eq!(s["allocation"]["epoch"], epoch, "the same allocation throughout");
+    assert_eq!(s["allocation"]["epoch"], epoch + closings, "the same allocation but for the closings above");
     ws.close().await;
     // Closed workbooks reopen on demand.
     let (code, _) = server.get(&format!("/api/workbooks/{idle}")).await;
