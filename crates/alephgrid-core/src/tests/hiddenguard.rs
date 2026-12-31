@@ -136,7 +136,7 @@ fn from_elsewhere(xlsx: &[u8], hidden: bool) -> Vec<u8> {
             data = text.replace("<v>424242</v>", "<f>SUM(sales!B2:B1001)*A1</f><v>93990</v>").into_bytes();
         } else if part == "xl/workbook.xml" && hidden {
             let text = String::from_utf8(data).unwrap();
-            let at = text.find(&"name=\"Calc\"").expect("the sheet is in the file");
+            let at = text.find("name=\"Calc\"").expect("the sheet is in the file");
             let start = text[..at].rfind('<').unwrap();
             let end = at + text[at..].find('>').unwrap();
             let tag = text[start..end].replace(" state=\"visible\"", "").replacen("<sheet ", "<sheet state=\"hidden\" ", 1);
