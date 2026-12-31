@@ -165,6 +165,12 @@ pub(crate) struct SheetPivot {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SheetPivots(Vec<SheetPivot>);
 
+impl SheetPivots {
+    pub(crate) fn over_table(&self) -> bool {
+        self.0.iter().any(|p| matches!(p.spec.source, PivotSource::Table { .. }))
+    }
+}
+
 /// A pivot on a sheet, as people see it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct PlacedPivot {

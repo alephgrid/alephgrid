@@ -540,3 +540,43 @@ async fn issue_290_by_hand_one_calculate_command_finishes_what_reads_a_total() {
     ws.close().await;
     server.stop().await;
 }
+
+/// Until hidden sheets are calculated (#393), a person who hides a sheet with a total of a Table is
+/// told why not, and the total goes on following the Table.
+#[tokio::test(flavor = "multi_thread")]
+async fn hiding_a_sheet_with_a_total_of_a_table_is_refused_in_plain_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Hide").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "sales", "sql": "SELECT i AS amount FROM range(1, 11) t(i)" })).await;
+    for name in ["Report", "Calc"] {
+        ws.ok("sheet_create", json!({ "name": name })).await;
+    }
+    ws.ok("sheet_set", json!({ "sheet": 2, "inputs": [{ "row": 0, "column": 0, "value": "=SUM(sales[amount])" }] })).await;
+    let why = ws.call("sheet_hide", json!({ "sheet": 2 })).await.expect_err("the sheet was hidden");
+    assert!(why.to_lowercase().contains("table") && why.contains("next version") && !why.contains("internal error"), "{why}");
+    ws.ok("sheet_hide", json!({ "sheet": 1 })).await;
+}
+
+/// A sheet 0.6.0 damaged when it was hidden: asking to show it never ends in an internal error.
+#[tokio::test(flavor = "multi_thread")]
+async fn showing_a_sheet_that_was_damaged_is_no_internal_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Old").await;
+    let mut ws = server.ws(&wb).await;
+    let sql = "SELECT i AS id, CASE i%3 WHEN 0 THEN 'north' WHEN 1 THEN 'south' ELSE 'east' END AS region, (i*10)::DOUBLE AS amount FROM range(1,51) t(i)";
+    ws.ok("create_table_from_query", json!({ "name": "sales", "sql": sql })).await;
+    ws.close().await;
+    server.stop().await;
+    let file = files_under(dir.path()).into_iter().find(|p| p.extension().is_some_and(|e| e == "duckdb") && p.to_string_lossy().contains(&wb)).unwrap();
+    let old = duckdb::Connection::open(&file).unwrap();
+    old.execute_batch(include_str!("../../alephgrid-core/tests/fixtures/hidden060/B2.sql")).unwrap();
+    drop(old);
+    let server = TestServer::start(dir.path()).await;
+    let mut ws = server.ws(&wb).await;
+    if let Err(why) = ws.call("sheet_unhide", json!({ "name": "Calc" })).await {
+        assert!(why.contains("Calc") && !why.contains("internal error"), "{why}");
+    }
+}

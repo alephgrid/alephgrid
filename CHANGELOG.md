@@ -23,6 +23,28 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Fixed
 
+- **A sheet that formulas over Tables need can no longer be hidden, for now** (#393). While a sheet is
+  hidden, a formula over a Table on it does not follow the Table: a cell elsewhere that shows the total keeps
+  an old number, with no mark. Hiding could also damage such formulas. So Alephgrid now refuses to hide a
+  sheet that has a formula over a Table, a pivot table over a Table, or a data table that depends on one, and
+  a sheet whose cells such a formula or a column of a Table reads. All other sheets are hidden as before.
+  Undo of showing such a sheet is refused too, and the steps before it cannot be undone then. The next
+  version calculates hidden sheets, and hiding will work for all of them.
+  - **If a workbook already has such a hidden sheet, show it.** Its totals then follow their Tables again.
+    Until you do, they are old, and so is every cell that reads them. Nothing marks them. Once shown, the
+    sheet stays visible to everyone who can open the workbook until the next version, and Undo stops there.
+  - **Some of these sheets cannot be shown in this version.** The message says that an earlier
+    version may have damaged the formulas. This is so when a formula over a Table on the sheet also reads a
+    single cell, or has `#REF!` in it, even if you caused the `#REF!` yourself. Two rare reasons are a range in
+    such a formula that was not followed, and a formula that cannot be read. Leave the sheet as it is: the
+    next version checks it and repairs what it can. Do not use numbers that come from it. If you need them
+    now, enter the formulas again on a visible sheet. Before, showing some of these sheets ended in an
+    internal error.
+  - **Do not type a formula that reads a hidden sheet, or a Table on one.** It can show a wrong number.
+  - **If you hid a sheet in 0.6.0 or earlier, moved cells and then showed it again,** check its formulas over
+    Tables by hand: the addresses in them can be those of other cells.
+  - An imported `.xlsx` or `.ods` file can have a hidden sheet with formulas over a Table. The import now
+    says so and names the sheet.
 - **A copy made while a change was running could be incomplete or empty** (#166). This could happen to a
   duplicated workbook, a named version and a backup, scheduled backups too, in 0.6.0 and earlier.
   The change could also report "commit failed" although it was saved. A copy is now complete before

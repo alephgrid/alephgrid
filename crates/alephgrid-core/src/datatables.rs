@@ -67,6 +67,15 @@ pub(crate) struct SheetDataTables {
 }
 
 impl SheetDataTables {
+    /// The cells of the tables' top rows and left columns, where their formulas are.
+    pub(crate) fn formula_cells(&self) -> Vec<(u32, u32)> {
+        let edge = |a: &CellArea| {
+            let top = (a.column..a.column + a.columns).map(|c| (a.row, c)).collect::<Vec<_>>();
+            top.into_iter().chain((a.row + 1..a.row + a.rows).map(|r| (r, a.column))).collect::<Vec<_>>()
+        };
+        self.tables.iter().flat_map(|t| edge(&t.area)).collect()
+    }
+
     /// Whether the cell holds a result.
     pub(crate) fn fills(&self, row: u32, column: u32) -> bool {
         self.tables.iter().any(|t| inside(&t.results(), row, column))
