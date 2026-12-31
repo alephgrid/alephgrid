@@ -138,6 +138,11 @@ pub(crate) fn table_gone(conn: &Connection, labels: Vec<ColumnLabel>) -> Result<
     change(conn, |p, now| p.columns.extend(labels.into_iter().map(|l| (now, l))))
 }
 
+/// The latest restore: its revision, and the one whose contents came back.
+pub(crate) fn last_restore(conn: &Connection) -> Result<Option<(u64, u64)>> {
+    Ok(Places::of(conn)?.restores.last().copied())
+}
+
 /// The revision whose contents the latest restore replaced.
 pub(crate) fn before_restore(conn: &Connection) -> Result<u64> {
     Ok(Places::of(conn)?.restores.last().map_or(0, |(n, _)| n.saturating_sub(1)))

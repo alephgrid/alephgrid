@@ -820,6 +820,7 @@ pub fn record(conn: &Connection, mutation_id: Option<&str>, op: &str, actor: Opt
         duckdb::params![next as i64, mutation_id, op, actor, now_ms() as i64, summary, result],
     )?;
     meta_set(conn, "revision", &next.to_string())?;
+    crate::recalc::keep_shown_note(conn, next)?;
     // Stamp what this transaction changed with its revision.
     run(conn, "UPDATE _rf_tables SET data_rev = ? WHERE data_rev = -1", [next as i64])?;
     run(conn, "UPDATE _rf_materialized SET revision = ? WHERE revision = -1", [next as i64])?;

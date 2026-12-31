@@ -37,6 +37,31 @@ const WAITING: &str = "waiting_cells";
 /// `_rf_meta` key of the Tables, in lower case, whose grid may show rows that its filters and
 /// sort would not give, while formulas read them (see [`Workbook::note_shown_rows`]).
 const SHOWN_ROWS: &str = "shown_rows";
+/// What is noted under it. `at` is the revision of the workbook: versions up to 0.6.0 leave the note as
+/// it is when they change something, and so it tells that one of them wrote after this one.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShownRows {
+    at: u64,
+    tables: BTreeSet<String>,
+}
+
+fn shown_note(conn: &Connection) -> Option<ShownRows> {
+    storage::meta_get(conn, SHOWN_ROWS).ok().flatten().and_then(|v| serde_json::from_str(&v).ok())
+}
+
+/// The last revision that a version which calculates hidden sheets is known to have made, or 0.
+pub(crate) fn checked_until(conn: &Connection) -> u64 {
+    shown_note(conn).map_or(0, |n| n.at)
+}
+
+/// The note holds for the change that makes `revision` as well.
+pub(crate) fn keep_shown_note(conn: &Connection, revision: u64) -> Result<()> {
+    match shown_note(conn).filter(|n| n.at + 1 == revision) {
+        Some(n) => storage::meta_set(conn, SHOWN_ROWS, &serde_json::to_string(&ShownRows { at: revision, ..n })?),
+        None => Ok(()),
+    }
+}
+
 /// The operation storing results is recorded as, when it changed what a Table shows. Only
 /// [`Workbook::calculated`] marks a change as one that stores results.
 pub(crate) const OP: &str = "calculate";
@@ -55,7 +80,12 @@ pub(crate) fn waiting(conn: &Connection) -> Result<Waiting> {
 /// The Tables noted under [`SHOWN_ROWS`]. `None` in a file last changed by a version that did
 /// not note them: any sorted or filtered Table may be one.
 pub(crate) fn shown_rows(conn: &Connection) -> Option<BTreeSet<String>> {
-    storage::meta_get(conn, SHOWN_ROWS).ok().flatten().and_then(|v| serde_json::from_str(&v).ok())
+    shown_rows_at(conn, storage::revision(conn).ok()?)
+}
+
+/// [`shown_rows`] of contents that were noted at another revision.
+pub(crate) fn shown_rows_at(conn: &Connection, revision: u64) -> Option<BTreeSet<String>> {
+    shown_note(conn).filter(|n| n.at == revision).map(|n| n.tables)
 }
 
 /// Results worked out beside the writer, with the tickets they were asked with.
@@ -528,7 +558,8 @@ impl Workbook {
 
     fn set_shown_rows(&mut self, tables: BTreeSet<String>) -> Result<()> {
         if self.shown_rows.as_ref() != Some(&tables) {
-            storage::meta_set(&self.conn, SHOWN_ROWS, &serde_json::to_string(&tables)?)?;
+            let note = ShownRows { at: storage::revision(&self.conn)?, tables: tables.clone() };
+            storage::meta_set(&self.conn, SHOWN_ROWS, &serde_json::to_string(&note)?)?;
             self.shown_rows = Some(tables);
         }
         Ok(())

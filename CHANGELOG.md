@@ -266,15 +266,23 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   files, where such a result was `#REF!`. A change of a Table that a pivot table on a hidden sheet reads
   was refused. Now it goes through.
   - **If you hid a sheet in 0.6.0 or earlier, read this.** Hiding a sheet could damage the formulas on it,
-    and formulas elsewhere that read it. This version checks such a workbook once, when you open it. You do
-    not have to show the sheet. Results that were left behind are marked as waiting and then worked out,
-    also in data tables and in formulas that you typed while the sheet of the Table was hidden. Where the
-    earlier version replaced a reference by `#REF!`, the reference comes back if the file still says which
-    cell it was. If it does not, the formula keeps `#REF!`, and its cell and every cell that reads it show
-    that error. The same happens when a formula reads a cell by an address that may be out of date, because
-    cells moved while the sheet was hidden. This version never guesses a number. **To find what is left to
-    do, show your hidden sheets and look for `#REF!`**, in calculated columns too, and enter those references
-    again.
+    and formulas elsewhere that read it. This version checks such a workbook when you open it, and checks what
+    comes back when you undo a restore. You do not have to show the sheet. Results that were left behind are
+    marked as waiting and then worked out, also in data tables and in formulas that you typed while the sheet
+    of the Table was hidden. Where the earlier version replaced a reference by `#REF!`, the reference comes
+    back if the file still says which cell it was. If it does not, the formula keeps `#REF!`, and its cell and
+    every cell that reads it show that error. The same happens when a formula reads a cell by an address that
+    may be out of date, because cells moved while the sheet was hidden. **Show your hidden sheets and look for
+    `#REF!`**, in calculated columns too, and enter those references again.
+  - **Some workbooks can hold a wrong number that no program can find.** This is so if, in 0.6.0 or earlier,
+    you hid a sheet, then inserted, deleted or moved rows, columns or cells on any sheet, and then showed the
+    hidden sheet again. The formulas on it can read the wrong cell since then, and they look like any other
+    formula. This version corrects to `#REF!` what the undo steps still show. It cannot do so when the hiding
+    or the move is no longer among the last 200 steps, when a version was restored since, or when the steps
+    leave open whether the formula was entered again after the move. **Check by hand:** on every sheet that
+    was once hidden, open each formula over a Table that also reads single cells, such as
+    `=COUNTIFS(sales[region],Report!B1)`, and see that each address is the cell you mean. If one is not,
+    enter it again.
   - A circle of formulas that went through a hidden sheet was accepted before. Now its cell shows `#CIRC!`
     and says why. The workbook takes all other changes, and the circle ends when you change one of its cells.
     New circles are refused, as before.

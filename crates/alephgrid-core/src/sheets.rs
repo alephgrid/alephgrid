@@ -41,7 +41,7 @@ mod cellstyles;
 pub use cellstyles::NamedCellStyle;
 pub(crate) use format::is_hex_color;
 pub use links::{Anchor, SlotCell, LINK_SHEET, MAX_SPILL_CELLS};
-pub(crate) use links::{SPILL_PREFIX, mentions_link_sheet, slot_input, slot_of, BLANK_CELL, BLOCK_SHEET, POINT_COLUMN};
+pub(crate) use links::{Feeding, SPILL_PREFIX, mentions_link_sheet, slot_input, slot_of, BLANK_CELL, BLOCK_SHEET, POINT_COLUMN};
 pub use editing::{CellArea, CellDetail, CellError, FillDirection, FormulaProblem, NamedRange, PastedBorder, PastedCell, PasteMode, PasteShape};
 
 const LANG: &str = "en";

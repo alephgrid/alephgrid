@@ -1416,7 +1416,7 @@ impl Workbook {
                 out.sheets = true;
             }
             Part::Contents {} => {
-                self.flip_contents(step, what)?;
+                self.flip_contents(step, undo, what)?;
                 out.sheets = true;
                 out.tabs = true;
                 out.columns = true;

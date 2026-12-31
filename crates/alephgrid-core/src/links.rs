@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::formula_route::{gather, tracked, tracker, Inputs, Places, Reads, Router};
 use crate::reads::Db;
-use crate::sheets::{Anchor, SlotCell, LINK_SHEET};
+use crate::sheets::{Anchor, Feeding, SlotCell, LINK_SHEET};
 use crate::storage::{self, Link};
 use crate::table_formula::{references, rewrite_cells, CellRef, CellValue, Reference};
 use crate::workbook::{Mutation, Workbook};
@@ -62,6 +62,13 @@ const ROUND: &str = "circular reference: this formula depends on its own value t
 /// Whether a table cell was found in a circle that an earlier version accepted ([`crate::mend`]).
 pub(crate) fn is_circle(c: &storage::TableCell) -> bool {
     matches!(&c.value, Some(CellValue::Error(e)) if e == CIRCLE)
+}
+
+/// See [`Workbook::slots_fed`].
+pub(crate) struct Fed {
+    pub edges: BTreeMap<u32, BTreeSet<u32>>,
+    /// Too much is behind hidden sheets to follow all of it: there can be a circle more.
+    pub partly: bool,
 }
 
 /// Why table cells have no value, by slot.
@@ -384,7 +391,7 @@ impl Workbook {
         let readers = self.db().table_readers()?;
         let at: HashMap<u32, &CellRef> = placed.iter().map(|p| (p.slot, &p.cell)).collect();
         let mut reads: HashMap<u32, Reads> = cells.iter().filter(|c| in_use.contains(&c.slot)).map(|c| (c.slot, places.reads(&c.formula, at.get(&c.slot).copied()))).collect();
-        let circle = self.check_cross_cycles(&cells, &reads, &placed, &in_use, &readers)?;
+        let (mut circle, partly) = self.check_cross_cycles(&cells, &reads, &placed, &in_use, &readers)?;
         waiting.retain(|slot, _| !circle.contains(slot));
         let from_rows = self.asked_from_rows(&placed)?;
         self.forget_kept(from_rows.iter().filter_map(|slot| reads.get(slot)), &readers);
@@ -478,7 +485,17 @@ impl Workbook {
             if writes.is_empty() {
                 break;
             }
-            if round + 1 >= rounds {
+            if round + 1 >= rounds && partly {
+                // What still changes is in a circle that was too far behind hidden sheets to be found. An
+                // earlier version took it, so it stands against no change, and shows as one.
+                let error = CellValue::Error(CIRCLE.into());
+                writes.iter_mut().for_each(|(_, v)| *v = error.clone());
+                storage::set_table_cell_values(&self.conn, &writes)?;
+                cells.iter_mut().filter(|c| writes.iter().any(|(slot, _)| *slot == c.slot)).for_each(|c| c.value = Some(error.clone()));
+                circle.extend(writes.iter().map(|(slot, _)| *slot));
+                waiting.retain(|slot, _| !circle.contains(slot));
+                inputs = writes.iter().map(|(slot, _)| (*slot, Inputs::default())).collect();
+            } else if round + 1 >= rounds {
                 bail!("the values of sheet cells and the tables they read kept changing; check for a circular reference through INDIRECT or OFFSET");
             }
             self.sheets().set_refusals(refusals(&cells));
@@ -553,8 +570,8 @@ impl Workbook {
     /// Refuse circular references between table cells ([`Self::slots_fed`]). A circle that an earlier
     /// version accepted is there already and shows as one: it does not stand against changes, and
     /// its slots are given back.
-    fn check_cross_cycles(&self, cells: &[storage::TableCell], slot_reads: &HashMap<u32, Reads>, placed: &[SlotCell], in_use: &BTreeSet<u32>, readers: &HashMap<String, Vec<String>>) -> Result<BTreeSet<u32>> {
-        let edges = self.slots_fed(slot_reads, placed, in_use, readers)?;
+    fn check_cross_cycles(&self, cells: &[storage::TableCell], slot_reads: &HashMap<u32, Reads>, placed: &[SlotCell], in_use: &BTreeSet<u32>, readers: &HashMap<String, Vec<String>>) -> Result<(BTreeSet<u32>, bool)> {
+        let Fed { edges, partly } = self.slots_fed(slot_reads, placed, in_use, readers)?;
         let known: BTreeSet<u32> = cells.iter().filter(|c| is_circle(c)).map(|c| c.slot).collect();
         let mut out = BTreeSet::new();
         for circle in crate::mend::circles(&edges) {
@@ -582,13 +599,13 @@ impl Workbook {
             }
             bail!("circular reference: {} (through the tables and sheet cells their formulas read)", path.into_iter().map(name).collect::<Vec<_>>().join(" → "));
         }
-        Ok(out)
+        Ok((out, partly))
     }
 
     /// The slots that feed each slot: a table cell reads tables (and the tables those read), whose
     /// formulas read sheet cells, which may depend on table cells through sheet formulas; the cells
     /// a table cell reads directly count too.
-    pub(crate) fn slots_fed(&self, slot_reads: &HashMap<u32, Reads>, placed: &[SlotCell], in_use: &BTreeSet<u32>, readers: &HashMap<String, Vec<String>>) -> Result<BTreeMap<u32, BTreeSet<u32>>> {
+    pub(crate) fn slots_fed(&self, slot_reads: &HashMap<u32, Reads>, placed: &[SlotCell], in_use: &BTreeSet<u32>, readers: &HashMap<String, Vec<String>>) -> Result<Fed> {
         // Tables each table reads, from who reads whom.
         let mut reads: HashMap<String, Vec<String>> = HashMap::new();
         for (read, by) in readers {
@@ -608,8 +625,9 @@ impl Workbook {
             placed.iter().filter(|p| !*shown.entry(p.cell.sheet.as_str()).or_insert_with(|| sheets.visible_sheet(&p.cell.sheet).is_some())).map(|p| p.slot).collect()
         };
         // What feeds the cells that Tables read, by the Tables: many formulas read the same.
-        let mut through: HashMap<Vec<String>, std::result::Result<BTreeSet<u32>, String>> = HashMap::new();
+        let mut through: HashMap<Vec<String>, Feeding> = HashMap::new();
         let mut edges: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        let mut partly = false;
         for (slot, own) in slot_reads {
             let mut first = own.tables.to_vec();
             first.sort_unstable();
@@ -624,25 +642,25 @@ impl Workbook {
                     }
                 }
                 let feed: Vec<CellRef> = tables.iter().flat_map(|t| table_cells.get(t).cloned().unwrap_or_default()).collect();
-                if feed.is_empty() { Ok(BTreeSet::new()) } else { self.sheets().slots_feeding(&feed, &[]) }
+                if feed.is_empty() { Feeding::default() } else { self.sheets().slots_feeding(&feed, &[]) }
             });
-            let own_cells = if own.cells.is_empty() { Ok(BTreeSet::new()) } else { self.sheets().slots_feeding(&own.cells, &[]) };
+            let own_cells = if own.cells.is_empty() { Feeding::default() } else { self.sheets().slots_feeding(&own.cells, &[]) };
             let mut feeds = BTreeSet::new();
             for found in [&*of_tables, &own_cells] {
-                match found {
-                    Ok(found) => feeds.extend(found.iter().copied()),
-                    Err(_) if hidden.contains(slot) => {}
-                    Err(e) => bail!("{e}"),
+                feeds.extend(found.slots.iter().copied());
+                partly |= found.partly;
+                if let Some(why) = found.refused.as_ref().filter(|_| !hidden.contains(slot)) {
+                    bail!("{why}");
                 }
             }
             // Ranges of ordinary cells are followed when there are few enough; the sheet engine
             // finds a circle through the others itself.
             if !own.ranges.is_empty() {
-                feeds.extend(self.sheets().slots_feeding(&[], &own.ranges).unwrap_or_default());
+                feeds.extend(self.sheets().slots_feeding(&[], &own.ranges).slots);
             }
             edges.insert(*slot, feeds.into_iter().filter(|s| in_use.contains(s)).collect());
         }
-        Ok(edges)
+        Ok(Fed { edges, partly })
     }
 
     /// Enter sheet cells. A formula naming a table (`=SUMIFS(orders[amount], …)`), which the
