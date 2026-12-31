@@ -396,6 +396,8 @@ fn data_tables_follow_through_a_hidden_sheet() {
 /// The sheets of the workbooks of 0.6.0, by index: the sheet of the Table is first.
 const OLD_CALC: u32 = 1;
 const OLD_REPORT: u32 = 2;
+/// The sheet the engine keeps for itself: column B holds what a slot's formula came to.
+const OLD_LINKS: u32 = 3;
 
 /// The SQL that lays the state 0.6.0 stored over a new workbook (see the README beside the files).
 fn stored_by_060(case: &str) -> &'static str {
@@ -426,6 +428,27 @@ fn written_by_060(case: &str) -> TempWb {
     t.wb.create_table_from_query(table, &sql).unwrap();
     t.wb.conn.execute_batch(stored_by_060(case)).unwrap();
     t
+}
+
+/// Change the sheets in the file with the sheet engine alone, which follows cells as 0.6.0's did. The
+/// cells keep what a formula over a Table last gave.
+fn on_the_sheets(t: &TempWb, f: impl FnOnce(&mut ironcalc::base::Model)) {
+    let bytes: Vec<u8> = t.wb.conn.query_row("SELECT data FROM _rf_sheets", [], |r| r.get(0)).unwrap();
+    let mut model = ironcalc::base::Model::from_bytes(&bytes, "en").unwrap();
+    f(&mut model);
+    model.evaluate();
+    t.wb.conn.execute("UPDATE _rf_sheets SET data = ?", duckdb::params![model.to_bytes()]).unwrap();
+}
+
+/// Note a change after the last one, as 0.6.0 noted one that moved cells of the sheet with id `moved`.
+fn note_a_move(t: &TempWb, op: &str, moved: u32) {
+    let revision: i64 = t.wb.conn.query_row("SELECT max(revision) + 1 FROM _rf_history", [], |r| r.get(0)).unwrap();
+    let sql = format!(
+        r#"INSERT INTO _rf_history (revision, op, actor, at_ms, summary, result) VALUES ({revision}, '{op}', 'local', 1798689415971, '', '');
+        UPDATE _rf_meta SET value = '{revision}' WHERE key = 'revision';
+        UPDATE _rf_meta SET value = replace(value, '"moved":{{}}', '"moved":{{"{moved}":{revision}}}') WHERE key = 'label_places';"#
+    );
+    t.wb.conn.execute_batch(&sql).unwrap();
 }
 
 /// The same, opened by this version.
@@ -487,16 +510,37 @@ fn show_again(wb: &mut Workbook, name: &str) {
 type Lost = (&'static str, (u32, u32), (u32, u32));
 const LOST: [Lost; 3] = [("B2", (0, 1), (1, 1)), ("B", (0, 1), (1, 1)), ("E2", (0, 3), (0, 0))];
 
-/// 0.6.0 wrote `SUM(sales[amount])*#REF!` (B2, E2) and `COUNTIFS(sales[region],#REF!)` (B). The cell that
-/// reads it says so: not an earlier number, and not 0. Until then it is marked.
+/// What the cell of `Report` shows in such a case when the amounts add up to `total`. In B2 and E2 the file
+/// still says which cell was lost (`what_060_still_holds_of_a_lost_reference`): B2 has a 2 in it, and the
+/// data table of E2 puts a 2 there. In B it does not.
+fn read_in(case: &str, total: u32) -> String {
+    if case == "B" { "#REF!".into() } else { (total * 2).to_string() }
+}
+
+/// The premise of the numbers below, read from the sheets 0.6.0 wrote with nothing but the sheet engine:
+/// the formula it was last given for the slot, with a number in place of what it read in the Table.
 #[test]
-fn a_lost_reference_of_060_shows_as_an_error() {
+fn what_060_still_holds_of_a_lost_reference() {
+    let held = |case: &str| {
+        let bytes: Vec<u8> = written_by_060(case).wb.conn.query_row("SELECT data FROM _rf_sheets", [], |r| r.get(0)).unwrap();
+        ironcalc::base::Model::from_bytes(&bytes, "en").unwrap().get_localized_cell_content(OLD_LINKS, 1, 2).unwrap()
+    };
+    assert_eq!(["B2", "E2", "B", "C"].map(held), ["=12750*Calc!A1", "=12750*Calc!$A$1", "16", "16"]);
+}
+
+/// 0.6.0 wrote `SUM(sales[amount])*#REF!` (B2, E2) and `COUNTIFS(sales[region],#REF!)` (B). The cell that
+/// reads it is right where the lost cell is certain, and says `#REF!` where it is not: never an earlier
+/// number, and not 0. Until then it is marked.
+#[test]
+fn a_lost_reference_of_060_is_right_or_an_error() {
     each(&LOST, |(case, _, (row, column))| {
         let mut t = from_060(case);
         let (text, waits) = seen(&t.wb, OLD_REPORT, row, column);
-        assert!(waits || text == "#REF!", "opened, it shows {text} and is not marked");
+        // The first amount of E2 is 510 and not 10.
+        let right = read_in(case, if case == "E2" { 13250 } else { 12750 });
+        assert!(waits || text == right, "opened, it shows {text} and is not marked");
         work_out(&mut t.wb);
-        assert_eq!(seen(&t.wb, OLD_REPORT, row, column), ("#REF!".into(), false), "worked out");
+        assert_eq!(seen(&t.wb, OLD_REPORT, row, column), (right, false), "worked out");
     });
 }
 
@@ -521,21 +565,23 @@ fn a_workbook_of_060_with_a_lost_reference_stays_editable() {
             type_in(&mut t.wb, OLD_REPORT, 9, 5, ["1", "2"][round]);
             t.wb.with_sheets(|s| s.create(["One", "Two"][round])).unwrap();
             work_out(&mut t.wb);
-            assert_eq!(seen(&t.wb, OLD_REPORT, row, column), ("#REF!".into(), false), "round {round}");
+            assert_eq!(seen(&t.wb, OLD_REPORT, row, column), (read_in(case, [12760, 12770][round]), false), "round {round}");
             assert_eq!(seen(&t.wb, OLD_REPORT, 9, 5).0, ["1", "2"][round]);
             t.reopen();
         }
     });
 }
 
-/// Showing the sheet again shows the error there too, and the formula can be typed anew.
+/// Showing the sheet again shows the same there, and the formula can be typed anew.
 #[test]
 fn a_sheet_with_a_lost_reference_of_060_can_be_shown_and_mended() {
     each(&LOST, |(case, (r, c), (row, column))| {
         let mut t = from_060(case);
         show_again(&mut t.wb, "Calc");
         work_out(&mut t.wb);
-        assert_eq!(seen(&t.wb, OLD_CALC, r, c), ("#REF!".into(), false), "the formula's own cell");
+        // On the sheet itself E2 has a 1 in the cell that was lost.
+        let own = match case { "B" => "#REF!", "E2" => "13250", _ => "25500" };
+        assert_eq!(seen(&t.wb, OLD_CALC, r, c), (own.into(), false), "the formula's own cell");
         // B2: 12750 * 2. B: the first region became north, so 17. E2: 2 * 13250.
         let (formula, right) = match case {
             "B" => ("=COUNTIFS(sales[region],A1)", "17"),
@@ -549,26 +595,47 @@ fn a_sheet_with_a_lost_reference_of_060_can_be_shown_and_mended() {
 }
 
 /// Case C: the stored text is `Report!B1`, its anchor is gone, and then a row came in above, so the text
-/// is wrong by one row. Only the undo steps still know, while they are kept. The cell may give the
-/// right number, an error or a mark; never another number as if it were right.
+/// is wrong by one row. The file says that cells moved on that sheet, so the address is not certain: an
+/// error, with the undo steps kept and without them.
 #[test]
-fn a_dropped_anchor_of_060_does_not_give_a_wrong_number_unmarked() {
+fn an_address_060_stopped_following_is_an_error_when_its_cell_moved() {
     each(&[true, false], |steps| {
         let mut t = written_by_060("C");
         if !steps {
             t.wb.conn.execute("DELETE FROM _rf_steps", []).unwrap();
         }
         t.reopen();
-        let fair = |wb: &Workbook, right: &str, when: &str| {
-            let (text, waits) = seen(wb, OLD_REPORT, 3, 1);
-            assert!(waits || text == right || text.starts_with('#'), "{when}, B4 shows {text} without a mark; right is {right}");
-        };
-        fair(&t.wb, "16", "opened");
+        let (text, waits) = seen(&t.wb, OLD_REPORT, 3, 1);
+        assert!(waits || text == "#REF!", "opened, it shows {text} and is not marked");
         work_out(&mut t.wb);
-        fair(&t.wb, "16", "worked out");
+        assert_eq!(seen(&t.wb, OLD_REPORT, 3, 1), ("#REF!".into(), false), "worked out");
         change_record(&mut t.wb, "sales", "region", "north");
         work_out(&mut t.wb);
-        fair(&t.wb, "17", "after a change of the Table");
+        assert_eq!(seen(&t.wb, OLD_REPORT, 3, 1), ("#REF!".into(), false), "after a change of the Table");
+    });
+}
+
+/// Case C one change earlier, before the row came in. No cell moved since the sheet was hidden, and
+/// the file says so: the address is right. When the start of the history is gone, it is not certain.
+#[test]
+fn an_address_060_stopped_following_is_kept_when_no_cell_can_have_moved() {
+    each(&[true, false], |whole| {
+        let mut t = written_by_060("C");
+        on_the_sheets(&t, |m| m.delete_rows(2, 1, 1).unwrap());
+        let sql = r#"DELETE FROM _rf_steps WHERE step = 8; DELETE FROM _rf_history WHERE revision = 8;
+            UPDATE _rf_meta SET value = '7' WHERE key = 'revision';
+            UPDATE _rf_meta SET value = replace(value, '"moved":{"3":8}', '"moved":{}') WHERE key = 'label_places';"#;
+        t.wb.conn.execute_batch(sql).unwrap();
+        if !whole {
+            t.wb.conn.execute("DELETE FROM _rf_history WHERE revision < 5", []).unwrap();
+        }
+        t.reopen();
+        for (region, right) in [("south", "16"), ("north", "17")] {
+            change_record(&mut t.wb, "sales", "region", region);
+            work_out(&mut t.wb);
+            let right = if whole { right } else { "#REF!" };
+            assert_eq!(seen(&t.wb, OLD_REPORT, 2, 1), (right.into(), false), "the first region is {region}");
+        }
     });
 }
 
@@ -879,5 +946,108 @@ fn a_reference_060_lost_comes_back_where_the_file_still_says_it() {
             t.wb.with_sheets(|s| s.insert_rows(OLD_CALC, 0, 1)).unwrap();
             assert_eq!(t.wb.sheets().cell_detail(OLD_CALC, r + 1, c).unwrap().input, moved);
         }
+    });
+}
+
+// ------------------------------------ #393, round 3: when "the same place" might be another cell
+
+/// States that start from case B2 (`Calc!A1` is 2, `Calc!B1` is `=SUM(sales[amount])*A1`, `Report!B2` reads
+/// it), made with the sheet engine. The amounts add up to 12750.
+///
+/// A row that came in above the lost cell, or the loss of the cell itself, after the sheet was hidden.
+#[test]
+fn a_lost_reference_follows_its_cell_or_stays_lost_with_it() {
+    each(&[true, false], |inserted| {
+        let mut t = written_by_060("B2");
+        // Rows of `Calc` above the cell, or the column it is in.
+        on_the_sheets(&t, |m| if inserted { m.insert_rows(1, 1, 1).unwrap() } else { m.delete_columns(1, 1, 1).unwrap() });
+        note_a_move(&t, if inserted { "sheet_insert_rows" } else { "sheet_delete_columns" }, 2);
+        t.reopen();
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, 1, 1), (if inserted { "25500" } else { "#REF!" }.into(), false));
+        show_again(&mut t.wb, "Calc");
+        let (row, column, formula) = if inserted { (1, 1, "=SUM(sales[amount])*A2") } else { (0, 0, "=SUM(sales[amount])*#REF!") };
+        assert_eq!(t.wb.sheets().cell_detail(OLD_CALC, row, column).unwrap().input, formula);
+    });
+}
+
+/// The formula was copied down: 0.6.0 stored the same text for both, and each lost another cell.
+#[test]
+fn two_formulas_with_the_same_text_get_their_own_references_back() {
+    each(&["B2"], |case| {
+        let mut t = written_by_060(case);
+        on_the_sheets(&t, |m| {
+            let cells = [(1, 2, 1, "3"), (OLD_LINKS, 2, 2, "=12750*Calc!A2"), (1, 2, 2, "=_rf_links!$B$2"), (2, 3, 2, "=Calc!B2")];
+            cells.iter().for_each(|(sheet, row, column, text)| m.set_user_input(*sheet, *row, *column, text.to_string()).unwrap());
+        });
+        t.wb.conn.execute("INSERT INTO _rf_table_cells (slot, formula) VALUES (2, 'SUM(sales[amount])*#REF!')", []).unwrap();
+        t.reopen();
+        work_out(&mut t.wb);
+        // 12750 times 2 and times 3.
+        assert_eq!([1, 2].map(|row| seen(&t.wb, OLD_REPORT, row, 1)), [("25500".into(), false), ("38250".into(), false)]);
+        show_again(&mut t.wb, "Calc");
+        let texts = [0, 1].map(|row| t.wb.sheets().cell_detail(OLD_CALC, row, 1).unwrap().input);
+        assert_eq!(texts, ["=SUM(sales[amount])*A1", "=SUM(sales[amount])*A2"]);
+    });
+}
+
+/// B2 with another formula in `Calc!B1`: `stored` is its text as 0.6.0 left it, `held` what the sheet engine
+/// was last given. `Report` has 2 in B1 and `north` in B2, and `Calc!B1` is read by its D1.
+fn with_formula(stored: &str, held: &str) -> TempWb {
+    let t = written_by_060("B2");
+    on_the_sheets(&t, |m| {
+        let cells = [(2, 1, 2, "2"), (2, 2, 2, "north"), (2, 1, 4, "=Calc!B1"), (OLD_LINKS, 1, 2, held)];
+        cells.iter().for_each(|(sheet, row, column, text)| m.set_user_input(*sheet, *row, *column, text.to_string()).unwrap());
+    });
+    t.wb.conn.execute("UPDATE _rf_table_cells SET formula = ?", [stored]).unwrap();
+    t
+}
+
+/// A row comes in above the cell of another sheet that the formula multiplies by. The text still says
+/// `Report!B1`; the sheet engine followed the cell to B2.
+#[test]
+fn an_address_on_another_sheet_is_the_one_the_sheet_engine_followed() {
+    each(&[()], |()| {
+        let mut t = with_formula("SUM(sales[amount])*Report!B1", "=12750*Report!B1");
+        on_the_sheets(&t, |m| m.insert_rows(2, 1, 1).unwrap());
+        note_a_move(&t, "sheet_insert_rows", 3);
+        t.reopen();
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, 1, 3), ("25500".into(), false));
+    });
+}
+
+/// One reference of a formula is certain and another is not: the certain one says nothing of the other. So
+/// it goes with `#REF!`, not with a number made of one right cell and one wrong one.
+#[test]
+fn a_certain_reference_does_not_vouch_for_another() {
+    let cases = [
+        // Both on the sheet that was hidden; only the first is still told.
+        ("SUM(sales[amount])*#REF!+COUNTIFS(sales[region],#REF!)", "=12750*Calc!A1+16", false),
+        // B1 and B2 of `Report`, and then a row came in above: they are B2 and B3 now. The engine followed the
+        // first to B2, which is what the text still says of the second. Right is 12750 * 2 + 16; with B2 for both
+        // it is 25500.
+        ("SUM(sales[amount])*Report!B1+COUNTIFS(sales[region],Report!B2)", "=12750*Report!B1+16", true),
+    ];
+    each(&cases, |(stored, held, inserted)| {
+        let mut t = with_formula(stored, held);
+        if inserted {
+            on_the_sheets(&t, |m| m.insert_rows(2, 1, 1).unwrap());
+            note_a_move(&t, "sheet_insert_rows", 3);
+        }
+        t.reopen();
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, u32::from(inserted), 3), ("#REF!".into(), false));
+    });
+}
+
+/// What the engine holds is not the formula with numbers put in (another shape): it tells nothing.
+#[test]
+fn a_reference_is_not_taken_from_a_formula_of_another_shape() {
+    each(&["=Calc!A1", "=12750+Calc!A1", "=Calc!A1*12750", "=12750*Calc!A1*1", "25500"], |held| {
+        let mut t = with_formula("SUM(sales[amount])*#REF!", held);
+        t.reopen();
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, 0, 3), ("#REF!".into(), false));
     });
 }

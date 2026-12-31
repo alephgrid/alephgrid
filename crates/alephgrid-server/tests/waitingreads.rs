@@ -1005,21 +1005,22 @@ async fn takes_changes(ws: &mut Ws, table: &str, column: &str, value: &str, name
     assert!(refused.is_empty(), "refused: {refused:?}");
 }
 
-/// Case B2, `SUM(sales[amount])*#REF!`: an agent is told the error, and the workbook takes changes, also
-/// after the server was started again.
+/// Case B2, `SUM(sales[amount])*#REF!`: the file still says which cell was lost, and it holds 2. An agent is told
+/// twice the total, and the workbook takes changes, also after the server was started again.
 #[tokio::test(flavor = "multi_thread")]
 async fn issue_393_a_lost_reference_of_060_is_told_and_refuses_no_change() {
     let dir = tempfile::tempdir().unwrap();
     let (server, wb, mut ws, mut mcp) = from_060(dir.path(), "sales", &sales_060(50), include_str!("../../alephgrid-core/tests/fixtures/hidden060/B2.sql")).await;
-    told_only(&mut mcp, &wb, "B2", "#REF!").await;
+    told_only(&mut mcp, &wb, "B2", "25500").await;
     takes_changes(&mut ws, "sales", "amount", "20", "One").await;
+    told_only(&mut mcp, &wb, "B2", "25520").await;
     ws.close().await;
     server.stop().await;
     let server = governed(dir.path()).await;
     let mut ws = server.ws(&wb).await;
     takes_changes(&mut ws, "sales", "amount", "30", "Two").await;
     ws.ok("sheet_unhide", json!({ "name": "Calc" })).await;
-    told_only(&mut agent(&server, &wb).await, &wb, "B2", "#REF!").await;
+    told_only(&mut agent(&server, &wb).await, &wb, "B2", "25540").await;
     server.stop().await;
 }
 
@@ -1033,19 +1034,12 @@ async fn issue_393_a_lost_criterion_of_060_is_told() {
     server.stop().await;
 }
 
-/// Case C: the anchor is gone and a row came in above. The right count, an error, or an answer that is
-/// not exact.
+/// Case C: the anchor is gone and a row came in above. An error, or until then an answer that is not exact.
 #[tokio::test(flavor = "multi_thread")]
 async fn issue_393_a_dropped_anchor_of_060_is_not_told_as_exact() {
     let dir = tempfile::tempdir().unwrap();
     let (server, wb, mut ws, mut mcp) = from_060(dir.path(), "sales", &sales_060(50), include_str!("../../alephgrid-core/tests/fixtures/hidden060/C.sql")).await;
-    // While the task that works results out has its turn, and after it.
-    for _ in 0..20 {
-        let v = mcp.tool("read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": "B4:B4" })).await;
-        let shown = text_of(&v["rows"][0][0]);
-        assert!(v["exact"] != true || shown == "16" || shown.starts_with('#'), "B4 is told as exact with {shown:?}; right is 16: {v}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    told_only(&mut mcp, &wb, "B4", "#REF!").await;
     takes_changes(&mut ws, "sales", "amount", "20", "One").await;
     server.stop().await;
 }
