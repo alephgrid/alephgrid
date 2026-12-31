@@ -204,8 +204,20 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - A proposal made while cells it rests on still wait holds until their new results arrive. The review
   says how many cells waited when it was checked. (#292)
 - `read_range` and `preview_table` say `"exact": false` when a Table is sorted or filtered by formula
-  results that are out of date. `details.outdated` says why, and whether reading again helps. A Table
-  column whose formula reads a sheet cell that still waits is not marked yet (#321). (#292)
+  results that are out of date. `details.outdated` says why, and whether reading again helps. (#292)
+- An agent that reads rows of a Table is told when a formula column in them reads a sheet cell that still
+  waits for a new result. `preview_table`, `read_range`, `run_query`, `run_saved_query` and `run_analysis` say
+  `"exact": false`, and `details.outdated` says why; so do the pages, the receipt, the ledger entry and
+  `verify_result`, without the reason. Before, the answer gave the earlier values and called itself exact. A
+  read of columns that go by no waiting cell is answered as before. The reason names the cell, and says to
+  read again in a few seconds, and to stop when the rows are still marked after about a minute: a cell that
+  changes at every calculation may never settle. Rows of Tables do not wait for a change that is being saved;
+  the sheet cells of a `read_range` still do. A read can be marked although nothing it
+  shows waited, when the workbook changes during it. The reviewer of a change is told when rows in its evidence
+  go by results that still wait. Some earlier values are not marked yet, such as totals over such a Table
+  (#361): docs/MCP.md lists them. (#321)
+- `preview_table` no longer looks at every Table of the workbook to find those that the one it reads
+  looks up. This matters in workbooks with very many Tables. (#321)
 - An area read lists the cells that still wait for a new result, as the grid does (`cells.stale` in
   `area_read`). The picture of a workbook on the home screen leaves such a cell empty. A
   workbook that was closed while cells waited shows no picture until it is opened again. Before, both

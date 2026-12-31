@@ -353,3 +353,202 @@ fn names_of_let_and_lambda_are_no_tables() {
     }).unwrap();
     assert_eq!(shown(&t, s, 30, 2), "#NAME?");
 }
+
+/// What #321 rests on. A column that reads a waiting cell goes by its earlier result, which is what
+/// `_rf_links` holds, until the new one is stored. The rows themselves say nothing: only the cell
+/// is marked. Storing the result is a revision, so a read can tell that its rows were replaced.
+#[test]
+fn issue_321_rows_go_by_the_earlier_result_of_a_waiting_cell_until_it_is_stored() {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 1, "=MAX(sales[amount])"), (1, 1, "=B1+1")]);
+    calculate(&mut t);
+    t.wb.create_table_from_query("offers", "SELECT i AS id FROM range(1, 4) t(i)").unwrap();
+    t.wb.add_formula_column_as("offers", "price", "=[@id]+Report!$B$1", FormulaLanguage::Sheet).unwrap();
+    t.wb.add_formula_column_as("offers", "next", "=[@id]+Report!$B$2", FormulaLanguage::Sheet).unwrap();
+    let view = t.wb.open_view(spec("offers")).unwrap().view_id;
+    let prices = |t: &TempWb| {
+        let r = t.wb.reader().unwrap();
+        let block = r.fetch(view, 0, 10, 1, None).unwrap();
+        (block.rows.iter().map(|r| [r[0].as_f64().unwrap(), r[1].as_f64().unwrap()]).collect::<Vec<_>>(), block.stale)
+    };
+    assert_eq!(prices(&t), (vec![[97.0, 98.0], [98.0, 99.0], [99.0, 100.0]], None));
+
+    edit_record(&mut t, 0, "amount", "500");
+    let edited = t.wb.revision().unwrap();
+    assert_eq!(stale(&t, s), [(0, 1), (1, 1)], "the cell waits, and the one that reads it");
+    assert_eq!(prices(&t), (vec![[97.0, 98.0], [98.0, 99.0], [99.0, 100.0]], None), "the rows are the earlier ones");
+
+    calculate(&mut t);
+    assert!(stale(&t, s).is_empty());
+    assert_eq!(prices(&t), (vec![[501.0, 502.0], [502.0, 503.0], [503.0, 504.0]], None));
+    let stored = t.wb.revision().unwrap();
+    assert!(stored > edited, "storing it is a revision");
+    assert_eq!(t.wb.changed_tables(stored).unwrap(), [("offers".to_string(), false)]);
+}
+
+/// #321: whether rows that were just read go by a cell that waits, by the columns they show and
+/// what those follow, and whether the workbook moved meanwhile.
+#[test]
+fn issue_321_a_reader_tells_which_rows_go_by_a_waiting_cell() {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 1, "=MAX(sales[amount])"), (1, 1, "7"), (2, 1, "=B1+1")]);
+    calculate(&mut t);
+    t.wb.create_table_from_query("Offers", "SELECT i AS id FROM range(1, 4) t(i)").unwrap();
+    for (name, formula) in [("fixed", "=[@id]+Report!$B$2"), ("Price", "=[@id]+Report!$B$1"), ("next", "=[@id]+Report!$B$3"), ("twice", "=[@price]*2")] {
+        t.wb.add_formula_column_as("Offers", name, formula, FormulaLanguage::Sheet).unwrap();
+    }
+    t.wb.create_table_from_query("carts", "SELECT i AS id FROM range(1, 4) t(i)").unwrap();
+    t.wb.add_formula_column_as("carts", "pays", "=XLOOKUP([@id],Offers[id],Offers[Price])", FormulaLanguage::Sheet).unwrap();
+    t.wb.add_formula_column_as("carts", "flat", "=XLOOKUP([@id],Offers[id],Offers[fixed])", FormulaLanguage::Sheet).unwrap();
+    let r = t.wb.reader().unwrap();
+    let ask = |table: &str, columns: Option<&[&str]>, since: u64| r.cells_behind_rows(&[(table.into(), columns.map(|c| c.iter().map(|n| n.to_string()).collect()))], since).unwrap();
+    use crate::CellsBehind::*;
+
+    let rest = r.revision().unwrap();
+    assert_eq!((ask("Offers", None, rest), ask("carts", None, rest), ask("sales", None, rest)), (AtRest, AtRest, AtRest));
+
+    edit_record(&mut t, 0, "amount", "500");
+    let waits = r.revision().unwrap();
+    for (table, columns, want) in [
+        ("Offers", None, Waiting),
+        ("offers", Some(&["id", "price"][..]), Waiting),
+        ("Offers", Some(&["next"][..]), Waiting),
+        ("Offers", Some(&["twice"][..]), Waiting),
+        ("Offers", Some(&["id", "fixed"][..]), AtRest),
+        ("carts", Some(&["pays"][..]), Waiting),
+        ("carts", Some(&["flat"][..]), AtRest),
+        ("sales", None, AtRest),
+    ] {
+        assert_eq!(ask(table, columns, waits), want, "{table} {columns:?}");
+    }
+
+    // The change that stores the result takes the marks off the sheets first and commits later
+    // (#309). The file still says that the cell waits.
+    let slots = t.wb.waiting_tickets().into_iter().map(|(slot, _)| slot).collect();
+    t.wb.sheets().set_waiting(Default::default());
+    assert!(stale(&t, s).is_empty());
+    assert_eq!((ask("Offers", Some(&["price"]), waits), ask("Offers", Some(&["next"]), waits), ask("Offers", Some(&["fixed"]), waits)), (Waiting, Waiting, AtRest));
+    t.wb.sheets().set_waiting(slots);
+
+    // Rows read while the cell waited, and the result stored before anybody asked. Before the
+    // cell began to wait counts as well.
+    calculate(&mut t);
+    let done = r.revision().unwrap();
+    assert!(done > waits);
+    for since in [rest, waits] {
+        assert_eq!((ask("Offers", Some(&["price"]), since), ask("carts", Some(&["pays"]), since)), (Moved, Moved));
+        assert_eq!((ask("Offers", Some(&["id"]), since), ask("carts", Some(&["id"]), since), ask("sales", None, since)), (AtRest, AtRest, AtRest));
+    }
+    assert_eq!(ask("Offers", None, done), AtRest);
+}
+
+/// What asking costs in a workbook with many Tables and formulas (`--ignored --nocapture`).
+#[test]
+#[ignore = "prints times"]
+fn issue_321_what_asking_costs() {
+    let (mut t, s) = report();
+    let mut cells: Vec<(u32, u32, String)> = vec![(0, 1, "=MAX(sales[amount])".into()), (1, 1, "7".into())];
+    cells.extend((0..20_000u32).map(|i| (i, 3, format!("=$B$1+{i}"))));
+    set(&mut t, s, &cells.iter().map(|(r, c, v)| (*r, *c, v.as_str())).collect::<Vec<_>>());
+    calculate(&mut t);
+    t.wb.create_table_from_query("offers", "SELECT i AS id FROM range(1000000) t(i)").unwrap();
+    t.wb.add_formula_column_as("offers", "price", "=[@id]+Report!$B$1", FormulaLanguage::Sheet).unwrap();
+    t.wb.add_formula_column_as("offers", "fixed", "=[@id]+Report!$B$2", FormulaLanguage::Sheet).unwrap();
+    for i in 0..50 {
+        t.wb.create_table_from_query(&format!("t{i}"), "SELECT i AS id FROM range(10) t(i)").unwrap();
+        t.wb.add_formula_column_as(&format!("t{i}"), "x", "=[@id]*2", FormulaLanguage::Sheet).unwrap();
+    }
+    let r = t.wb.reader().unwrap();
+    let time = |what: &str, table: &str, columns: Option<Vec<String>>| {
+        let since = r.revision().unwrap();
+        let mut took = Vec::new();
+        let mut state = crate::CellsBehind::AtRest;
+        for _ in 0..5 {
+            let at = std::time::Instant::now();
+            state = r.cells_behind_rows(&[(table.into(), columns.clone())], since).unwrap();
+            took.push(at.elapsed().as_micros());
+        }
+        println!("{what}: {state:?}, microseconds {took:?}");
+    };
+    time("nothing waits, plain Table", "sales", None);
+    time("nothing waits, Table that reads cells", "offers", None);
+    edit_record(&mut t, 0, "amount", "500");
+    time("a cell waits, plain Table", "sales", None);
+    time("another cell waits", "offers", Some(vec!["fixed".into()]));
+    time("a cell it reads waits", "offers", None);
+    // One change, or each Table would go through all the others.
+    let m = crate::workbook::Mutation { id: None, op: "many", actor: None, summary: "Many Tables".into() };
+    let at = std::time::Instant::now();
+    t.wb.mutate(m, None, |wb| {
+        for i in 0..2_000 {
+            wb.conn.execute_batch(&format!("CREATE TABLE main.many{i} (_rf_id BIGINT, _rf_ord BIGINT, id BIGINT);"))?;
+        }
+        Ok(serde_json::Value::Null)
+    })
+    .unwrap();
+    println!("2,000 more Tables made in {:?}", at.elapsed());
+    time("many Tables, plain one", "sales", None);
+    time("many Tables, another cell waits", "offers", Some(vec!["fixed".into()]));
+    time("many Tables, a cell it reads waits", "offers", None);
+    let took = |f: &dyn Fn()| { let at = std::time::Instant::now(); f(); at.elapsed() };
+    println!("many Tables: tables_read_by {:?}, the graph of all {:?}, nothing_waits {:?}", took(&|| { r.tables_read_by("offers").unwrap(); }), took(&|| { r.db().graph().unwrap(); }), took(&|| { r.nothing_waits().unwrap(); }));
+}
+
+/// `offers` with a column over a cell that waits after a change of an amount, and one over a
+/// plain 7. Amount 0 becomes 500, and nothing is stored yet.
+fn offers_that_wait() -> TempWb {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 1, "=MAX(sales[amount])"), (1, 1, "7")]);
+    calculate(&mut t);
+    t.wb.create_table_from_query("offers", "SELECT i AS id FROM range(1, 4) t(i)").unwrap();
+    for (name, formula) in [("fixed", "=[@id]+Report!$B$2"), ("price", "=[@id]+Report!$B$1")] {
+        t.wb.add_formula_column_as("offers", name, formula, FormulaLanguage::Sheet).unwrap();
+    }
+    edit_record(&mut t, 0, "amount", "500");
+    t
+}
+
+/// Ask `r` about four reads in a thread of its own; `None` where no answer came within 5 seconds.
+/// The first that gets none keeps the later ones waiting.
+fn ask_elsewhere(r: Reader) -> Vec<(&'static str, Option<crate::CellsBehind>)> {
+    const ASKED: [(&str, &str); 4] = [("sales", "amount"), ("offers", "id"), ("offers", "fixed"), ("offers", "price")];
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let since = r.revision().unwrap();
+        for (table, column) in ASKED {
+            let _ = tell.send(r.cells_behind_rows(&[(table.into(), Some(vec![column.into()]))], since).unwrap());
+        }
+    });
+    ASKED.iter().map(|(_, column)| (*column, told.recv_timeout(std::time::Duration::from_secs(5)).ok())).collect()
+}
+
+/// Rows that read no cell are final, and the others are not known to be. Nobody waits to say so.
+fn answered_at_once(answers: &[(&str, Option<crate::CellsBehind>)]) {
+    use crate::CellsBehind::*;
+    assert_eq!(answers[..2], [("amount", Some(AtRest)), ("id", Some(AtRest))], "{answers:?}");
+    assert!(answers[2..].iter().all(|(_, a)| matches!(a, Some(Waiting | Moved))), "None is no answer in time: {answers:?}");
+}
+
+/// #321: the change that stores results has changed the sheets and has not committed. A reader
+/// that asks about rows is not kept waiting until it does.
+#[test]
+fn issue_321_asking_about_rows_does_not_wait_until_results_are_stored() {
+    let mut t = offers_that_wait();
+    let results = t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+    let r = t.wb.reader().unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    crate::faults::run_at("commit", move || tell.send(ask_elsewhere(r)).unwrap());
+    assert!(t.wb.store_results(results).unwrap().revision.is_some());
+    answered_at_once(&told.try_recv().expect("the change stopped before its commit"));
+}
+
+/// The writer holds the sheets themselves for as long as it calculates.
+#[test]
+fn issue_321_asking_about_rows_does_not_wait_for_the_sheets() {
+    let t = offers_that_wait();
+    let r = t.wb.reader().unwrap();
+    let sheets = t.wb.sheets();
+    let answers = ask_elsewhere(r);
+    drop(sheets);
+    answered_at_once(&answers);
+}

@@ -278,8 +278,8 @@ impl Reader {
     pub fn tables_read_by(&self, table: &str) -> Result<Vec<String>> {
         let db = self.db();
         let all = crate::storage::user_tables(&self.conn)?;
-        let reached = db.graph()?.reach(&table.to_lowercase());
-        Ok(all.into_iter().filter(|t| reached.contains(&t.to_lowercase())).collect())
+        let reached = db.formulas_reached([table.to_string()])?;
+        Ok(all.into_iter().filter(|t| reached.contains_key(&t.to_lowercase())).collect())
     }
 
     /// What changed `tables` after revision `after`, newest first (see [`Premise`]).
