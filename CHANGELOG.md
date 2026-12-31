@@ -312,7 +312,7 @@ These faults are known in this release. Each has an issue, and a fix is planned.
   that read them show old numbers with no mark. Show the sheet and the totals follow again. It then stays
   visible until the next version. (#393)
 - Some of these sheets cannot be shown: a formula over a Table on them also reads a single cell, or has
-  `#REF!` in it, and may be damaged. Such a sheet stays hidden and is not updated until the next version,
+  `#REF!` in it, even as text, and may be damaged. Such a sheet stays hidden and is not updated until the next version,
   which checks it and repairs what it can. Do not use numbers that come from it. (#393)
 - A sheet cannot be hidden yet if it has formulas over Tables, pivot tables over Tables or data tables that
   depend on them, or cells that such formulas or Table columns read. (#393)
@@ -321,6 +321,8 @@ These faults are known in this release. Each has an issue, and a fix is planned.
   Tables by hand. (#393)
 - An agent can read an earlier value as exact when a cell it reads waits behind a cell on a hidden sheet.
   (#395)
+- A change to a Table whose own sheet is hidden cannot be undone until the sheet is shown. Undo answers
+  "unknown sheet 0". (#435)
 
 #### Totals and calculation
 
