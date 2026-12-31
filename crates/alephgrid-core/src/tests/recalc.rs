@@ -87,6 +87,69 @@ fn an_old_result_stays_until_the_new_one_is_stored() {
     assert_eq!(t.wb.revision().unwrap(), before, "no input changed");
 }
 
+/// While results are stored their marks go before their values are in place. A reader in between
+/// waits for the change, and never gets the earlier value without its mark.
+#[test]
+fn a_mark_taken_away_inside_a_change_is_not_seen_before_the_change_ends() {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 0, "=MAX(sales[amount])"), (1, 0, "=A1*2")]);
+    calculate(&mut t);
+    edit_record(&mut t, 0, "amount", "500");
+    let reader = t.wb.reader().unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    let (go, may) = std::sync::mpsc::channel::<()>();
+    let job = std::thread::spawn(move || {
+        may.recv().unwrap();
+        let block = reader.sheets().fetch_from(s, 0, 2, 0, 1).unwrap();
+        let shown: Vec<String> = block.rows.iter().map(|r| r[0].as_ref().unwrap().0.clone()).collect();
+        tell.send((shown, block.stale)).unwrap();
+    });
+    let mut early = None;
+    let done = t.wb.mutating("test", None, |wb| -> anyhow::Result<()> {
+        wb.set_waiting(Default::default())?;
+        go.send(()).unwrap();
+        // Long enough for a reader that does not wait; one that does gets its answer below.
+        early = told.recv_timeout(std::time::Duration::from_secs(1)).ok();
+        anyhow::bail!("taken back")
+    });
+    assert!(done.is_err());
+    let seen = early.unwrap_or_else(|| told.recv_timeout(std::time::Duration::from_secs(20)).expect("the reader goes on when the change ends"));
+    job.join().unwrap();
+    assert_eq!(seen, (vec!["96".to_string(), "192".to_string()], vec![(0, 0), (1, 0)]), "the earlier values, and that they wait");
+}
+
+/// The same with the real order of things: someone reads again and again while results are stored.
+#[test]
+fn whoever_reads_while_results_are_stored_gets_a_mark_or_the_new_value() {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 0, "=MAX(sales[amount])"), (1, 0, "=A1*2")]);
+    calculate(&mut t);
+    let mut bad = Vec::new();
+    for value in 1000..1005 {
+        edit_record(&mut t, 0, "amount", &value.to_string());
+        let results = t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+        let reader = t.wb.reader().unwrap();
+        let (ready, begun) = std::sync::mpsc::channel();
+        let job = std::thread::spawn(move || {
+            let mut ready = Some(ready);
+            loop {
+                let block = reader.sheets().fetch_from(s, 0, 1, 0, 1).unwrap();
+                if block.stale.is_empty() {
+                    return block.rows[0][0].as_ref().unwrap().0.clone();
+                }
+                ready.take().map(|r| r.send(()));
+            }
+        });
+        begun.recv().unwrap();
+        t.wb.store_results(results).unwrap();
+        let shown = job.join().unwrap();
+        if shown != value.to_string() {
+            bad.push((value, shown));
+        }
+    }
+    assert!(bad.is_empty(), "{} of 5 reads got the earlier value without a mark: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+}
+
 #[test]
 fn sums_counts_and_averages_move_with_an_edit() {
     let (mut t, s) = report();
