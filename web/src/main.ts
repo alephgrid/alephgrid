@@ -462,7 +462,9 @@ function renderHome(): void {
     el("div", { class: "sidebar-foot" }, themeButton(),
       features().admin && home.me && (home.me.kind === "local" || home.me.instance_admin)
         ? el("button", { class: "btn btn-ghost btn-small", type: "button", onclick: () => adminDialog() }, "Administration") : null,
-      el("span", { class: "muted sidebar-version" }, `v${home.version} · data stays on this server`)),
+      // One line also for a long version such as 0.7.0-rc.1: the rest is cut, and the tip has it all.
+      el("span", { class: "muted sidebar-version", title: `v${home.version} · data stays on this server` },
+        `v${home.version} · data stays on this server`)),
   );
 
   const spaceName = (id?: string | null) => home.spaces.find((s) => s.id === id)?.name;
