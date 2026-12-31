@@ -31,10 +31,17 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   Undo of showing such a sheet is refused too, and the steps before it cannot be undone then. The next
   version calculates hidden sheets, and hiding will work for all of them.
   - **If a workbook already has such a hidden sheet, show it.** Its totals then follow their Tables again.
-    Until you do, they are old, and so is every cell that reads them. Nothing marks them.
-  - **If the sheet cannot be shown,** the message says that an earlier version damaged its formulas. Leave the
-    sheet as it is: the next version repairs what it can, and this one keeps what the repair needs. Do not
-    use numbers that come from that sheet. Before, showing some of these sheets ended in an internal error.
+    Until you do, they are old, and so is every cell that reads them. Nothing marks them. Once shown, the
+    sheet stays visible to everyone who can open the workbook until the next version, and Undo stops there.
+  - **Some of these sheets cannot be shown in this version, by any means.** The message says that an earlier
+    version may have damaged the formulas. This is so when a formula over a Table on the sheet also reads a
+    single cell, or has `#REF!` in it, even if you caused the `#REF!` yourself. Leave the sheet as it is: the
+    next version checks it and repairs what it can. Do not use numbers that come from it. If you need them
+    now, enter the formulas again on a visible sheet. Before, showing some of these sheets ended in an
+    internal error.
+  - **Do not type a formula that reads a hidden sheet, or a Table on one.** It can show a wrong number.
+  - **If you hid a sheet in 0.6.0 or earlier, moved cells and then showed it again,** check its formulas over
+    Tables by hand: the addresses in them can be those of other cells.
   - An imported `.xlsx` or `.ods` file can have a hidden sheet with formulas over a Table. The import now
     says so and names the sheet.
 - **A copy made while a change was running could be incomplete or empty** (#166). This could happen to a

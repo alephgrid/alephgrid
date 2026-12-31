@@ -397,3 +397,23 @@ fn a_healthy_workbook_with_a_hidden_sheet_is_left_alone() {
     work_out(&mut old.wb);
     assert_eq!(cell_text(&old.wb, OLD_REPORT, 6, 5).as_deref(), Some("13250"));
 }
+
+/// Another formula that reads the address says nothing of the cell that the hidden formula read: in C the
+/// text says `Report!B1`, and that cell is `B2` by now.
+#[test]
+fn a_formula_elsewhere_that_reads_the_same_address_does_not_let_a_damaged_sheet_be_shown() {
+    let mut t = from_060("C");
+    t.wb.set_sheet_cells(OLD_REPORT, &[sheet_input(12, 0, "=COUNTIFS(sales[region],B1)")]).unwrap();
+    work_out(&mut t.wb);
+    assert!(rows_of(&t.wb, "_rf_links").iter().any(|l| l.contains("Report")), "the new formula follows B1");
+    let (before, kept) = (stored(&t.wb), evidence(&t.wb));
+    let shown = t.wb.with_sheets(|s| s.unhide_sheet("Calc")).map_err(|e| format!("{e:#}"));
+    assert!(shown.is_err(), "shown, and the formulas are now {:?}", rows_of(&t.wb, "_rf_table_cells"));
+    let why = shown.unwrap_err();
+    assert!(why.contains("Calc") && why.contains("may have damaged") && why.contains("next version"), "{why}");
+    assert_eq!(evidence(&t.wb), kept);
+    assert!(stored(&t.wb) == before, "the refused request changed what is stored");
+    t.reopen();
+    assert_eq!(t.wb.sheets().hidden_sheets(), ["Calc"]);
+    assert_eq!(evidence(&t.wb), kept);
+}

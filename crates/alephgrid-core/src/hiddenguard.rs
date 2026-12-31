@@ -26,11 +26,34 @@ fn names(formula: &str, sheet: &str) -> bool {
     })
 }
 
+/// Whether a formula has lost a cell. The same letters in a text or in the name of a sheet are none.
+fn lost_reference(formula: &str) -> bool {
+    let mut quote = None;
+    formula.char_indices().any(|(at, c)| {
+        match quote {
+            // A doubled quote closes and opens again.
+            Some(q) if q == c => quote = None,
+            None if c == '"' || c == '\'' => quote = Some(c),
+            _ => {}
+        }
+        quote.is_none() && formula[at..].starts_with("#REF!")
+    })
+}
+
 impl Workbook {
     /// Refuse a change that hid or showed a sheet that has to stay as it is. `before` are the sheets by
     /// id, with whether each was hidden. Goes by what is stored, before anything follows the change.
     pub(crate) fn check_hidden_sheets(&self, before: &[(u32, bool)]) -> Result<()> {
         let now = self.sheets().hidden_by_id();
+        // The step being undone or redone, in words.
+        let step = match self.is_flipping() {
+            Some(step) => Some(if self.conn.query_row("SELECT done FROM _rf_steps WHERE step = ?", [step as i64], |r| r.get(0))? {
+                ("undone", "The steps before it cannot be undone either")
+            } else {
+                ("redone", "The steps after it cannot be redone either")
+            }),
+            None => None,
+        };
         for (index, (id, hidden)) in now.iter().enumerate() {
             if !before.iter().any(|(was, state)| was == id && state != hidden) {
                 continue;
@@ -39,11 +62,15 @@ impl Workbook {
             let name = self.sheets().every_sheet().into_iter().nth(index as usize).map(|(_, name)| name).unwrap_or_default();
             if !hidden {
                 if self.is_damaged(index)? {
-                    bail!("the sheet {name:?} cannot be shown in this version: it holds formulas that an earlier version damaged when the sheet was hidden. They will be put right in the next version. Until then the sheet stays hidden and its numbers are not updated");
+let why = "formulas that an earlier version may have damaged when the sheet was hidden. The next version checks them and puts right what it can. Until then the sheet stays hidden and its numbers are not updated";
+                    if let Some((done, beside)) = &step {
+                        bail!("this step cannot be {done} in this version because it would show the sheet {name:?}, which holds {why}. {beside}");
+                    }
+                    bail!("the sheet {name:?} cannot be shown in this version: it holds {why}");
                 }
             } else if let Some(why) = self.needs_to_be_shown(index, *id, &name)? {
-                if self.is_flipping().is_some() {
-                    bail!("this step cannot be undone in this version because it would hide a sheet that holds formulas over Tables, or cells that they read: on {name:?}, {why}. The steps before it cannot be undone either. The next version will be able to do this");
+                if let Some((done, beside)) = &step {
+                    bail!("this step cannot be {done} in this version because it would hide a sheet that holds formulas over Tables, or cells that they read: on {name:?}, {why}. {beside}. The next version will be able to do this");
                 }
                 bail!("the sheet {name:?} cannot be hidden in this version: {why}. A formula over a Table does not follow the Table while a sheet it needs is hidden. The next version will be able to hide such a sheet");
             }
@@ -81,19 +108,19 @@ impl Workbook {
         Ok(None)
     }
 
-    /// Whether a formula over a Table on the sheet lost a cell when an earlier version hid it, or reads one
-    /// by an address that nothing has followed since. Showing it would give it new anchors by that.
+    /// Whether showing the sheet could write over what a repair needs. It has no results while it is hidden,
+    /// and nothing tells whether the single cells that its formulas over Tables read were followed: an
+    /// anchor belongs to a cell, not to the formula, and another formula can have made it. So one that reads
+    /// a cell is enough, also when it is whole. Ranges are followed for each formula by itself.
     fn is_damaged(&self, index: u32) -> Result<bool> {
         let slots: BTreeSet<u32> = self.sheets().slots_on(index).into_iter().map(|(_, slot)| slot).collect();
         if slots.is_empty() {
             return Ok(false);
         }
-        let links = storage::links(&self.conn)?;
         let trackers = self.sheets().trackers(&slots.iter().copied().collect::<Vec<_>>());
         Ok(storage::table_cells(&self.conn)?.iter().filter(|c| slots.contains(&c.slot)).any(|c| {
-            let unread = |r: &Reference| matches!(r, Reference::Cell { cell, .. } if !links.iter().any(|l| l.cell.same(cell)));
             let ranges = tracker(&c.formula).is_some() && trackers.get(&c.slot).and_then(|t| tracked(&c.formula, t)).is_none();
-            c.formula.contains("#REF!") || ranges || references(&c.formula).map_or(true, |refs| refs.iter().any(unread))
+            lost_reference(&c.formula) || ranges || references(&c.formula).map_or(true, |refs| refs.iter().any(|r| matches!(r, Reference::Cell { .. })))
         }))
     }
 
@@ -204,5 +231,31 @@ mod tests {
         t.wb.with_sheets(|s| s.hide_sheet(CALC)).unwrap();
         t.wb.with_sheets(|s| s.unhide_sheet("Calc")).unwrap();
         assert_eq!(cell_text(&t.wb, CALC, 3, 1).as_deref(), Some("30"));
+    }
+
+    /// Somebody else typed the formula, so the redo is still there.
+    #[test]
+    fn a_refused_redo_says_so() {
+        let mut t = book();
+        let set = |wb: &mut crate::Workbook, sheet, cell| wb.set_sheet_cells(sheet, &[cell]).unwrap();
+        t.wb.acting_as("ann", |wb| wb.with_sheets(|s| s.hide_sheet(CALC))).unwrap();
+        t.wb.acting_as("ann", |wb| wb.undo_sheet_step(false)).unwrap();
+        t.wb.acting_as("bob", |wb| { set(wb, REPORT, sheet_input(0, 0, "=SUM(sales[amount])*Calc!A1")); Ok(()) }).unwrap();
+        let why = format!("{:#}", t.wb.acting_as("ann", |wb| wb.undo_sheet_step(true)).unwrap_err());
+        assert!(why.contains("cannot be redone in this version") && !why.contains("undone"), "{why}");
+        assert!(t.wb.sheets().hidden_sheets().is_empty());
+    }
+
+    #[test]
+    fn only_a_reference_that_is_lost_counts_as_one() {
+        for (formula, lost) in [
+            ("SUM(s[a])*#REF!", true),
+            ("COUNTIFS(s[a],\"#REF!\")", false),
+            ("COUNTIFS(s[a],\"a\"\"#REF!\")&\"\"", false),
+            ("COUNTIFS(s[a],\"x\")*#REF!", true),
+            ("SUM('it''s #REF!'!A1:A3)", false),
+        ] {
+            assert_eq!(super::lost_reference(formula), lost, "{formula}");
+        }
     }
 }
