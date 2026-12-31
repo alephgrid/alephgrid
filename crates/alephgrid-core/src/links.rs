@@ -391,8 +391,9 @@ impl Workbook {
         let readers = self.db().table_readers()?;
         let at: HashMap<u32, &CellRef> = placed.iter().map(|p| (p.slot, &p.cell)).collect();
         let mut reads: HashMap<u32, Reads> = cells.iter().filter(|c| in_use.contains(&c.slot)).map(|c| (c.slot, places.reads(&c.formula, at.get(&c.slot).copied()))).collect();
+        let held_back = self.unmended.clone().unwrap_or_default();
         let (mut circle, partly) = self.check_cross_cycles(&cells, &reads, &placed, &in_use, &readers)?;
-        waiting.retain(|slot, _| !circle.contains(slot));
+        waiting.retain(|slot, _| !circle.contains(slot) && !held_back.contains(slot));
         let from_rows = self.asked_from_rows(&placed)?;
         self.forget_kept(from_rows.iter().filter_map(|slot| reads.get(slot)), &readers);
         let mut carried = self.carry_over(places)?;
@@ -416,11 +417,34 @@ impl Workbook {
         let mut rewritten = delta.slots;
         let mut wrote = !rewritten.is_empty();
         let rounds = in_use.len() + 2;
+        // A circle too far behind hidden sheets to be found: what goes on changing shows `#CIRC!`. Then each
+        // is worked out by itself, with the others as they are. One that this reaches again feeds itself and
+        // stays in the circle; another only read it, and has a value of its own.
+        let mut marked: std::collections::VecDeque<u32> = Default::default();
+        if partly {
+            let known: Vec<u32> = cells.iter().filter(|c| is_circle(c) && in_use.contains(&c.slot) && !circle.contains(&c.slot)).map(|c| c.slot).collect();
+            // Those that take long are worked out after the change, like others.
+            if !self.put_off(known.iter().filter_map(|slot| reads.get(slot)), false)? {
+                circle.extend(&known);
+                marked.extend(known);
+            }
+        }
+        let mut tried: BTreeSet<u32> = marked.iter().copied().collect();
+        let mut trying: Option<u32> = None;
+        // Rounds since all was at rest.
+        let mut unrest = 0;
         for round in 0.. {
             for c in cells.iter().filter(|c| rewritten.contains(&c.slot) && in_use.contains(&c.slot)) {
                 reads.insert(c.slot, places.reads(&c.formula, at.get(&c.slot).copied()));
             }
-            let stale: Vec<usize> = cells.iter().enumerate().filter(|(_, c)| in_use.contains(&c.slot) && !circle.contains(&c.slot) && {
+            let reached = |r: &Reads| r.tables.iter().any(|t| dirty.contains(t)) || r.cells.iter().any(|r| changed_cells.iter().any(|x| x.same(r)));
+            let itself = trying.filter(|slot| !rewritten.contains(slot) && reads.get(slot).is_some_and(reached));
+            if let Some(slot) = itself {
+                circle.insert(slot);
+                waiting.remove(&slot);
+                trying = None;
+            }
+            let stale: Vec<usize> = cells.iter().enumerate().filter(|(_, c)| in_use.contains(&c.slot) && !circle.contains(&c.slot) && !held_back.contains(&c.slot) && {
                 let r = &reads[&c.slot];
                 c.value.is_none()
                     || rewritten.contains(&c.slot)
@@ -476,26 +500,47 @@ impl Workbook {
                     }
                 }
             }
+            if let Some(slot) = itself {
+                writes.push((slot, CellValue::Error(CIRCLE.into())));
+                inputs.push((slot, Inputs::default()));
+            }
             storage::set_table_cell_values(&self.conn, &writes)?;
             for (slot, value) in &writes {
                 if let Some(c) = index.get(slot).and_then(|i| cells.get_mut(*i)) {
                     c.value = Some(value.clone());
                 }
             }
-            if writes.is_empty() {
-                break;
+            unrest += 1;
+            // Results stored after a change that keep making others wait, too, are in such a circle.
+            let chased = partly && writes.is_empty() && self.chained > in_use.len() + 2 && !waiting.is_empty();
+            if chased {
+                writes = waiting.keys().filter(|slot| in_use.contains(slot)).map(|slot| (*slot, CellValue::Error(CIRCLE.into()))).collect();
+                waiting.clear();
             }
-            if round + 1 >= rounds && partly {
-                // What still changes is in a circle that was too far behind hidden sheets to be found. An
-                // earlier version took it, so it stands against no change, and shows as one.
-                let error = CellValue::Error(CIRCLE.into());
-                writes.iter_mut().for_each(|(_, v)| *v = error.clone());
+            if writes.is_empty() {
+                let Some(slot) = marked.pop_front() else { break };
+                circle.remove(&slot);
+                trying = Some(slot);
+                (dirty, changed_cells, rewritten, unrest) = (BTreeSet::new(), Vec::new(), BTreeSet::from([slot]), 0);
+                continue;
+            }
+            if chased || unrest >= rounds && partly {
+                // An earlier version took the circle, so it stands against no change.
+                writes.iter_mut().for_each(|(_, v)| *v = CellValue::Error(CIRCLE.into()));
                 storage::set_table_cell_values(&self.conn, &writes)?;
-                cells.iter_mut().filter(|c| writes.iter().any(|(slot, _)| *slot == c.slot)).for_each(|c| c.value = Some(error.clone()));
-                circle.extend(writes.iter().map(|(slot, _)| *slot));
+                for (slot, value) in &writes {
+                    if let Some(c) = index.get(slot).and_then(|i| cells.get_mut(*i)) {
+                        c.value = Some(value.clone());
+                    }
+                    circle.insert(*slot);
+                    if !chased && tried.insert(*slot) {
+                        marked.push_back(*slot);
+                    }
+                }
                 waiting.retain(|slot, _| !circle.contains(slot));
                 inputs = writes.iter().map(|(slot, _)| (*slot, Inputs::default())).collect();
-            } else if round + 1 >= rounds {
+                (trying, unrest) = (None, 0);
+            } else if unrest >= rounds {
                 bail!("the values of sheet cells and the tables they read kept changing; check for a circular reference through INDIRECT or OFFSET");
             }
             self.sheets().set_refusals(refusals(&cells));
@@ -527,7 +572,7 @@ impl Workbook {
         if !self.doubted.is_empty() {
             waiting.extend(cells.iter().filter(|c| !circle.contains(&c.slot) && reads.get(&c.slot).is_some_and(|r| self.doubts(r))).map(|c| (c.slot, self.txn_revision)));
         }
-        waiting.extend(self.unsaved.iter().filter(|slot| in_use.contains(slot)).map(|slot| (*slot, self.txn_revision)));
+        waiting.extend(self.unsaved.iter().filter(|slot| in_use.contains(slot) && !held_back.contains(slot)).map(|slot| (*slot, self.txn_revision)));
         // This change worked out results that a calculation by hand waits for. They are read once
         // more: what reads them is worked out as they are stored, not within an edit.
         if !self.asked.is_empty() && self.sheets().calculation().options.manual {
@@ -572,7 +617,8 @@ impl Workbook {
     /// its slots are given back.
     fn check_cross_cycles(&self, cells: &[storage::TableCell], slot_reads: &HashMap<u32, Reads>, placed: &[SlotCell], in_use: &BTreeSet<u32>, readers: &HashMap<String, Vec<String>>) -> Result<(BTreeSet<u32>, bool)> {
         let Fed { edges, partly } = self.slots_fed(slot_reads, placed, in_use, readers)?;
-        let known: BTreeSet<u32> = cells.iter().filter(|c| is_circle(c)).map(|c| c.slot).collect();
+        // Those of a failed check too: the circle can be an old one that is not marked yet.
+        let known: BTreeSet<u32> = cells.iter().filter(|c| is_circle(c)).map(|c| c.slot).chain(self.unmended.iter().flatten().copied()).collect();
         let mut out = BTreeSet::new();
         for circle in crate::mend::circles(&edges) {
             if circle.is_subset(&known) {

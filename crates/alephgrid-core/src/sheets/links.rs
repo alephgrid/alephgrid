@@ -223,8 +223,40 @@ pub(crate) fn mentions_link_sheet(formula: &str) -> bool {
 
 /// Cells visited at most while looking for what a sheet cell depends on.
 pub(crate) const MAX_PRECEDENT_CELLS: usize = 200_000;
-/// Cells looked at in ranges for it, most of them plain values.
+/// Different cells looked at in ranges for it, most of them plain values.
 const MAX_PASSED_CELLS: usize = 1_000_000;
+
+/// The first and the last of rows or columns.
+type Stretch = (i32, i32);
+
+/// The rows of each column of a sheet that ranges covered so far, as stretches (last row by first), or the
+/// other way round the columns of each row.
+#[derive(Default)]
+struct Covered(HashMap<(u32, i32), std::collections::BTreeMap<i32, i32>>);
+
+impl Covered {
+    /// Cover rows `from` to `to` of a column. Gives the stretches that were not covered before.
+    fn add(&mut self, sheet: u32, column: i32, from: i32, to: i32) -> Vec<Stretch> {
+        let rows = self.0.entry((sheet, column)).or_default();
+        let (mut first, mut last, mut next, mut new) = (from, to, from, Vec::new());
+        // Those that touch it become one with it, so each is gone through once.
+        let start = rows.range(..from).next_back().filter(|(_, end)| **end + 1 >= from).map_or(from, |(start, _)| *start);
+        let touched: Vec<(i32, i32)> = rows.range(start..=to.saturating_add(1)).map(|(a, b)| (*a, *b)).collect();
+        for (a, b) in touched {
+            rows.remove(&a);
+            if a > next {
+                new.push((next, (a - 1).min(to)));
+            }
+            next = next.max(b + 1);
+            (first, last) = (first.min(a), last.max(b));
+        }
+        if next <= to {
+            new.push((next, to));
+        }
+        rows.insert(first, last);
+        new
+    }
+}
 
 /// See [`Sheets::slots_feeding`].
 #[derive(Debug, Clone, Default)]
@@ -579,11 +611,17 @@ impl Sheets {
             queues[0].push_back((u32::MAX, 0, 0));
         }
         let mut names_done: HashSet<(String, Option<u32>)> = HashSet::new();
-        let mut ranges_done: HashSet<(u32, i32, i32, i32, i32)> = HashSet::new();
-        // Formulas visited and cells passed over in ranges, by queue.
+        // Ranges that overlap, like those of a rolling average, read the same cells, which count once: in tall
+        // ranges, and once more in wide ones. So a range costs its shorter side and the cells new in it.
+        let (mut tall, mut wide) = (Covered::default(), Covered::default());
+        // Formulas visited and different cells passed over in ranges, by queue.
         let (mut visited, mut passed) = ([0usize; 2], [0usize; 2]);
+        let over = |visited: &[usize; 2], passed: &[usize; 2], i: usize| visited[i] > MAX_PRECEDENT_CELLS || passed[i] > MAX_PASSED_CELLS;
         loop {
             let behind = usize::from(queues[0].is_empty());
+            if over(&visited, &passed, behind) {
+                break;
+            }
             let Some((s, r, c)) = queues[behind].pop_front() else { break };
             if !seen.insert((s, r, c)) {
                 continue;
@@ -601,13 +639,6 @@ impl Sheets {
                 Some(Cell::SpillCell { a, .. }) => queues[behind].push_back((s, a.0, a.1)),
                 _ => {}
             }
-            if visited[behind] > MAX_PRECEDENT_CELLS || passed[behind] > MAX_PASSED_CELLS {
-                if behind == 0 {
-                    out.refused = Some(format!("more than {MAX_PRECEDENT_CELLS} sheet cells feed this table formula; Alephgrid cannot check it for circular references"));
-                }
-                out.partly = true;
-                return out;
-            }
             while let Some((on, text)) = texts.pop() {
                 for t in tokens(&text) {
                     match t {
@@ -623,12 +654,25 @@ impl Sheets {
                             let dim = *dims.entry(t).or_insert_with(|| { let d = ws.dimension(); (d.min_row, d.max_row, d.min_column, d.max_column) });
                             let (r1, r2) = (left.row.min(right.row).max(dim.0), left.row.max(right.row).min(dim.1));
                             let (c1, c2) = (left.column.min(right.column).max(dim.2), left.column.max(right.column).min(dim.3));
-                            if !ranges_done.insert((t, r1, r2, c1, c2)) {
+                            if r1 > r2 || c1 > c2 {
                                 continue;
                             }
                             let to = behind.max(usize::from(is_hidden(t)));
-                            for row in r1..=r2 {
-                                for (col, cell) in ws.sheet_data.cells_in_row_between(row, c1, c2) {
+                            let mut parts: Vec<(i32, i32, Vec<Stretch>)> = Vec::new();
+                            if r2 - r1 >= c2 - c1 {
+                                // Neighbouring columns with the same new rows are read together.
+                                for column in c1..=c2 {
+                                    let new = tall.add(t, column, r1, r2);
+                                    match parts.last_mut() {
+                                        Some((_, last, rows)) if *rows == new => *last = column,
+                                        _ => parts.push((column, column, new)),
+                                    }
+                                }
+                            } else {
+                                (r1..=r2).for_each(|row| parts.extend(wide.add(t, row, c1, c2).into_iter().map(|(first, last)| (first, last, vec![(row, row)]))));
+                            }
+                            for (first, last, row) in parts.iter().flat_map(|(a, b, rows)| rows.iter().flat_map(move |(from, until)| (*from..=*until).map(move |row| (*a, *b, row)))) {
+                                for (col, cell) in ws.sheet_data.cells_in_row_between(row, first, last) {
                                     passed[to] += 1;
                                     // Nothing feeds a plain value.
                                     if matches!(*cell, Cell::CellFormula { .. } | Cell::ArrayFormula { .. } | Cell::SpillCell { .. }) {
@@ -656,6 +700,56 @@ impl Sheets {
                 }
             }
         }
+        if over(&visited, &passed, 0) {
+            out.refused = Some(format!("more than {MAX_PRECEDENT_CELLS} sheet cells feed this table formula; Alephgrid cannot check it for circular references"));
+        }
+        out.partly = over(&visited, &passed, 0) || over(&visited, &passed, 1);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Covered, Feeding};
+    use crate::table_formula::CellRef;
+    use crate::tests::{sheet_input, TempWb};
+
+    /// What feeds the last formula on a sheet with `ones` cells of 1, in rows and columns, and these formulas.
+    fn feeds(ones: (u32, u32), formulas: &[(u32, u32, String)]) -> Feeding {
+        let mut t = TempWb::new();
+        let sheet = t.wb.with_sheets(|s| Ok(s.create("Data")?.index)).unwrap();
+        let ones: Vec<_> = (0..ones.0).flat_map(|r| (0..ones.1).map(move |c| sheet_input(r, c, "1"))).collect();
+        t.wb.set_sheet_cells(sheet, &ones).unwrap();
+        t.wb.set_sheet_cells(sheet, &formulas.iter().map(|(r, c, f)| sheet_input(*r, *c, f)).collect::<Vec<_>>()).unwrap();
+        let (row, column, _) = formulas.last().unwrap();
+        let cell = CellRef { sheet: "Data".into(), row: row + 1, column: column + 1 };
+        let sheets = t.wb.sheets();
+        sheets.slots_feeding(&[cell], &[])
+    }
+
+    #[test]
+    fn wide_ranges_that_overlap_count_each_cell_once() {
+        // 1,100 averages of 1,000 columns each, over the same row.
+        let name = |c: u32| ironcalc::base::expressions::utils::number_to_column(c as i32).unwrap();
+        let sums: Vec<_> = (1..=1100).map(|c| (1, c - 1, if c == 1 { "=A1".into() } else { format!("={}2+AVERAGE({}1:{}1)", name(c - 1), name(c), name(c + 999)) })).collect();
+        let found = feeds((1, 2100), &sums);
+        assert!(found.refused.is_none() && !found.partly);
+    }
+
+    #[test]
+    fn rows_of_a_column_are_new_once() {
+        let mut c = Covered::default();
+        assert_eq!(c.add(1, 1, 5, 10), [(5, 10)]);
+        assert_eq!(c.add(1, 1, 6, 9), []);
+        assert_eq!(c.add(1, 1, 6, 11), [(11, 11)]);
+        assert_eq!(c.add(1, 1, 20, 30), [(20, 30)]);
+        assert_eq!(c.add(1, 1, 1, 40), [(1, 4), (12, 19), (31, 40)]);
+        assert_eq!(c.add(1, 1, 1, 40), []);
+        assert_eq!(c.add(1, 2, 3, 3), [(3, 3)], "another column");
+        // A rolling window leaves one stretch behind, so the next one costs no more.
+        for row in 100..5000 {
+            assert_eq!(c.add(2, 1, row, row + 30).iter().map(|(a, b)| b - a + 1).sum::<i32>(), if row == 100 { 31 } else { 1 });
+        }
+        assert_eq!(c.0[&(2, 1)].len(), 1);
     }
 }

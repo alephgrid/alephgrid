@@ -145,8 +145,18 @@ impl Steps {
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
             let (op, flips, parts, sheets): (String, String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-            let flips: Vec<u64> = serde_json::from_str::<Vec<u64>>(&flips)?.into_iter().filter(|at| *at <= until).collect();
-            let foot: serde_json::Value = serde_json::from_str(&sheets)?;
+            // A step that cannot be read may have entered any formula.
+            let Ok(flips) = serde_json::from_str::<Vec<u64>>(&flips) else {
+                out.entered.push((u64::MAX, None));
+                continue;
+            };
+            let flips: Vec<u64> = flips.into_iter().filter(|at| *at <= until).collect();
+            let Ok(foot) = serde_json::from_str::<serde_json::Value>(&sheets) else {
+                out.entered.extend(flips.last().map(|at| (*at, None)));
+                continue;
+            };
+            // Without its parts it is not known which cells moved, so any may have.
+            let parts: Vec<serde_json::Value> = serde_json::from_str(&parts).unwrap_or_default();
             let of = |what: &str| foot[what].as_array().into_iter().flatten().filter_map(|v| v.as_u64()).map(|v| v as u32).collect::<Vec<_>>();
             if op == "sheet_hide" || op == "sheet_unhide" {
                 for sheet in of("settings") {
@@ -155,7 +165,6 @@ impl Steps {
             }
             let moved = of("moved");
             if !moved.is_empty() {
-                let parts: Vec<serde_json::Value> = serde_json::from_str(&parts)?;
                 let made: Vec<&serde_json::Value> = parts.iter().filter(|p| p["part"] == "labels").flat_map(|p| p["moves"].as_array().into_iter().flatten()).collect();
                 for sheet in moved {
                     let here: Option<Vec<(bool, u32)>> = made.iter().filter(|m| m["sheet"] == sheet || m["sheet"].is_null()).map(|m| {
@@ -169,7 +178,7 @@ impl Steps {
             }
             if foot["formulas"] == true {
                 if let Some(at) = flips.last().filter(|_| flips.len() % 2 == 1) {
-                    let cells = r.get::<_, Option<Vec<u8>>>(4)?.map(|c| crate::steps::unpack(&c)).transpose()?;
+                    let cells = r.get::<_, Option<Vec<u8>>>(4)?.and_then(|c| crate::steps::unpack(&c).ok());
                     let wrote = |d: &ironcalc::base::StepDiffs| d.cells().into_iter().filter(|(_, content)| *content).map(|(c, _)| (c.sheet, c.row, c.column)).collect::<Vec<_>>();
                     out.entered.push((*at, cells.map(|c| c.iter().flat_map(wrote).collect())));
                 }
@@ -359,6 +368,23 @@ impl Workbook {
         done.map(|_| ())
     }
 
+    /// Try a check that failed once more, before a change that would go by what it did not see. When it fails
+    /// again, the slots it is about stay as they are, marked for as long as the workbook is open.
+    pub(crate) fn mend_again(&mut self) {
+        // These are for the change that comes.
+        let (label, stop, chained, passes) = (self.step_label.take(), self.stop.take(), self.chained, self.passes);
+        match self.mend_hidden() {
+            Ok(()) => {
+                self.unmended = None;
+                self.unsaved.clear();
+                self.load_waiting();
+                self.doubt_shown_rows(true);
+            }
+            Err(e) => eprintln!("alephgrid-core: could not check the formulas on hidden sheets: {e:#}"),
+        }
+        (self.step_label, self.stop, self.chained, self.passes) = (label, stop, chained, passes);
+    }
+
     /// The same for contents that came in place of others (`versions.rs`), as they were at the revision
     /// `until`, before anything is worked out from them. `old` says that a version up to 0.6.0 can have written them.
     pub(crate) fn mend_contents(&mut self, old: bool, until: u64) -> Result<()> {
@@ -385,7 +411,7 @@ impl Workbook {
 
     /// The formulas with results from addresses that were out of date when their sheet was shown again, by
     /// slot, as they are without those.
-    fn shown_too_late(&self, until: u64) -> Result<BTreeMap<u32, String>> {
+    pub(crate) fn shown_too_late(&self, until: u64) -> Result<BTreeMap<u32, String>> {
         let steps = Steps::of(&self.conn, until)?;
         let mut out = BTreeMap::new();
         if steps.hidden.is_empty() || steps.moves.is_empty() {

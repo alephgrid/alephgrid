@@ -361,6 +361,9 @@ impl Workbook {
         let (mut new, mut needs) = (Vec::new(), BTreeSet::new());
         for (slot, value) in values {
             left.remove(&slot);
+            if self.unmended.as_ref().is_some_and(|held| held.contains(&slot)) {
+                continue;
+            }
             if had.get(&slot) != Some(&&value) {
                 needs.insert(slot);
                 new.push((slot, value));
@@ -422,7 +425,7 @@ impl Workbook {
             eprintln!("alephgrid-core: could not tell which formulas have no result: {e:#}");
             BTreeSet::new()
         });
-        if noted.as_ref().is_some_and(BTreeSet::is_empty) && lost.is_empty() {
+        if mended && noted.as_ref().is_some_and(BTreeSet::is_empty) && lost.is_empty() {
             return;
         }
         self.doubted = match &noted {
@@ -434,7 +437,15 @@ impl Workbook {
             eprintln!("alephgrid-core: could not tell which formulas read rows that were still shown, so all count: {e:#}");
             self.sheets().slot_cells().into_iter().map(|p| p.slot).collect()
         });
+        let without = lost.clone();
         doubted.extend(lost);
+        if !mended {
+            // A number from an address that was out of date as well.
+            let late = self.shown_too_late(u64::MAX).unwrap_or_default();
+            let held: BTreeSet<u32> = without.into_iter().chain(late.into_keys()).collect();
+            doubted.extend(&held);
+            self.unmended = Some(held);
+        }
         let marked = if mended { self.mark_doubted(&doubted) } else { Err(anyhow!("the formulas on hidden sheets were not checked")) };
         match marked {
             Ok(()) => self.doubted.clear(),
@@ -557,7 +568,8 @@ impl Workbook {
     }
 
     fn set_shown_rows(&mut self, tables: BTreeSet<String>) -> Result<()> {
-        if self.shown_rows.as_ref() != Some(&tables) {
+        // The note would say that this version saw to everything.
+        if self.unmended.is_none() && self.shown_rows.as_ref() != Some(&tables) {
             let note = ShownRows { at: storage::revision(&self.conn)?, tables: tables.clone() };
             storage::meta_set(&self.conn, SHOWN_ROWS, &serde_json::to_string(&note)?)?;
             self.shown_rows = Some(tables);
@@ -587,7 +599,9 @@ impl Workbook {
     /// A change was committed: it wrote the marks that could not be written before.
     pub(crate) fn doubts_settled(&mut self) {
         self.doubted.clear();
-        if !std::mem::take(&mut self.unsaved).is_empty() {
+        // What the check did not see is still marked in memory only.
+        let held = self.unmended.clone().unwrap_or_default();
+        if std::mem::replace(&mut self.unsaved, held) != self.unsaved {
             self.show_waiting(self.waiting.clone());
         }
     }

@@ -279,8 +279,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     hidden sheet again. The formulas on it can read the wrong cell since then, and they look like any other
     formula. This version corrects to `#REF!` what the undo steps still show. It cannot do so when the hiding
     or the move is no longer among the last 200 steps, when a version was restored since, or when the steps
-    leave open whether the formula was entered again after the move. **Check by hand:** on every sheet that
-    was once hidden, open each formula over a Table that also reads single cells, such as
+    leave open whether the formula was entered again after the move. It also cannot do so when the sheet came
+    hidden in a file you imported, because no step says that it was hidden. A copy of such a formula has the
+    same fault, also on a sheet that was never hidden: a cell you copied, or a sheet you duplicated.
+    **Check by hand:** on every sheet that was once hidden or came hidden in a file, and in cells and sheets
+    copied from one, open each formula over a Table that also reads single cells, such as
     `=COUNTIFS(sales[region],Report!B1)`, and see that each address is the cell you mean. If one is not,
     enter it again.
   - A circle of formulas that went through a hidden sheet was accepted before. Now its cell shows `#CIRC!`

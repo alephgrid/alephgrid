@@ -123,6 +123,9 @@ pub struct Workbook {
     /// Cells that must wait although the file could not be told so (see
     /// [`Workbook::doubt_shown_rows`]). They are shown as out of date.
     pub(crate) unsaved: std::collections::BTreeSet<u32>,
+    /// The check of what an earlier version left ([`crate::mend`]) failed. It is tried again before each
+    /// change; until then these slots are not worked out, and nothing notes that the file was checked.
+    pub(crate) unmended: Option<std::collections::BTreeSet<u32>>,
     report: OpenReport,
     /// Who changes made without an explicit [`Mutation`] (imports, refreshes) are recorded as.
     pub(crate) actor: Option<String>,
@@ -160,7 +163,7 @@ pub struct Workbook {
     /// What the history says of the change in progress, when it knows better than the caller.
     pub(crate) txn_summary: Option<String>,
     /// While an import that can be stopped runs (see [`Workbook::stoppable`]).
-    stop: Option<Arc<import::ImportStop>>,
+    pub(crate) stop: Option<Arc<import::ImportStop>>,
     /// What people call the file being read (see [`Workbook::reading_as`]).
     file_name: Option<String>,
 }
@@ -279,7 +282,7 @@ impl Workbook {
         conn.set_query_progress_tracking(true)?;
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
         let sheets = stored_sheets(&conn)?;
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, from_rows: None, slots_written: false, synced: None, typing: false, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, storing: false, asked: Default::default(), passes: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None, file_name: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, from_rows: None, slots_written: false, synced: None, typing: false, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, storing: false, asked: Default::default(), passes: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), unmended: None, report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None, file_name: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -496,6 +499,10 @@ impl Workbook {
         if self.txn_depth > 0 {
             bail!("a change is already in progress on this connection");
         }
+        if self.unmended.is_some() && m.op != crate::recalc::MARK {
+            self.mend_again();
+        }
+        let unmended = (self.unmended.clone(), self.unsaved.clone());
         self.shared.sweep(&self.conn);
         if let Some(v) = view {
             let entry = self.shared.view(v)?;
@@ -600,6 +607,7 @@ impl Workbook {
                 take_back_change(&self.conn);
                 self.shared.set_rows_read(Some(rows_read.clone()));
                 self.rows_read = rows_read;
+                (self.unmended, self.unsaved) = unmended;
                 self.shown_rows = crate::recalc::shown_rows(&self.conn);
                 self.after_commit.clear();
                 self.routed = None;
