@@ -19,6 +19,17 @@ use super::Sheets;
 /// Formulas looked at, at most, for one answer, on the visible sheets. As many again on hidden ones:
 /// those take nothing from what a workbook could do before they were looked at.
 const MAX_FORMULAS: usize = 300_000;
+#[cfg(test)]
+thread_local! {
+    /// A lower [`MAX_FORMULAS`] on this thread, for tests that go past it.
+    pub(crate) static MOST_FORMULAS: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_FORMULAS) };
+}
+fn max_formulas() -> usize {
+    #[cfg(test)]
+    return MOST_FORMULAS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    MAX_FORMULAS
+}
 /// Times the formulas are gone through while waiting spreads. A chain that runs down or to the
 /// right needs one.
 const MAX_ROUNDS: usize = 40;
@@ -112,7 +123,7 @@ impl Sheets {
         let model = self.model.as_ref()?.get_model();
         let mut out = Vec::new();
         let mut parsed: HashMap<(u32, i32), (Vec<Ref>, Vec<Block>)> = HashMap::new();
-        let mut looked = [0usize; 2];
+        let (mut looked, most) = ([0usize; 2], max_formulas());
         for (index, _) in self.calculated_sheets() {
             let Ok(ws) = model.workbook.worksheet(index) else { continue };
             let looked = &mut looked[usize::from(ws.state != SheetState::Visible)];
@@ -134,7 +145,7 @@ impl Sheets {
                     _ => continue,
                 };
                 *looked += 1;
-                if *looked > MAX_FORMULAS {
+                if *looked > most {
                     return None;
                 }
                 out.push(((index, row, column), reads));

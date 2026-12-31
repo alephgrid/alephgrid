@@ -18,7 +18,7 @@ use duckdb::Connection;
 use crate::formula_route::{Inputs, Places, Reads};
 use crate::sheets::{LINK_SHEET, SPILL_PREFIX};
 use crate::storage;
-use crate::table_formula::{parsed, rewrite_cells, splice, CellRef, CellValue, ErrorCode, Expr, ExprKind, Span};
+use crate::table_formula::{parsed, splice, BinaryOp, CellRef, CellValue, ErrorCode, Expr, ExprKind, Span, UnaryOp};
 use crate::workbook::{Mutation, Workbook};
 
 /// Changes that can give a sheet another name, or its name to another sheet.
@@ -52,8 +52,10 @@ impl Moved {
         let hidden = if whole { ops.iter().find(|(r, op)| *r >= since && hides(op)).map_or(since, |(r, _)| *r) } else { since };
         let mut after = ops.iter().filter(|(r, _)| *r > hidden).map(|(_, op)| op.as_str());
         let names = |op: &str| NAMES.contains(&op);
-        // An undo can bring back an earlier name.
-        let any = !whole || if since == 0 { !after.all(|op| STILL.contains(&op)) } else { after.any(|op| names(op) || (op.contains("undo") || op.contains("redo")) && ops.iter().any(|(_, op)| names(op))) };
+        // An undo can bring back an earlier name, or cells cut and pasted before that was noted.
+        let unnoted = || ops.iter().any(|(r, op)| names(op) || *r < since && op.starts_with("sheet") && !STILL.contains(&op.as_str()));
+        let undone = |op: &str| op.contains("undo") || op.contains("redo");
+        let any = !whole || if since == 0 { !after.all(|op| STILL.contains(&op)) } else { after.any(|op| names(op) || undone(op) && unnoted()) };
         Ok(Moved { any, hidden, last })
     }
 
@@ -67,36 +69,79 @@ fn own(sheet: &str) -> bool {
     sheet == LINK_SHEET || sheet.starts_with(SPILL_PREFIX)
 }
 
-/// The formula of a slot by what the sheet engine still holds of it, and the cells that vouches
-/// for. The engine was given the same formula with values in place of what it reads in Tables, and
-/// it has followed the ordinary cells in it ever since: where both have the same shape, the cell at
-/// the same place is the one the formula reads.
-fn vouched(formula: &str, held: &str) -> (Option<String>, Vec<CellRef>) {
-    fn pair(formula: &Expr, held: &Expr, edits: &mut Vec<(Span, String)>, cells: &mut Vec<CellRef>) {
-        match (&formula.kind, &held.kind) {
-            (ExprKind::Error(ErrorCode::Ref) | ExprKind::Cell { .. }, ExprKind::Cell { cell, fixed }) if !own(&cell.sheet) => {
-                if !matches!(&formula.kind, ExprKind::Cell { cell: c, .. } if c.same(cell)) {
-                    edits.push((formula.span, cell.text(*fixed)));
-                }
-                cells.push(cell.clone());
+/// The formula of a slot with every cell in it as far as it is certain, each judged by itself at its
+/// place in the formula; `None` when nothing changes. `held` is what the sheet engine has for the
+/// slot: the same formula, with values in place of what it reads in Tables, in which the engine has
+/// followed the ordinary cells ever since. So where the way from the top of both to a place is the
+/// same, the cell there is the one the formula reads. That says nothing of another place, also not
+/// of one with the same address. A cell the engine does not tell keeps its address when `stays` says
+/// that no cell of its sheet can have moved, and is `#REF!` otherwise.
+///
+/// Where the engine writes a formula without parentheses that ours needs ([`regrouped`]), the way to
+/// a place does not say which one it is, and nothing is taken from there.
+fn mended(formula: &str, held: &str, stays: impl Fn(&CellRef) -> bool) -> Option<String> {
+    fn walk(formula: &Expr, held: Option<&Expr>, stays: &dyn Fn(&CellRef) -> bool, edits: &mut Vec<(Span, String)>) {
+        let kind = held.map(|h| &h.kind);
+        match (&formula.kind, kind) {
+            (ExprKind::Cell { cell: c, .. }, Some(ExprKind::Cell { cell, .. })) if c.same(cell) => {}
+            (ExprKind::Error(ErrorCode::Ref) | ExprKind::Cell { .. }, Some(ExprKind::Cell { cell, fixed })) if !own(&cell.sheet) => edits.push((formula.span, cell.text(*fixed))),
+            (ExprKind::Error(ErrorCode::Ref), Some(ExprKind::Range(range))) if !own(&range.sheet) => edits.push((formula.span, range.text())),
+            (ExprKind::Cell { cell, .. }, _) if !stays(cell) => edits.push((formula.span, "#REF!".into())),
+            (ExprKind::Unary { op, expr }, _) => {
+                let at = kind.and_then(|k| match k { ExprKind::Unary { op: o, expr } if o == op => Some(&**expr), _ => None });
+                walk(expr, at, stays, edits);
             }
-            (ExprKind::Error(ErrorCode::Ref), ExprKind::Range(range)) if !own(&range.sheet) => edits.push((formula.span, range.text())),
-            (ExprKind::Unary { op: a, expr: x }, ExprKind::Unary { op: b, expr: y }) if a == b => pair(x, y, edits, cells),
-            (ExprKind::Binary { op: a, left: l, right: r }, ExprKind::Binary { op: b, left: x, right: y }) if a == b => {
-                pair(l, x, edits, cells);
-                pair(r, y, edits, cells);
+            (ExprKind::Binary { op, left, right }, _) => {
+                let at = kind.and_then(|k| match k { ExprKind::Binary { op: o, left, right } if o == op => Some((&**left, &**right)), _ => None });
+                walk(left, at.map(|a| a.0), stays, edits);
+                walk(right, at.map(|a| a.1), stays, edits);
             }
-            (ExprKind::Call { name: a, args: x }, ExprKind::Call { name: b, args: y }) if a == b && x.len() == y.len() => {
-                x.iter().zip(y).for_each(|(x, y)| pair(x, y, edits, cells));
+            (ExprKind::Call { name, args }, _) => {
+                let at = kind.and_then(|k| match k { ExprKind::Call { name: n, args: a } if n == name && a.len() == args.len() => Some(a), _ => None });
+                args.iter().enumerate().for_each(|(i, x)| walk(x, at.map(|a| &a[i]).filter(|_| !regrouped(x)), stays, edits));
             }
             _ => {}
         }
     }
-    let (mut edits, mut cells) = (Vec::new(), Vec::new());
-    if let (Ok(f), Ok(h)) = (parsed(formula), parsed(held)) {
-        pair(&f.ast, &h.ast, &mut edits, &mut cells);
+    let f = parsed(formula).ok()?;
+    // A value the slot holds, a text too, is no formula.
+    let h = held.starts_with('=').then(|| parsed(held).ok()).flatten();
+    let mut edits = Vec::new();
+    walk(&f.ast, h.as_ref().map(|h| &h.ast).filter(|_| !regrouped(&f.ast)), &stays, &mut edits);
+    let chars: Vec<char> = formula.chars().collect();
+    edits.iter_mut().for_each(|(span, _)| *span = span.inside(&chars));
+    (!edits.is_empty()).then(|| splice(formula, edits))
+}
+
+/// Whether the sheet engine leaves out parentheses of this formula that it needs to be read the same
+/// way again: it writes `(a+b)+(c+d)` as `a+b+c+d`, which is `((a+b)+c)+d`. What a function is given
+/// is looked at by itself.
+fn regrouped(e: &Expr) -> bool {
+    use BinaryOp::*;
+    let level = |op: &BinaryOp| match op {
+        Eq | Ne | Lt | Le | Gt | Ge => 0,
+        Concat => 1,
+        Add | Sub => 2,
+        Mul | Div => 3,
+        Pow => 4,
+    };
+    match &e.kind {
+        ExprKind::Binary { op, left, right } => {
+            let loses = |child: &Expr, second: bool| match &child.kind {
+                ExprKind::Binary { op: inner, .. } => {
+                    let (out, inside) = (level(op), level(inner));
+                    let needed = inside < out || second && inside == out;
+                    let kept = out == 4 || out == 3 && inside != 1 || out == 2 && (inside == 0 || *op == Sub && inside == 2);
+                    needed && !kept
+                }
+                ExprKind::Unary { expr, .. } => level(op) >= 3 && matches!(expr.kind, ExprKind::Binary { .. }),
+                _ => false,
+            };
+            loses(left, false) || loses(right, true) || regrouped(left) || regrouped(right)
+        }
+        ExprKind::Unary { op, expr } => *op == UnaryOp::Percent && matches!(expr.kind, ExprKind::Binary { .. } | ExprKind::Unary { .. }) || regrouped(expr),
+        _ => false,
     }
-    ((!edits.is_empty()).then(|| splice(formula, edits)), cells)
 }
 
 /// The groups of slots whose formulas depend on each other, from which slots feed each one.
@@ -204,11 +249,8 @@ impl Workbook {
         let moved = Moved::of(&self.conn)?;
         for c in cells.iter_mut().filter(|c| left.contains(&c.slot)) {
             let held = self.sheets().slot_content(c.slot);
-            let (found, known) = vouched(&c.formula, &held);
-            let formula = found.unwrap_or_else(|| c.formula.clone());
-            let certain = |r: &CellRef| known.iter().any(|k| k.same(r)) || self.sheets().id_of_sheet(&r.sheet).is_some_and(|id| !moved.may_have(id));
-            let formula = rewrite_cells(&formula, |r| (!certain(r)).then_some(None)).ok().flatten().unwrap_or(formula);
-            if formula != c.formula {
+            let stays = |r: &CellRef| self.sheets().id_of_sheet(&r.sheet).is_some_and(|id| !moved.may_have(id));
+            if let Some(formula) = mended(&c.formula, &held, stays) {
                 storage::set_table_cell_formula(&self.conn, c.slot, &formula)?;
                 c.formula = formula;
             }
@@ -251,7 +293,7 @@ mod tests {
 
     #[test]
     fn a_reference_comes_back_only_where_the_engine_still_holds_it() {
-        let back = |f: &str, held: &str| vouched(f, held).0;
+        let back = |f: &str, held: &str| mended(f, held, |_| true);
         for (formula, held, want) in [
             ("SUM(s[a])*#REF!", "=12750*Calc!A1", Some("SUM(s[a])*Calc!A1")),
             ("SUM(s[a])*#REF!", "=-5*Calc!$A$1", Some("SUM(s[a])*Calc!$A$1")),
@@ -264,8 +306,33 @@ mod tests {
             ("SUM(s[a])*#REF!", "=12750*#REF!", None),
             ("SUM(s[a])*#REF!", "=12750*_rf_links!$E$1", None),
             ("SUM(s[a])*#REF!", "", None),
+            // A text that reads like a formula.
+            ("SUM(s[a])*#REF!", "'=12750*Calc!A1", None),
+            ("SUM(s[a])*(#REF!)", "=12750*Calc!A1", Some("SUM(s[a])*(Calc!A1)")),
         ] {
             assert_eq!(back(formula, held).as_deref(), want, "{formula} with {held}");
+        }
+    }
+
+    #[test]
+    fn each_place_in_a_formula_is_judged_by_itself() {
+        for (formula, held, want) in [
+            // The engine followed the first to B2, which is what the text still says of the second.
+            ("SUM(s[a])*R!B1+COUNTIFS(s[r],R!B2)", "=12750*R!B1+16", Some("SUM(s[a])*R!B1+COUNTIFS(s[r],#REF!)")),
+            ("SUM(s[a])*R!B1+COUNTIFS(s[r],R!B2)", "=12750*R!B2+16", Some("SUM(s[a])*R!B2+COUNTIFS(s[r],#REF!)")),
+            // The same address twice.
+            ("SUM(s[a])*R!B1+COUNTIFS(s[r],R!B1)", "=12750*R!B1+16", Some("SUM(s[a])*R!B1+COUNTIFS(s[r],#REF!)")),
+            ("SUM(s[a])*R!B1+R!B2", "=12750*R!B2+R!B3", Some("SUM(s[a])*R!B2+R!B3")),
+            ("SUM(s[a])*R!B1+R!B2", "=12750*R!B1+R!B2", None),
+            // Written without the parentheses, the third term stands where the second does in the formula.
+            ("(SUM(s[a])+#REF!)+(R!B1+R!C1)", "=12750+C!A1+R!B2+R!C2", Some("(SUM(s[a])+#REF!)+(#REF!+#REF!)")),
+            ("(SUM(s[a])&#REF!)&(R!B1&R!C1)", "=12750&C!A1&R!B2&R!C2", Some("(SUM(s[a])&#REF!)&(#REF!&#REF!)")),
+            ("SUM(s[a])*(#REF!+R!B1)", "=12750*(C!A1+R!B2)", Some("SUM(s[a])*(C!A1+R!B2)")),
+            ("SUM(s[a])-(#REF!-R!B1)", "=12750-(C!A1-R!B2)", Some("SUM(s[a])-(C!A1-R!B2)")),
+            ("MAX(SUM(s[a])+(R!B1+R!C1),#REF!)", "=MAX(12750+R!B2+R!C2,C!A1)", Some("MAX(SUM(s[a])+(#REF!+#REF!),C!A1)")),
+            ("COUNTIFS(s[r],-R!B1)", "16", Some("COUNTIFS(s[r],-#REF!)")),
+        ] {
+            assert_eq!(mended(formula, held, |_| false).as_deref(), want, "{formula} with {held}");
         }
     }
 

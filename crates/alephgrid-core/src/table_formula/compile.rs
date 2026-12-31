@@ -1476,16 +1476,25 @@ pub(crate) fn parsed(formula: &str) -> Result<Rc<Parsed>, FormulaError> {
     Ok(new)
 }
 
-impl Reference {
-    /// A parsed reference in parentheses covers them too; a rewrite must leave them alone.
-    fn trim(&mut self, chars: &[char]) {
-        let (Reference::Own { span, .. } | Reference::Column { span, .. } | Reference::Table { span, .. } | Reference::Cell { span, .. } | Reference::Range { span, .. } | Reference::Columns { span, .. }) = self;
+impl Span {
+    /// What is in the parentheses around a reference: its span covers them too.
+    pub(crate) fn inside(self, chars: &[char]) -> Span {
+        let mut span = self;
         while span.end - span.start > 2 && chars[span.start] == '(' && chars[span.end - 1] == ')' {
             span.start += 1;
             span.end -= 1;
             while chars[span.start].is_whitespace() { span.start += 1; }
             while chars[span.end - 1].is_whitespace() { span.end -= 1; }
         }
+        span
+    }
+}
+
+impl Reference {
+    /// A parsed reference in parentheses covers them too; a rewrite must leave them alone.
+    fn trim(&mut self, chars: &[char]) {
+        let (Reference::Own { span, .. } | Reference::Column { span, .. } | Reference::Table { span, .. } | Reference::Cell { span, .. } | Reference::Range { span, .. } | Reference::Columns { span, .. }) = self;
+        *span = span.inside(chars);
     }
 }
 
