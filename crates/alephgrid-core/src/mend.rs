@@ -72,8 +72,10 @@ impl Moved {
         // `since` is when all sheets were last replaced, the first one made, or so many labels went away
         // with their cells that the oldest were dropped. Only an import makes what was before it void.
         let (since, last) = crate::labelpast::last_moved(conn)?;
-        let floor = if ops.iter().any(|(r, op)| *r == since && op == "import") { since } else { 0 };
-        let hidden = ops.iter().find(|(r, op)| *r >= floor && (op == "sheet_hide" || op == "import" || SHOWS.contains(&op.as_str()))).map_or(floor, |(r, _)| *r);
+        // A spreadsheet file that is imported is noted as `sheets`, and can bring sheets that are hidden.
+        let imports = |op: &str| op == "import" || op == "sheets";
+        let floor = if ops.iter().any(|(r, op)| *r == since && imports(op)) { since } else { 0 };
+        let hidden = ops.iter().find(|(r, op)| *r >= floor && (op == "sheet_hide" || imports(op) || SHOWS.contains(&op.as_str()))).map_or(floor, |(r, _)| *r);
         let within = |from: u64, to: u64| ops.iter().filter(move |(r, _)| *r > from && *r <= to).map(|(_, op)| op.as_str());
         let names = |op: &str| NAMES.contains(&op);
         let moves = |op: &str| !STILL.contains(&op);
@@ -530,6 +532,26 @@ mod tests {
         ] {
             assert_eq!(mended(formula, held, |_| true, |_| false).as_deref(), want, "{formula} with {held}");
         }
+    }
+
+    /// Whether an address on sheet 3 may be out of date, by what was done and when cells last moved there.
+    #[test]
+    fn cells_moved_since_a_sheet_was_first_hidden_may_have_another_address() {
+        let may = |ops: &[&str], all: u64, moved: u64| {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE _rf_history (revision BIGINT, op VARCHAR); CREATE TABLE _rf_meta (key VARCHAR PRIMARY KEY, value VARCHAR);").unwrap();
+            for (i, op) in ops.iter().enumerate() {
+                conn.execute("INSERT INTO _rf_history VALUES (?, ?)", duckdb::params![i as i64 + 1, op]).unwrap();
+            }
+            storage::meta_set(&conn, "label_places", &format!(r#"{{"all":{all},"moved":{{"3":{moved}}}}}"#)).unwrap();
+            Moved::of(&conn, u64::MAX).unwrap().may_have(3)
+        };
+        assert!(!may(&["sheet_create", "sheet_insert_rows", "sheet_hide", "sheet_set"], 1, 2));
+        assert!(may(&["sheet_create", "sheet_hide", "sheet_insert_rows", "sheet_set"], 1, 3));
+        assert!(may(&["sheet_create", "sheet_hide", "sheet_insert_rows", "sheet_set"], 4, 3), "labels were dropped later");
+        // The file can have brought the hidden sheet.
+        assert!(!may(&["sheets", "sheet_set", "sheet_hide"], 1, 0));
+        assert!(may(&["sheets", "sheet_insert_rows", "sheet_hide"], 1, 2));
     }
 
     /// Sheet 2 was hidden at 5 and shown at 9. Its cell A1 reads B1 and B5 of sheet 3.
