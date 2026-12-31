@@ -218,7 +218,9 @@ impl Sheets {
         }
         let Some(m) = self.model.as_ref() else { return out };
         let mut waiting = Waiting::default();
-        for c in self.slot_cells().iter().filter(|c| slots.contains(&c.slot)) {
+        // Finding them walks every cell.
+        let placed = if slots.is_empty() { Vec::new() } else { self.slot_cells() };
+        for c in placed.iter().filter(|c| slots.contains(&c.slot)) {
             if let Some((sheet, _)) = self.calculated_sheet(&c.cell.sheet) {
                 waiting.add(sheet, c.cell.row as i32, c.cell.column as i32);
             }
