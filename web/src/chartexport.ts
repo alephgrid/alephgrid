@@ -82,5 +82,8 @@ export function saveBlob(blob: Blob, name: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-/** A chart's title as a file name. */
-export const fileName = (title: string, ending: string): string => `${title.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "Chart"}.${ending}`;
+/** A chart's title as a file name. On Windows `CON.png` is a device, so `_` stands before such a name. */
+export const fileName = (title: string, ending: string): string => {
+  const name = title.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "Chart";
+  return `${/^(con|nul|aux|prn|conin\$|conout\$|(com|lpt)[1-9¹²³]) *(\.|$)/i.test(name) ? "_" : ""}${name}.${ending}`;
+};

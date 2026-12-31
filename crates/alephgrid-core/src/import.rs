@@ -615,15 +615,103 @@ pub(crate) fn format_label(path: &Path) -> &'static str {
     Format::from_path(path).label()
 }
 
-/// The text with only the names of the files it quotes: where the server keeps them is not told.
-/// `kept` is the name of the file on disk and the name to say instead; the copy of an Arrow file
-/// has more after it.
-fn without_paths(text: &str, kept: Option<(&str, &str)>) -> String {
-    let name = |(i, part): (usize, &str)| match part.rsplit(['/', '\\']).next() {
-        Some(name) if i % 2 == 1 && Path::new(part).has_root() => match kept.and_then(|(disk, said)| Some((said, name.strip_prefix(disk)?))) {
-            Some((said, rest)) => format!("{said}{rest}"),
-            None => name.to_string(),
-        },
+/// Between the folders of a path. Windows takes both, and the rule here is the same everywhere.
+const BETWEEN: [char; 2] = ['/', '\\'];
+
+/// What comes after the name on disk of a file, or of its copy in Parquet, at the start of `text`.
+fn after_name<'a>(text: &'a str, disk: &str) -> Option<&'a str> {
+    text.strip_prefix(disk).or_else(|| text.strip_prefix(&*crate::arrowio::copy_stem(disk.as_ref()))).filter(|_| !disk.is_empty())
+}
+
+/// Whether `path` starts at a drive of Windows, as in `C:\data`.
+fn has_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic())
+}
+
+/// What comes after `\\?\` or `\\?\UNC\`, which a resolved path of Windows starts with. Text that
+/// does not start so stays, without the separators at its start.
+fn plain_start(text: &str) -> &str {
+    let bare = text.trim_start_matches(BETWEEN);
+    let Some(rest) = bare.strip_prefix('?').filter(|r| bare.len() < text.len() && r.starts_with(BETWEEN)) else { return bare };
+    let rest = rest.trim_start_matches(BETWEEN);
+    rest.strip_prefix("UNC").filter(|r| r.starts_with(BETWEEN)).map_or(rest, |r| r.trim_start_matches(BETWEEN))
+}
+
+/// What comes after `folder` at the start of `text`, when something in the folder is named there.
+/// An error can write other separators than the folder was made with, or double them, and with
+/// or without `\\?\`; on Windows also other capitals, such as those of the drive.
+fn after_folder<'a>(text: &'a str, folder: &str) -> Option<&'a str> {
+    let any_capitals = folder.starts_with(r"\\") || has_drive(folder);
+    if !has_drive(plain_start(folder)) && folder.starts_with(BETWEEN) != text.starts_with(BETWEEN) {
+        return None;
+    }
+    let mut rest = plain_start(text);
+    let mut parts = plain_start(folder).split(BETWEEN).filter(|p| !p.is_empty()).peekable();
+    parts.peek()?;
+    for part in parts {
+        let found = rest.get(..part.len()).filter(|t| *t == part || any_capitals && t.eq_ignore_ascii_case(part))?;
+        let after = &rest[found.len()..];
+        rest = after.trim_start_matches(BETWEEN);
+        if rest.len() == after.len() {
+            return None;
+        }
+    }
+    Some(rest)
+}
+
+/// `text` without the `folders` that lead to the file called `disk`, which people call `said`.
+/// Only looks at its arguments, so that the paths of every system can be tested on each.
+///
+/// The time grows with the length of `text`, which can be megabytes: an error can quote a value
+/// whole. So a run of separators is one step, and never looked through again from its middle.
+fn without_folders(text: &str, folders: &[String], disk: &str, said: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let rest = &text[at..];
+        // A path starts here, and not in the middle of a word or of a longer path.
+        let starts = !text[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '-') || BETWEEN.contains(&c));
+        let after = match folders.iter().filter(|_| starts).find_map(|f| after_folder(rest, f)) {
+            Some(file) => match after_name(file, disk) {
+                Some(after) => {
+                    out.push_str(said);
+                    after
+                }
+                None => file,
+            },
+            None => {
+                let after = if BETWEEN.contains(&c) { rest.trim_start_matches(BETWEEN) } else { &rest[c.len_utf8()..] };
+                out.push_str(&rest[..rest.len() - after.len()]);
+                after
+            }
+        };
+        at = text.len() - after.len();
+    }
+    out
+}
+
+/// `text` without the folder of the file at `path`, which people call `said`. The folder is looked
+/// for as it is, and not by the marks around it: errors put paths in `"`, in `'` or in nothing,
+/// and each of these can stand in a name too.
+pub fn without_folder(text: &str, path: &Path, said: &str) -> String {
+    let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) else { return text.to_string() };
+    // Resolved too: that is another path where a link or a short name (`RUNNER~1`) leads to it.
+    let folders: Vec<String> = [Some(folder.to_path_buf()), folder.canonicalize().ok()].iter().flatten().map(|f| f.to_string_lossy().to_string()).collect();
+    without_folders(text, &folders, &path.file_name().unwrap_or_default().to_string_lossy(), said)
+}
+
+/// The text with only the names of the files it tells: where the server keeps them is not told.
+/// `kept` is the file on disk and the name to say instead; the copy of an Arrow file has more
+/// after it. `windows` says whose paths they are: elsewhere `C:\x` and `\\x` are no paths, but
+/// can be a person's own value or the name of a column.
+fn without_paths(text: &str, kept: Option<(&Path, &str)>, windows: bool) -> String {
+    let text = kept.map_or_else(|| text.to_string(), |(path, said)| without_folder(text, path, said));
+    let kept = kept.map(|(path, said)| (path.file_name().unwrap_or_default().to_string_lossy(), said));
+    // Any other file that is quoted, wherever it is.
+    let name = |(i, part): (usize, &str)| match part.rsplit(|c| c == '/' || windows && c == '\\').next() {
+        Some(name) if i % 2 == 1 && (part.starts_with('/') || windows && (part.starts_with(r"\\") || has_drive(part))) => {
+            kept.as_ref().and_then(|(disk, said)| Some(format!("{said}{}", after_name(name, disk)?))).unwrap_or_else(|| name.to_string())
+        }
         _ => part.to_string(),
     };
     text.split('"').enumerate().map(name).collect::<Vec<_>>().join("\"")
@@ -631,11 +719,12 @@ fn without_paths(text: &str, kept: Option<(&str, &str)>) -> String {
 
 /// Turn a DuckDB import error into a message that says what to change.
 pub fn explain_error(raw: &str) -> ImportProblem {
-    explain_error_in(raw, None)
+    explain_error_in::<Path>(raw, None)
 }
 
-/// [`explain_error`], with the name on disk of the file it is about and the name to say instead.
-pub(crate) fn explain_error_in(raw: &str, kept: Option<(&str, &str)>) -> ImportProblem {
+/// [`explain_error`], with the file on disk that it is about and the name to say instead.
+pub(crate) fn explain_error_in<P: AsRef<Path> + ?Sized>(raw: &str, kept: Option<(&P, &str)>) -> ImportProblem {
+    let kept = kept.map(|(path, said)| (path.as_ref(), said));
     let line = raw.split("CSV Error on Line: ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse().ok());
     let conversion = raw
         .split("Error when converting column \"")
@@ -660,7 +749,7 @@ pub(crate) fn explain_error_in(raw: &str, kept: Option<(&str, &str)>) -> ImportP
             misfits: None,
         },
         None => {
-            let first = &without_paths(raw.lines().next().unwrap_or(raw).trim(), kept);
+            let first = &without_paths(raw.lines().next().unwrap_or(raw).trim(), kept, cfg!(windows));
             let message = if first.starts_with("INTERRUPT") {
                 "Cancelled.".to_string()
             } else if first.contains("No files found") || first.contains("No such file") {
@@ -729,6 +818,118 @@ mod tests {
         assert_eq!(explain_error(raw).message, "This is not a table that Alephgrid can read. Choose a CSV, Excel, Parquet, JSON or Arrow file.");
         let raw = "IO Error: Could not read \"/data/.uploads/2408/a b.csv\": the value \"x/y\" is odd";
         assert_eq!(explain_error(raw).message, "IO Error: Could not read \"a b.csv\": the value \"x/y\" is odd");
+    }
+
+    #[test]
+    fn issue_357_no_mark_around_a_path_is_needed_to_find_it() {
+        let (disk, said) = (Path::new("/data/it's/2408/q_4.csv.gz"), "q?'4.csv.gz");
+        for (raw, told) in [
+            ("Footer length error in file '/data/it's/2408/q_4.csv.gz'", "Footer length error in file 'q?'4.csv.gz'"),
+            ("Input is not a GZIP stream: /data/it's/2408/q_4.csv.gz", "Input is not a GZIP stream: q?'4.csv.gz"),
+            ("Cannot open \"/data/it's/2408/q_4.csv.gz.parquet.part\"", "Cannot open \"q?'4.csv.gz.parquet.part\""),
+            ("two: /data/it's/2408/other.csv and /data/it's/2408/q_4.csv.gz", "two: other.csv and q?'4.csv.gz"),
+            ("another folder: /data/it's/24081/q_4.csv.gz", "another folder: /data/it's/24081/q_4.csv.gz"),
+            ("no path: q_4.csv.gz", "no path: q_4.csv.gz"),
+        ] {
+            assert_eq!(without_folder(raw, disk, said), told);
+        }
+        for (raw, told) in [("in 'data/a.csv'", "in 'b.csv'"), ("in 'metadata/a.csv'", "in 'metadata/a.csv'"), ("in '/x/data/a.csv'", "in '/x/data/a.csv'")] {
+            assert_eq!(without_folder(raw, Path::new("data/a.csv"), "b.csv"), told);
+        }
+        let long = Path::new("/data").join(format!("{}.arrow", "x".repeat(200)));
+        let copy = crate::arrowio::sidecar(&long);
+        assert_eq!(without_folder(&format!("in '{}'", copy.display()), &long, "long.arrow"), "in 'long.arrow.parquet'");
+    }
+
+    /// Windows paths as text, on every system.
+    #[test]
+    fn issue_357_the_ways_a_windows_path_is_written() {
+        let told = |text: &str, folders: &[&str]| without_folders(text, &folders.iter().map(|f| f.to_string()).collect::<Vec<_>>(), "q_4.parquet", "q?4.parquet");
+        let ways = |folder: &str| [format!("{folder}\\q_4.parquet"), format!("{folder}\\q_4.parquet").replace('\\', "/"), format!("{folder}\\q_4.parquet").replace('\\', r"\\"), format!("{folder}/q_4.parquet")];
+        let plain = r"C:\Users\Ada's PC\data\.uploads\5f00\c9bd";
+        let verbatim = format!(r"\\?\{plain}");
+        let mixed = r"C:/Users/Ada's PC/data\.uploads\5f00\c9bd";
+        for folder in [plain, &verbatim, mixed] {
+            for written in [plain, &verbatim, mixed, r"c:\Users\Ada's PC\data\.uploads\5f00\c9bd"].iter().flat_map(|f| ways(f)) {
+                for (before, after) in [("Footer length error in file '", "'"), ("Input is not a GZIP stream: ", ""), ("Cannot open \"", ".parquet.part\": Access is denied."), ("{\"error\":\"File '", "' too small\"}")] {
+                    assert_eq!(told(&format!("{before}{written}{after}"), &[folder]), format!("{before}q?4.parquet{after}"), "{written} in {folder}");
+                }
+            }
+        }
+        // A share, and a short name beside the long one it stands for.
+        let share = r"\\server\share\data\c9bd";
+        for written in [share, r"\\?\UNC\server\share\data\c9bd"].iter().flat_map(|f| ways(f)) {
+            assert_eq!(told(&format!("in '{written}'"), &[share]), "in 'q?4.parquet'", "{written}");
+            assert_eq!(told(&format!("in '{written}'"), &[r"\\?\UNC\server\share\data\c9bd"]), "in 'q?4.parquet'", "{written}");
+        }
+        let both = [r"C:\Users\RUNNER~1\AppData\Local\Temp\c9bd", r"\\?\C:\Users\runneradmin\AppData\Local\Temp\c9bd"];
+        for written in both.iter().flat_map(|f| ways(f)) {
+            assert_eq!(told(&format!("in '{written}'"), &both), "in 'q?4.parquet'", "{written}");
+        }
+        for other in [r"in 'C:\Users\Ada's PC\data\.uploads\5f00\c9bd2\q_4.parquet'", r"in 'D:\Users\Ada's PC\data\.uploads\5f00\c9bd\q_4.parquet'", r#"the value "\N""#, "a:b 'x'.csv.gz"] {
+            assert_eq!(told(other, &[plain]), other);
+        }
+        // Quoted files that are not the one that is read.
+        let text = r#"in "C:\data\x\a.csv" and "\\?\C:\data\b.csv": the value "\N" is odd"#;
+        assert_eq!(without_paths(text, None, true), r#"in "a.csv" and "b.csv": the value "\N" is odd"#);
+    }
+
+    /// Elsewhere the same signs are a person's own text, which stays whole.
+    #[test]
+    fn issue_357_a_value_like_a_windows_path_is_whole_on_other_systems() {
+        let kept = Some((Path::new("/data/2408/q_4.parquet"), "q?4.parquet"));
+        for text in [r#"the value "C:\Users\ada\x.csv" is odd"#, r#"the column "\\server\share" is odd"#, r#"the value "C:/x/y" is odd"#] {
+            assert_eq!(without_paths(text, kept, false), text);
+            assert_ne!(without_paths(text, kept, true), text);
+        }
+        assert_eq!(without_paths(r#"in "/srv/x/a\b.csv""#, kept, false), r#"in "a\b.csv""#);
+        assert_eq!(without_paths(r#"in "/data/2408/q_4.parquet": "C:\x""#, kept, false), r#"in "q?4.parquet": "C:\x""#);
+    }
+
+    #[test]
+    fn issue_357_only_a_whole_path_is_taken_for_the_folder() {
+        let folders = ["/data/2408".to_string(), r"C:\data\2408".to_string(), "data/2408".to_string()];
+        for text in ["in '/backup/data/2408/q_4.csv'", r"in 'D:\old\data\2408\q_4.csv'", "in '/old.d/data/2408/q_4.csv'", "in 'my-data/2408/q_4.csv'", "in '/x//data/2408/q_4.csv'"] {
+            assert_eq!(without_folders(text, &folders, "q_4.csv", "q?4.csv"), text);
+        }
+        for text in ["/data/2408/q_4.csv", "in:/data/2408/q_4.csv", "in '//data//2408//q_4.csv", "in (data/2408/q_4.csv"] {
+            assert!(without_folders(text, &folders, "q_4.csv", "q?4.csv").ends_with("q?4.csv"), "{text}");
+        }
+        // A relative folder is not the same one at the root.
+        assert_eq!(without_folders("in '/data/2408/q_4.csv'", &folders[2..], "q_4.csv", "q?4.csv"), "in '/data/2408/q_4.csv'");
+    }
+
+    /// An error can quote a value of many megabytes. Looking through a run again from each of its
+    /// signs took 24 s for 200 KB of `/` in an optimised build, and four times that for twice the
+    /// length; now each of these takes well under a second in a debug build.
+    #[test]
+    fn issue_357_a_very_long_message_takes_no_longer_than_its_length() {
+        const LONG: usize = 256 << 10;
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let folders = ["/data/data/data/2408".to_string(), r"\\?\C:\data\2408".to_string(), "data/data/2408".to_string()];
+            for unit in ["/", "\\", "/\\", "?/"] {
+                let value = unit.repeat(LONG / unit.len());
+                let text = format!("Could not convert string '{value}' to INT64");
+                assert_eq!(without_folders(&text, &folders, "q_4.csv", "q?4.csv"), text, "{unit:?}");
+            }
+            // One long run after each part of a folder.
+            let run = "/".repeat(LONG);
+            let text = format!("'{run}data{run}data{run}data{run}2408{run}q_4.csv'");
+            assert_eq!(without_folders(&text, &folders, "q_4.csv", "q?4.csv"), "'q?4.csv'");
+            done.send(()).unwrap();
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(30)).expect("a long message is cleaned in time");
+    }
+
+    /// The ways a Windows path is written: resolved, plain, with `/`, and quoted.
+    #[cfg(windows)]
+    #[test]
+    fn issue_357_a_windows_path_is_found_in_every_spelling() {
+        let disk = Path::new(r"\\?\C:\data\2408\q_4.parquet");
+        for path in [r"\\?\C:\data\2408\q_4.parquet", r"C:\data\2408\q_4.parquet", "C:/data/2408/q_4.parquet", r"C:\\data\\2408\\q_4.parquet", r"C:/data/2408\q_4.parquet"] {
+            assert_eq!(without_folder(&format!("error in file '{path}'"), disk, "q?4.parquet"), "error in file 'q?4.parquet'");
+        }
     }
 
     #[test]
