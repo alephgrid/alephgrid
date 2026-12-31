@@ -2,12 +2,12 @@
 
 A release is built, tested and packaged by CircleCI from a version tag, waits in CircleCI
 for a maintainer's approval, and only then becomes public. Nothing runs on a push. The last
-release is 0.6.0.
+release is 0.7.0.
 
 | Channel | What users run | Built by |
 |---|---|---|
 | GitHub Releases | download `alephgrid-VERSION-TARGET.tar.gz`, `.zip` for Windows (+ `SHA256SUMS`, SBOMs), or run `tools/install.sh` or `tools/install.ps1` | `release-linux-*`, `release-macos`, `release-windows`, `release-sbom` |
-| Docker | `docker run -p 7878:7878 ghcr.io/alephgrid/alephgrid` | `release-docker` (`Dockerfile.release`, from the tested binaries) |
+| Docker | `docker run -p 127.0.0.1:7878:7878 ghcr.io/alephgrid/alephgrid` | `release-docker` (`Dockerfile.release`, from the tested binaries) |
 | npm (also pnpm, yarn, bun) | `npx alephgrid` · `npm i -g alephgrid` | `release-npm` (`tools/release/npm.mjs`) |
 | PyPI (also pipx, uv) | `uvx alephgrid` · `pipx install alephgrid` · `pip install alephgrid` | `release-pypi` (`tools/release/pypi.py`) |
 | Homebrew | `brew install alephgrid/tap/alephgrid` | by hand after the release (`tools/release/homebrew.sh`, see "Homebrew") |
@@ -19,8 +19,9 @@ signatures (for example Sigstore/cosign for the image and the archives) are defe
 
 Targets: Linux x86_64 and arm64 (built on Debian 11, so they need glibc 2.31 or newer: Debian
 11+, Ubuntu 20.04+, RHEL 9), macOS Apple silicon and Intel (macOS 11+), Windows x86_64 (tested
-on Windows Server 2022). macOS binaries are not yet signed or notarized: the first run
-needs right-click → Open (or `xattr -d com.apple.quarantine alephgrid`).
+on Windows Server 2022). macOS binaries are not yet signed or notarized. If macOS blocks the
+first run: on macOS 14 or earlier, right-click → Open; on macOS 15 or later, System Settings →
+Privacy & Security → Open Anyway. Or run `xattr -d com.apple.quarantine alephgrid`.
 The Windows program is not code-signed either; what people see is in
 [OPERATIONS.md](OPERATIONS.md#windows).
 
@@ -328,7 +329,7 @@ pre-release then; it may be left.
 
 The formula installs the release's own archives, so nothing is built. Its source is
 `packaging/homebrew/`, which has the layout of the tap repository `alephgrid/homebrew-tap`:
-`README.md` and `Formula/alephgrid.rb`. The tap does not exist yet; a maintainer creates it.
+`README.md` and `Formula/alephgrid.rb`. The tap repository exists.
 
 After a stable release is public (step 6), on a branch from `main`:
 
@@ -361,10 +362,10 @@ is compiled. Bottles in the tap would remove that limit (open item).
 The packaging scripts run anywhere, with a binary standing in for a release build:
 
 ```bash
-tools/release/smoke.sh target/debug/alephgrid 0.6.0
-tools/release/package.sh 0.6.0 aarch64-apple-darwin target/debug/alephgrid dist
-node tools/release/npm.mjs 0.6.0 dist npm-out      # needs all five archives in dist, or name targets after npm-out
-python3 tools/release/pypi.py 0.6.0 dist wheels --target aarch64-apple-darwin   # default: all five
-tools/release/homebrew.sh 0.6.0 dist/SHA256SUMS /tmp/alephgrid.rb   # needs the four checksums
+tools/release/smoke.sh target/debug/alephgrid 0.7.0
+tools/release/package.sh 0.7.0 aarch64-apple-darwin target/debug/alephgrid dist
+node tools/release/npm.mjs 0.7.0 dist npm-out      # needs all five archives in dist, or name targets after npm-out
+python3 tools/release/pypi.py 0.7.0 dist wheels --target aarch64-apple-darwin   # default: all five
+tools/release/homebrew.sh 0.7.0 dist/SHA256SUMS /tmp/alephgrid.rb   # needs the four checksums
 python3 -m venv /tmp/ag && /tmp/ag/bin/pip install wheels/*.whl && /tmp/ag/bin/alephgrid --version
 ```

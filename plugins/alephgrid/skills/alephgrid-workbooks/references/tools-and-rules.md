@@ -1,6 +1,6 @@
 # Tools, rules and errors
 
-For Alephgrid 0.6.0. The documentation server has the current state: `read_page` on the page "Agents over MCP".
+For Alephgrid 0.7.0. The documentation server has the current state: `read_page` on the page "Agents over MCP".
 
 ## Tools that read
 
