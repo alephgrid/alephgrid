@@ -121,9 +121,8 @@ Some earlier values are not marked yet, and are given as exact:
 
 - totals over a Table whose column reads a waiting cell (#361);
 - formulas over a Table that use a waiting cell, for example as a condition;
-- cells that depend on a waiting cell through a hidden sheet, `INDIRECT` or `OFFSET`;
+- cells that depend on a waiting cell through `INDIRECT` or `OFFSET`;
 - cells at the end of a long chain of formulas that runs up or to the left, over more than 40 cells;
-- in a workbook with more than 300,000 formulas in its sheets, all cells that only depend on a waiting cell;
 - in a workbook that is calculated by hand, cells that were not calculated since a change (#392).
 
 Rows whose columns read such a cell are not marked either. Samples of values, key figures and checks do not say
@@ -132,7 +131,8 @@ whether they wait.
 An answer can also be marked although nothing it shows waited: when some cell of the workbook waits and the sheets
 are being changed at that moment, and when a read takes long and the workbook changes meanwhile. A query or an
 analysis is marked for a later change only if a cell of the workbook waited when it began, or the change came just
-as it began.
+as it began. In a workbook with more than 300,000 formulas on its visible sheets, or as many on hidden ones, every
+formula cell is marked while one waits.
 
 ## Changing a workbook
 

@@ -116,7 +116,6 @@ here, or a row names nothing that exists. It also fails when the CI configuratio
 | quarantined | `crates/alephgrid-server/tests/agentreads.rs` | `a_cell_beside_a_table_is_evidence_of_a_read_across_the_edge` | A sheet cell read together with Table rows in one range is not checked yet | maintainers | #304 |
 | quarantined | `crates/alephgrid-server/tests/waitingreads.rs` | `issue_361_rows_behind_a_total_over_such_rows_are_not_passed_off_as_exact` | The waiting mark does not spread through totals over Tables | maintainers | #361 |
 | quarantined | `crates/alephgrid-server/tests/waitingreads.rs` | `issue_394_a_total_with_a_waiting_cell_as_its_condition_is_marked` | A formula over a Table is not marked when its condition is a waiting cell | maintainers | #394 |
-| quarantined | `crates/alephgrid-server/tests/waitingreads.rs` | `issue_395_a_cell_behind_a_hidden_sheet_is_marked` | The waiting mark does not pass through a hidden sheet | maintainers | #395 |
 
 ## Commands
 

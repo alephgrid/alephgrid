@@ -1427,7 +1427,6 @@ async fn issue_394_a_total_with_a_waiting_cell_as_its_condition_is_marked() {
 
 /// A cell of a hidden sheet lies between a waiting cell and the one that is read.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#395: the waiting mark does not pass through a hidden sheet"]
 async fn issue_395_a_cell_behind_a_hidden_sheet_is_marked() {
     let dir = tempfile::tempdir().unwrap();
     let server = governed(dir.path()).await;
@@ -1502,6 +1501,45 @@ async fn issue_393_cells_behind_a_hidden_sheet_are_marked_while_they_wait() {
     settled(&mut ws, p.report).await;
     let after = mcp.tool("read_sheet", args).await;
     assert_eq!((numbers(&after), &after["exact"]), (vec![vec![Some(1000.0), Some(500.0)]], &json!(true)), "{after}");
+    server.stop().await;
+}
+
+/// Rows of a Table whose columns read cells of a hidden sheet: one that waits itself, one behind a
+/// waiting cell of a visible sheet, and one that is plain. While the first two wait, rows that show
+/// them say so and name the cell; rows that show the plain one stay exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_rows_that_read_a_waiting_cell_of_a_hidden_sheet_are_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let calc = hidden_later(&mut ws, "=MAX(sales[amount])").await;
+    ws.ok("sheet_set", json!({ "sheet": calc, "inputs": [{ "row": 1, "column": 0, "value": "=Report!B1*2" }, { "row": 2, "column": 0, "value": "7" }] })).await;
+    ws.ok("create_table_from_query", json!({ "name": "far", "sql": "SELECT i AS id FROM range(1, 6) t(i)" })).await;
+    for (name, formula) in [("own", "=[@id]+Calc!$A$1"), ("behind", "=[@id]+Calc!$A$2"), ("plain", "=[@id]+Calc!$A$3")] {
+        ws.ok("add_formula_column", json!({ "table": "far", "name": name, "formula": formula, "language": "sheet" })).await;
+    }
+    settled(&mut ws, p.report).await;
+    ws.ok("sheet_hide", json!({ "sheet": calc })).await;
+    let of = |column: &str| json!({ "workbook": wb, "table": "far", "columns": ["id", column] });
+    let cases = [("own", "A1", 96.0, 500.0), ("behind", "A2", 192.0, 1000.0), ("plain", "A3", 7.0, 7.0)];
+    for (column, _, earlier, _) in cases {
+        let v = mcp.tool("preview_table", of(column)).await;
+        assert_eq!((numbers(&v), &v["exact"]), (offers(&[earlier]), &json!(true)), "{column}, before the change: {v}");
+    }
+    let mut held = Some(change_and_hold(&server, &wb, p.view, "amount", "500", true).await);
+    for (column, cell, earlier, _) in cases {
+        let v = mcp.read(&mut held, "preview_table", of(column)).await;
+        let why = v["details"]["outdated"].as_str().unwrap_or_default();
+        assert_eq!((numbers(&v), &v["exact"]), (offers(&[earlier]), &json!(column == "plain")), "{column}, while cells wait: {v}");
+        assert_eq!(why.contains(&format!("Calc!{cell}")), column != "plain", "{column}: {why:?}");
+    }
+    assert!(held.is_some(), "the cells waited all the time");
+    drop(held);
+    settled(&mut ws, p.report).await;
+    for (column, _, _, new) in cases {
+        let v = mcp.tool("preview_table", of(column)).await;
+        assert_eq!((numbers(&v), &v["exact"]), (offers(&[new]), &json!(true)), "{column}, afterwards: {v}");
+    }
     server.stop().await;
 }
 

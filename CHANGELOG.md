@@ -277,6 +277,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - A formula over a Table that holds `#REF!` could stop a change with an internal error, or count 0. Now it
     shows `#REF!`, also when the error is inside `IFERROR`, and it stops no change.
   - A list of allowed values that is kept on a hidden sheet offers its values again.
+  - While a cell waits for its new result, cells and rows of Tables that read it through a hidden sheet are
+    marked too, and an agent is told so. (#395)
   - A column that a formula on a hidden sheet reads can no longer be deleted, as with a visible sheet.
 
 ### New: a plugin for agents
