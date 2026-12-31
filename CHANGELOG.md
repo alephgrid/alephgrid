@@ -521,7 +521,8 @@ These faults are known in this release. Each has an issue, and a fix is planned.
 
 - A change made at the moment the server closes an unused workbook can be lost after 30 seconds on a team
   server, and the panel then still says "Everything is saved". In local mode the change is kept for 60
-  minutes. After a pause, check that the last change shows before you leave the page. (#439)
+  minutes. If you see that panel right after a change, open the workbook again at once, and keep the page
+  open until you see the change. (#439)
 - A backup can fail while the open workbooks use the whole memory budget. Raise `--memory-budget` or back up
   at a quiet time. (#235)
 - A restore without the passphrase says the backup holds no master key when it does. Set the passphrase and

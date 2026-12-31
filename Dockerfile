@@ -4,7 +4,7 @@
 # runtime image that runs it as a non-root user with its data in a volume.
 #
 #   docker build -t alephgrid .
-#   docker run -p 7878:7878 -v alephgrid-data:/data -v alephgrid-backups:/backups \
+#   docker run -p 127.0.0.1:7878:7878 -v alephgrid-data:/data -v alephgrid-backups:/backups \
 #     -e ALEPHGRID_BACKUP_DIR=/backups -e ALEPHGRID_BACKUP_EVERY=6h alephgrid
 #
 # docker-compose.yml does the same with health checks; docs/OPERATIONS.md has the details.
