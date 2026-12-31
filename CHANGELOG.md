@@ -85,6 +85,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     copied from one, open each formula over a Table that also reads single cells, such as
     `=COUNTIFS(sales[region],Report!B1)`, and see that each address is the cell you mean. If one is not,
     enter it again.
+  - **Undo and Redo of a change made in 0.7.0 or earlier** give a data table its right results. Such a change
+    could leave the data table out, when its sheet was hidden, and undoing it brought old results back with no
+    mark. A data table that takes too long to follow a change now has the waiting mark on its results, and on
+    every cell that reads them, until you choose *Recalculate*.
   - A circle of formulas that went through a hidden sheet was accepted before. Now its cell shows `#CIRC!`
     and says why. The workbook takes all other changes, and the circle ends when you change one of its cells.
     New circles are refused, as before.

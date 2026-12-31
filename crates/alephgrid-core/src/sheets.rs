@@ -169,7 +169,8 @@ pub struct Sheets {
     /// Table cells whose result is out of date, by slot (see `recalc.rs`).
     waiting: std::collections::HashSet<u32>,
     /// Cells that count as waiting too, by sheet id: results of data tables that may be from an earlier state,
-    /// because the check of what an earlier version left failed (`mend.rs`).
+    /// because the check of what an earlier version left failed (`mend.rs`), or because the table takes
+    /// too long to follow every change (`datatables.rs`).
     unsure: Vec<(u32, CellArea)>,
     /// Them and every cell that reads one, worked out when asked (see `trace.rs`).
     waiting_cells: std::sync::OnceLock<std::collections::HashSet<(u32, i32, i32)>>,

@@ -278,13 +278,20 @@ impl Sheets {
         self.refusals = refusals;
     }
 
+    pub(crate) fn any_unsure(&self) -> bool {
+        !self.unsure.is_empty()
+    }
+
     /// Cells that are marked like those that wait, by sheet id (see the field).
-    pub(crate) fn set_unsure(&mut self, cells: Vec<(u32, super::CellArea)>) {
-        if self.unsure != cells {
+    /// Returns whether they are others than before.
+    pub(crate) fn set_unsure(&mut self, cells: Vec<(u32, super::CellArea)>) -> bool {
+        let other = self.unsure != cells;
+        if other {
             self.changes += 1;
             self.unsure = cells;
             self.waiting_cells.take();
         }
+        other
     }
 
     /// The table cells that wait for a new result, by slot.

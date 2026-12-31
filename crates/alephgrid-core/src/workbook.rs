@@ -564,8 +564,13 @@ impl Workbook {
         let result = ran
             .and_then(|out| match &before { Some(b) => crate::tools::refuse_new_violations(&self.conn, b).map(|_| out), None => Ok(out) })
             .and_then(|out| follow(self).map(|_| out)).and_then(|out| {
-            if self.sheet_epoch != epoch {
+            // A step can put a data table back without writing a cell.
+            let sheets_changed = self.sheet_epoch != epoch || self.is_flipping().is_some();
+            if sheets_changed {
                 self.settle_data_tables()?;
+            }
+            if sheets_changed || self.sheets().any_unsure() {
+                self.mark_data_tables();
             }
             self.check_table_locks(m.op)?;
             self.finish_step(m.op)?;

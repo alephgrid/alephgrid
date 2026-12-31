@@ -608,7 +608,7 @@ impl Workbook {
 
     fn show_waiting(&mut self, waiting: Waiting) {
         self.shared().marks_unsaved.store(!self.unsaved.is_empty(), Ordering::SeqCst);
-        let unsure = if self.unmended.is_some() { self.data_table_results() } else { Vec::new() };
+        let unsure = self.data_tables_behind();
         self.sheets().set_unsure(unsure);
         self.sheets().set_waiting(waiting.keys().chain(&self.unsaved).copied().collect());
         self.waiting = waiting;
