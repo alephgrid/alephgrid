@@ -84,6 +84,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   agent read before it is reported as out of date when it is checked afterwards, as after any change.
 - **An edit made right after *Calculate now* can be undone** (#290). In 0.6.0 Undo refused it. A file that
   already holds such an edit is put right the first time someone uses Undo in it or changes it.
+- **A total read while its new result is stored has the waiting mark or the new value** (#309). For a
+  moment a person or an agent could get the earlier total, and the cells that read it, with no mark, and an
+  agent's read called itself exact. The next read was right. 0.6.0 has this fault. Such a read now waits
+  until the result is stored.
 - One edit adjusts at most about 1,000 totals while others wait to write. The cells of the rest are marked
   as waiting, and are worked out in the background. A change reads each formula's text once, so an edit
   beside thousands of formulas takes less time.

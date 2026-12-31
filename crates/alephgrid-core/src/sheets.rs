@@ -153,6 +153,8 @@ pub struct Sheets {
     redo_groups: Vec<u32>,
     /// Bumped whenever the model is about to change (after validation), so a caller can
     /// tell a rejected request from a failure part-way through a change.
+    /// Also when a cell stops waiting (`set_waiting`): readers wait for the end of a change that
+    /// moved this (`Shared::committed_sheets`).
     changes: u64,
     /// Formulas of the table cells (F.09), by result slot: shown in place of the
     /// `=_rf_links!$B$n` reference the sheet engine holds for them.

@@ -422,6 +422,72 @@ async fn issue_290_the_calculate_command_is_one_line_of_history() {
     server.stop().await;
 }
 
+/// A grid is fetched at the moment a store has changed which cells wait and has not committed. It
+/// gets the earlier values with their marks, or it waits and gets the new ones. Without this, the
+/// test of #290 below failed about once in a hundred runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_309_a_fetch_while_results_are_stored_has_marks_or_the_new_values() {
+    use alephgrid_server::sched::{Class, Lane};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("fetched while stored").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT * FROM (VALUES (1.0::DOUBLE), (2.0)) v(amount)" })).await;
+    let (sheet, table) = placed(&mut ws).await;
+    let view = table["view_id"].as_u64().unwrap();
+    // The largest is read from the rows after an edit; a sum would move with it at once.
+    let inputs: Vec<Value> = ["=MAX(t[amount])", "=G1*2", "=G2+1"].iter().enumerate().map(|(row, f)| json!({ "row": row, "column": 6, "value": f })).collect();
+    ws.ok("sheet_set", json!({ "sheet": sheet, "inputs": inputs })).await;
+    let near = json!({ "sheet": sheet, "row_start": 0, "row_count": 3, "column_start": 6, "column_count": 1 });
+    let h = server.state.controller.handle(&wb).unwrap();
+    for (manual, amount, new) in [(false, "12", ["12", "24", "25"]), (true, "22", ["22", "44", "45"])] {
+        ws.ok("set_calculation", json!({ "options": { "manual": manual } })).await;
+        // The server's own task cannot store while this holds the write slot; the test does it.
+        let mut slot = h.sched.submit((u64::MAX, 1), Lane::Write, Class::Interactive).unwrap();
+        slot.granted().await;
+        h.with_engine(|wb| {
+            wb.put_off_results(Some(0));
+            wb.edit(view, &[alephgrid_core::CellEdit { row: 1, column: "amount".into(), value: Some(amount.into()), record: None, base: None }])?;
+            if manual {
+                wb.calculate(None)?;
+            }
+            Ok(())
+        }).unwrap();
+        let (there, came) = tokio::sync::oneshot::channel();
+        let (go_on, may) = std::sync::mpsc::channel::<()>();
+        let own = h.clone();
+        let store = tokio::task::spawn_blocking(move || {
+            let results = own.with_reader(|r| r.waiting_results()).unwrap().expect("the largest waits");
+            own.with_engine(move |wb| {
+                alephgrid_core::faults::run_at("set_waiting", move || {
+                    there.send(()).unwrap();
+                    let _ = may.recv_timeout(Duration::from_secs(20));
+                });
+                wb.store_results(results)
+            }).unwrap();
+        });
+        came.await.expect("the store changes which cells wait");
+        let fetch = ws.ok("sheet_fetch", near.clone());
+        tokio::pin!(fetch);
+        let block = match tokio::time::timeout(Duration::from_secs(1), &mut fetch).await {
+            Ok(early) => early,
+            Err(_) => {
+                go_on.send(()).unwrap();
+                fetch.await
+            }
+        };
+        drop(go_on);
+        store.await.unwrap();
+        drop(slot);
+        let shown: Vec<&str> = block["rows"].as_array().unwrap().iter().map(|r| r[0][0].as_str().unwrap_or_default()).collect();
+        let marked = block["stale"].as_array().map_or(0, Vec::len);
+        assert!(marked == 3 || (marked == 0 && shown == new), "by hand: {manual}, {marked} marks: {shown:?}, and the new values are {new:?}");
+    }
+    ws.close().await;
+    server.stop().await;
+}
+
 /// With calculation by hand and results put off, one `calculate` is enough: once no cell waits,
 /// what reads the total is right on both sheets, and nothing is left to calculate.
 #[tokio::test(flavor = "multi_thread")]
