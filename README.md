@@ -17,6 +17,7 @@
 <a href="https://registry.modelcontextprotocol.io/?q=alephgrid"><img src="https://img.shields.io/badge/MCP_registry-listed-0a7a53?style=flat-square&labelColor=18181b&logo=modelcontextprotocol&logoColor=fafafa" alt="Listed in the MCP registry"></a>
 <a href="https://glama.ai/mcp/servers/alephgrid/alephgrid"><img src="https://glama.ai/mcp/servers/alephgrid/alephgrid/badges/score.svg" height="20" alt="Alephgrid MCP server: quality and maintenance score on Glama"></a>
 <img src="https://img.shields.io/badge/built_with-Rust_+_TypeScript-3f3f46?style=flat-square&labelColor=18181b&logo=rust&logoColor=fafafa" alt="Built with Rust and TypeScript">
+<a href="https://www.tensorblock.co/mcp/servers/github-alephgrid-alephgrid-46671884"><img src="https://mcp-index.tensorblock.co/v1/servers/github-alephgrid-alephgrid-46671884/badge.svg" alt="Indexed on TensorBlock MCP Index" /></a>
 </p>
 
 <p>
