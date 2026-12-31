@@ -106,6 +106,9 @@ impl Waiting {
     fn has(&self, sheet: u32, row: i32, column: i32) -> bool {
         self.0.get(&(sheet, column)).is_some_and(|rows| rows.contains(&row))
     }
+    fn cells(&self) -> impl Iterator<Item = (u32, i32, i32)> + '_ {
+        self.0.iter().flat_map(|((sheet, column), rows)| rows.iter().map(|row| (*sheet, *row, *column)))
+    }
     fn any_in(&self, b: &Block) -> bool {
         let within = |rows: &BTreeSet<i32>| rows.range(b.r0..=b.r1).next().is_some();
         if ((b.c1 - b.c0) as usize) < self.0.len() {
@@ -114,6 +117,20 @@ impl Waiting {
             self.0.iter().any(|((s, c), rows)| *s == b.sheet && *c >= b.c0 && *c <= b.c1 && within(rows))
         }
     }
+}
+
+/// The cells of a data table, from 1, as far as marks go by them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DataTableCells {
+    /// The id of its sheet. The blocks do not name the sheet: its place can change.
+    pub sheet: u32,
+    /// Its results, which are plain values.
+    pub results: Block,
+    /// Its values and formulas, from which the results come.
+    pub edge: [Block; 2],
+    /// The results may be from an earlier state: the table takes too long to follow every change
+    /// (`datatables.rs`), or the check of what an earlier version left failed (`mend.rs`).
+    pub behind: bool,
 }
 
 impl Sheets {
@@ -196,7 +213,7 @@ impl Sheets {
     /// The cells (from 1) that show the results `slots`, and those that read one of them.
     fn cells_behind(&self, slots: &HashSet<u32>) -> HashSet<(u32, i32, i32)> {
         let mut out = HashSet::new();
-        if slots.is_empty() && self.unsure.is_empty() {
+        if slots.is_empty() && !self.data_tables.iter().any(|t| t.behind) {
             return out;
         }
         let Some(m) = self.model.as_ref() else { return out };
@@ -206,18 +223,28 @@ impl Sheets {
                 waiting.add(sheet, c.cell.row as i32, c.cell.column as i32);
             }
         }
-        for (sheet, (id, _)) in self.every_sheet().into_iter().enumerate().filter(|_| !self.unsure.is_empty()) {
-            for a in self.unsure.iter().filter(|(on, _)| *on == id).map(|(_, a)| a) {
-                (a.row..a.row + a.rows).for_each(|r| (a.column..a.column + a.columns).for_each(|c| { waiting.add(sheet as u32, r as i32 + 1, c as i32 + 1); }));
-            }
-        }
+        let add = |waiting: &mut Waiting, b: &Block| (b.r0..=b.r1).for_each(|r| (b.c0..=b.c1).for_each(|c| { waiting.add(b.sheet, r, c); }));
+        // By place in the workbook: hidden sheets count as well.
+        let ids: Vec<u32> = if self.data_tables.is_empty() { Vec::new() } else { self.every_sheet().into_iter().map(|(id, _)| id).collect() };
+        let (behind, mut others): (Vec<_>, Vec<_>) = self.data_tables.iter().filter_map(|t| {
+            let sheet = ids.iter().position(|id| *id == t.sheet)? as u32;
+            Some((t.behind, Block { sheet, ..t.results }, t.edge.map(|b| Block { sheet, ..b })))
+        }).partition(|t| t.0);
+        behind.iter().for_each(|(_, results, _)| add(&mut waiting, results));
         let Some(formulas) = self.formula_reads() else {
-            // Too many to tell which of them read a cell that waits: any may.
-            for (sheet, _) in self.calculated_sheets() {
+            // Too many to tell which of them read a cell that waits: any may. A result over a Table waits for
+            // a short time only. A data table is not followed in such a workbook, and would be behind again
+            // with the next change: because of one, no formula is marked, only its own results are.
+            let sheets = if slots.is_empty() { Vec::new() } else { self.calculated_sheets() };
+            if !slots.is_empty() {
+                others.iter().for_each(|(_, results, _)| add(&mut waiting, results));
+            }
+            for (sheet, _) in sheets {
                 let Ok(ws) = m.get_model().workbook.worksheet(sheet) else { continue };
                 let formulas = ws.sheet_data.cells().filter(|(_, _, c)| matches!(**c, Cell::CellFormula { .. } | Cell::ArrayFormula { .. } | Cell::SpillCell { .. }));
                 out.extend(formulas.filter(|(row, column, _)| waiting.has(sheet, *row, *column) || slot_of(&m.get_cell_content(sheet, *row, *column).unwrap_or_default()).is_none()).map(|(row, column, _)| (sheet, row, column)));
             }
+            out.extend(waiting.cells());
             return out;
         };
         for _ in 0..MAX_ROUNDS {
@@ -229,13 +256,20 @@ impl Sheets {
                     spread |= slot_of(&content).is_none() && waiting.add(*sheet, *row, *column);
                 }
             }
+            // The results of a data table go by its formulas, though the cells do not say so.
+            others.retain(|(_, results, edge)| {
+                let reads = edge.iter().any(|b| waiting.any_in(b));
+                if reads {
+                    add(&mut waiting, results);
+                    spread = true;
+                }
+                !reads
+            });
             if !spread {
                 break;
             }
         }
-        for ((sheet, column), rows) in waiting.0 {
-            out.extend(rows.into_iter().map(|row| (sheet, row, column)));
-        }
+        out.extend(waiting.cells());
         out
     }
 

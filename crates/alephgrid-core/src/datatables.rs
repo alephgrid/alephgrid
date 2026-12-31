@@ -12,7 +12,7 @@ use ts_rs::TS;
 
 use crate::goalseek::CellPlace;
 use crate::sheetfollow::{area_after, line_after, SheetThing};
-use crate::sheets::trace::Block;
+use crate::sheets::trace::{Block, DataTableCells};
 use crate::sheets::whatif::{input, late, Held, Trial};
 use crate::sheets::{column_name, CellArea, HiddenToo, SheetInput, Sheets};
 use crate::workbook::Workbook;
@@ -213,6 +213,12 @@ impl SheetThing for SheetDataTables {
 
 pub(crate) fn any(conn: &duckdb::Connection) -> Result<bool> {
     let sql = format!("SELECT count(*) FROM _rf_meta WHERE starts_with(key, '{}:') AND contains(value, '\"area\"')", SheetDataTables::KEY);
+    Ok(crate::storage::one(conn, &sql, [], |r| r.get::<_, i64>(0))? > 0)
+}
+
+/// Whether the file says of a data table that its results are from an earlier state.
+pub(crate) fn any_behind(conn: &duckdb::Connection) -> Result<bool> {
+    let sql = format!("SELECT count(*) FROM _rf_meta WHERE starts_with(key, '{}:') AND contains(value, '\"stale\":true')", SheetDataTables::KEY);
     Ok(crate::storage::one(conn, &sql, [], |r| r.get::<_, i64>(0))? > 0)
 }
 
@@ -422,13 +428,23 @@ impl Workbook {
     pub fn recalculate_data_tables(&mut self, sheet: u32) -> Result<Vec<DataTable>> {
         let mut all: SheetDataTables = self.thing(sheet)?;
         self.mutating("sheet_data_tables_recalculate", None, |wb| {
-            for t in &mut all.tables {
-                let Some(values) = wb.data_table_values(sheet, t, ASKED_TIME)? else {
-                    bail!("the data table {} takes too long to work out; use fewer values", crate::xlsxparts::area_ref(&t.area));
-                };
-                wb.derive(|wb| wb.with_sheets(|s| s.set(sheet, &inputs_of(t, &values))))?;
-                t.mark = wb.data_table_mark(sheet, t)?;
-                t.stale = false;
+            // One may read the results of another. Where the marks tell what a table reads, those are
+            // worked out again at the end of the change; in a workbook too large for that, here.
+            for _ in 0..3 {
+                let mut again = false;
+                for t in &mut all.tables {
+                    let Some(values) = wb.data_table_values(sheet, t, ASKED_TIME)? else {
+                        bail!("the data table {} takes too long to work out; use fewer values", crate::xlsxparts::area_ref(&t.area));
+                    };
+                    let other = !{ let s = wb.sheets(); changed_inputs(&s, sheet, t, &values)? }.is_empty();
+                    wb.derive(|wb| wb.with_sheets(|s| s.set(sheet, &inputs_of(t, &values))))?;
+                    t.mark = wb.data_table_mark(sheet, t)?;
+                    t.stale = false;
+                    again |= other && t.mark == wb.mark_of_now();
+                }
+                if !again || all.tables.len() == 1 {
+                    break;
+                }
             }
             wb.put_thing(sheet, &all)
         })?;
@@ -442,7 +458,13 @@ impl Workbook {
 
     fn data_table_mark(&self, sheet: u32, t: &DataTable) -> Result<String> {
         let s = self.sheets();
-        Readers::of(&s).map(|r| r.mark(&s, sheet, t)).transpose().map(Option::unwrap_or_default)
+        Ok(Readers::of(&s).map(|r| r.mark(&s, sheet, t)).transpose()?.unwrap_or_else(|| self.mark_of_now()))
+    }
+
+    /// The mark of a table worked out by the change in progress, in a workbook with too many formulas to
+    /// tell what the table reads: it holds for this change only.
+    fn mark_of_now(&self) -> String {
+        format!("at {}", self.txn_revision)
     }
 
     /// Run `f` as the workbook's own doing: locks stand against people, not against results.
@@ -453,25 +475,34 @@ impl Workbook {
         out
     }
 
-    /// The results of data tables that may be out of date, by the id of their sheet: those of all
-    /// while the check of a file is not done, and those of tables that take too long to follow.
-    pub(crate) fn data_tables_behind(&self) -> Vec<(u32, CellArea)> {
+    /// The data tables of all sheets, and which of them may be out of date: all while the check of a file is
+    /// not done, and those that take too long to follow.
+    pub(crate) fn data_table_cells(&self) -> Result<Vec<DataTableCells>> {
         let all = self.unmended.is_some();
-        // When that cannot be read, the tables are looked at one by one.
-        if !any(&self.conn).unwrap_or(true) {
-            return Vec::new();
+        let mut q = self.conn.prepare_cached("SELECT key, value FROM _rf_meta WHERE starts_with(key, 'sheet_data_tables:') ORDER BY key")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<duckdb::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (key, value) in rows {
+            let Some(sheet) = key.rsplit(':').next().and_then(|id| id.parse().ok()) else { continue };
+            for t in read_setting(&key, Some(&value)).unwrap_or_default().tables {
+                let from_1 = |a: &CellArea| Block { sheet: 0, r0: a.row as i32 + 1, c0: a.column as i32 + 1, r1: (a.row + a.rows) as i32, c1: (a.column + a.columns) as i32 };
+                let edge = [CellArea { rows: 1, ..t.area }, CellArea { columns: 1, ..t.area }].map(|a| from_1(&a));
+                out.push(DataTableCells { sheet, results: from_1(&t.results()), edge, behind: all || t.stale });
+            }
         }
-        let ids: Vec<u32> = self.sheets().every_sheet().into_iter().map(|(id, _)| id).collect();
-        let of = |id: u32| crate::sheetfollow::stored::<SheetDataTables>(&self.conn, id).ok().flatten().unwrap_or_default();
-        ids.into_iter().flat_map(|id| of(id).tables.iter().filter(|t| all || t.stale).map(|t| (id, t.results())).collect::<Vec<_>>()).collect()
+        Ok(out)
     }
 
     /// Mark the results that are out of date now, and take the mark off the others.
     pub(crate) fn mark_data_tables(&mut self) {
-        let behind = self.data_tables_behind();
-        let other = self.sheets().set_unsure(behind);
-        // The marks changed, whether or not a value did.
-        self.derived_sheets |= other;
+        match self.data_table_cells() {
+            Ok(tables) => {
+                let other = self.sheets().set_data_tables(tables);
+                // The marks changed, whether or not a value did.
+                self.derived_sheets |= other;
+            }
+            Err(e) => eprintln!("alephgrid-core: could not read the data tables, so their marks stay as they are: {e:#}"),
+        }
     }
 
     /// Work the data tables out again whose inputs the change in progress touched, as part of it.
@@ -499,7 +530,8 @@ impl Workbook {
                     let readers = Readers::of(&s);
                     all.tables.iter().map(|t| readers.as_ref().map(|r| r.mark(&s, info.index, t)).transpose()).collect::<Result<_>>()?
                 };
-                let due: Vec<usize> = (0..all.tables.len()).filter(|i| !all.tables[*i].stale && marks[*i].as_ref() != Some(&all.tables[*i].mark)).collect();
+                let now = self.mark_of_now();
+                let due: Vec<usize> = (0..all.tables.len()).filter(|i| !all.tables[*i].stale && marks[*i].as_ref().unwrap_or(&now) != &all.tables[*i].mark).collect();
                 if due.is_empty() {
                     continue;
                 }

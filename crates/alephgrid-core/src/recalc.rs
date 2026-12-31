@@ -37,7 +37,9 @@ const WAITING: &str = "waiting_cells";
 /// `_rf_meta` key of the Tables, in lower case, whose grid may show rows that its filters and
 /// sort would not give, while formulas read them (see [`Workbook::note_shown_rows`]).
 const SHOWN_ROWS: &str = "shown_rows";
-/// What is noted under it. `at` is the revision of the workbook: versions up to 0.6.0 leave the note as
+/// The same note once more. 0.7.0 writes a list of its own in the place of the first, and leaves this one.
+const SHOWN_ROWS_KEPT: &str = "shown_rows_kept";
+/// What is noted under them. `at` is the revision of the workbook: versions up to 0.6.0 leave the note as
 /// it is when they change something, and so it tells that one of them wrote after this one.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ShownRows {
@@ -51,13 +53,26 @@ fn shown_note(conn: &Connection) -> Option<ShownRows> {
 
 /// The last revision that a version which calculates hidden sheets is known to have made, or 0.
 pub(crate) fn checked_until(conn: &Connection) -> u64 {
-    shown_note(conn).map_or(0, |n| n.at)
+    let note = |key: &str| storage::meta_get(conn, key).ok().flatten();
+    let Some(first) = note(SHOWN_ROWS) else { return 0 };
+    let at = |v: &str| serde_json::from_str::<ShownRows>(v).ok().map(|n| n.at);
+    at(&first).or_else(|| at(&note(SHOWN_ROWS_KEPT)?)).unwrap_or(0)
+}
+
+fn note_shown(conn: &Connection, note: &ShownRows) -> Result<()> {
+    let note = serde_json::to_string(note)?;
+    let sql = format!("UPDATE _rf_meta SET value = ? WHERE key IN ('{SHOWN_ROWS}', '{SHOWN_ROWS_KEPT}')");
+    if conn.prepare_cached(&sql)?.execute([&note])? < 2 {
+        storage::meta_set(conn, SHOWN_ROWS, &note)?;
+        storage::meta_set(conn, SHOWN_ROWS_KEPT, &note)?;
+    }
+    Ok(())
 }
 
 /// The note holds for the change that makes `revision` as well.
 pub(crate) fn keep_shown_note(conn: &Connection, revision: u64) -> Result<()> {
     match shown_note(conn).filter(|n| n.at + 1 == revision) {
-        Some(n) => storage::meta_set(conn, SHOWN_ROWS, &serde_json::to_string(&ShownRows { at: revision, ..n })?),
+        Some(n) => note_shown(conn, &ShownRows { at: revision, ..n }),
         None => Ok(()),
     }
 }
@@ -165,6 +180,12 @@ pub(crate) fn block_columns_used(cells: &[TableCell], in_use: &BTreeSet<u32>) ->
 }
 
 impl Reader {
+    /// Whether something is marked beside the results over Tables that `waiting` names: by the file,
+    /// which says of a data table that it is behind, or in memory only. Asked in the snapshot of the rows.
+    fn marked_otherwise(&self, db: &crate::reads::Db) -> Result<bool> {
+        Ok(db.shared.marks_unsaved.load(Ordering::SeqCst) || crate::datatables::any_behind(db.conn)?)
+    }
+
     /// How many cells wait for a result.
     pub fn waiting_cells(&self) -> Result<usize> {
         Ok(waiting(self.connection())?.len())
@@ -174,7 +195,7 @@ impl Reader {
     /// none did, whatever has changed since.
     pub fn nothing_waits(&self) -> Result<(u64, bool)> {
         let db = self.db();
-        db.snapshot(|| Ok((storage::revision(db.conn)?, waiting(db.conn)?.is_empty() && !db.shared.marks_unsaved.load(Ordering::SeqCst))))
+        db.snapshot(|| Ok((storage::revision(db.conn)?, waiting(db.conn)?.is_empty() && !self.marked_otherwise(&db)?)))
     }
 
     /// [`Self::rows_behind`] without the cells.
@@ -205,7 +226,7 @@ impl Reader {
                 return Ok(None);
             }
             let slots: HashSet<u32> = waiting(db.conn)?.into_keys().collect();
-            let any = !slots.is_empty() || db.shared.marks_unsaved.load(Ordering::SeqCst);
+            let any = !slots.is_empty() || self.marked_otherwise(&db)?;
             if !any && storage::revision(db.conn)? == since {
                 return Ok(None);
             }
@@ -441,8 +462,14 @@ impl Workbook {
         doubted.extend(lost);
         if !mended {
             // A number from an address that was out of date as well.
-            let late = self.shown_too_late(u64::MAX).unwrap_or_default();
-            let held: BTreeSet<u32> = without.into_iter().chain(late.into_keys()).collect();
+            let late: Vec<u32> = match self.shown_too_late(u64::MAX) {
+                Ok(late) => late.into_keys().collect(),
+                Err(e) => {
+                    eprintln!("alephgrid-core: could not tell which numbers come from an address that was out of date, so all are held back: {e:#}");
+                    self.sheets().slot_cells().into_iter().map(|p| p.slot).collect()
+                }
+            };
+            let held: BTreeSet<u32> = without.into_iter().chain(late).collect();
             doubted.extend(&held);
             self.unmended = Some(held);
         }
@@ -571,7 +598,7 @@ impl Workbook {
         // The note would say that this version saw to everything.
         if self.unmended.is_none() && self.shown_rows.as_ref() != Some(&tables) {
             let note = ShownRows { at: storage::revision(&self.conn)?, tables: tables.clone() };
-            storage::meta_set(&self.conn, SHOWN_ROWS, &serde_json::to_string(&note)?)?;
+            note_shown(&self.conn, &note)?;
             self.shown_rows = Some(tables);
         }
         Ok(())
@@ -601,15 +628,16 @@ impl Workbook {
         self.doubted.clear();
         // What the check did not see is still marked in memory only.
         let held = self.unmended.clone().unwrap_or_default();
-        if std::mem::replace(&mut self.unsaved, held) != self.unsaved || self.unmended.is_some() {
+        // Contents that came in place of others end the check that failed on those.
+        let told = self.shared().marks_unsaved.load(Ordering::SeqCst);
+        if std::mem::replace(&mut self.unsaved, held) != self.unsaved || self.unmended.is_some() || told {
             self.show_waiting(self.waiting.clone());
         }
     }
 
     fn show_waiting(&mut self, waiting: Waiting) {
-        self.shared().marks_unsaved.store(!self.unsaved.is_empty(), Ordering::SeqCst);
-        let unsure = self.data_tables_behind();
-        self.sheets().set_unsure(unsure);
+        self.shared().marks_unsaved.store(!self.unsaved.is_empty() || self.unmended.is_some(), Ordering::SeqCst);
+        self.mark_data_tables();
         self.sheets().set_waiting(waiting.keys().chain(&self.unsaved).copied().collect());
         self.waiting = waiting;
     }

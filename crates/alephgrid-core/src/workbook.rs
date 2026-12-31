@@ -569,7 +569,7 @@ impl Workbook {
             if sheets_changed {
                 self.settle_data_tables()?;
             }
-            if sheets_changed || self.sheets().any_unsure() {
+            if sheets_changed || self.sheets().has_data_tables() {
                 self.mark_data_tables();
             }
             self.check_table_locks(m.op)?;

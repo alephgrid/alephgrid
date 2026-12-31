@@ -278,17 +278,16 @@ impl Sheets {
         self.refusals = refusals;
     }
 
-    pub(crate) fn any_unsure(&self) -> bool {
-        !self.unsure.is_empty()
+    pub(crate) fn has_data_tables(&self) -> bool {
+        !self.data_tables.is_empty()
     }
 
-    /// Cells that are marked like those that wait, by sheet id (see the field).
-    /// Returns whether they are others than before.
-    pub(crate) fn set_unsure(&mut self, cells: Vec<(u32, super::CellArea)>) -> bool {
-        let other = self.unsure != cells;
+    /// The data tables as they are now. Returns whether they are others than before.
+    pub(crate) fn set_data_tables(&mut self, tables: Vec<super::trace::DataTableCells>) -> bool {
+        let other = self.data_tables != tables;
         if other {
             self.changes += 1;
-            self.unsure = cells;
+            self.data_tables = tables;
             self.waiting_cells.take();
         }
         other
