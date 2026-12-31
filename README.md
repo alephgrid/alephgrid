@@ -107,7 +107,7 @@ Windows](docs/OPERATIONS.md#windows).
 
 **Check a download** (releases after 0.7.0-rc.1) with [cosign](https://github.com/sigstore/cosign), for
 example `SHA256SUMS`; [more, and what it shows](docs/OPERATIONS.md#check-who-built-a-download):
-`cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/CIRCLECI_PROJECT_ID/pipeline-definitions/CIRCLECI_PIPELINE_DEFINITION_ID --certificate-oidc-issuer https://oidc.circleci.com/org/CIRCLECI_ORGANIZATION_ID SHA256SUMS`
+`cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/c4504935-cf49-492d-b833-4af3ee0f2dde/pipeline-definitions/266aeef3-3829-5fe0-adeb-65a667c49bf3 --certificate-oidc-issuer https://oidc.circleci.com/org/88c3dc48-7d14-428d-9f5d-0e4a1c7c2a39 SHA256SUMS`
 
 To let an agent in, open a workbook, choose **Connect agent**, and copy the command it shows. For
 Claude Code it looks like this:

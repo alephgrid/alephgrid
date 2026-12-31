@@ -18,8 +18,8 @@ set -euo pipefail
 # Who signs: this project on CircleCI. People type these two values to verify a download, so they
 # also stand in the files of `documents`. Change them in all places together. They are not secret:
 # every certificate holds them.
-issuer="https://oidc.circleci.com/org/CIRCLECI_ORGANIZATION_ID"
-identity="https://circleci.com/api/v2/projects/CIRCLECI_PROJECT_ID/pipeline-definitions/CIRCLECI_PIPELINE_DEFINITION_ID"
+issuer="https://oidc.circleci.com/org/88c3dc48-7d14-428d-9f5d-0e4a1c7c2a39"
+identity="https://circleci.com/api/v2/projects/c4504935-cf49-492d-b833-4af3ee0f2dde/pipeline-definitions/266aeef3-3829-5fe0-adeb-65a667c49bf3"
 documents="README.md docs/OPERATIONS.md"
 
 fail() { echo "signing: $*" >&2; exit 1; }

@@ -326,7 +326,7 @@ An archive has its signature beside it on the
 `.sigstore.json` at the end. Download both and type, on one line:
 
 ```sh
-cosign verify-blob --bundle alephgrid-X.Y.Z-TARGET.tar.gz.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/CIRCLECI_PROJECT_ID/pipeline-definitions/CIRCLECI_PIPELINE_DEFINITION_ID --certificate-oidc-issuer https://oidc.circleci.com/org/CIRCLECI_ORGANIZATION_ID alephgrid-X.Y.Z-TARGET.tar.gz
+cosign verify-blob --bundle alephgrid-X.Y.Z-TARGET.tar.gz.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/c4504935-cf49-492d-b833-4af3ee0f2dde/pipeline-definitions/266aeef3-3829-5fe0-adeb-65a667c49bf3 --certificate-oidc-issuer https://oidc.circleci.com/org/88c3dc48-7d14-428d-9f5d-0e4a1c7c2a39 alephgrid-X.Y.Z-TARGET.tar.gz
 ```
 
 It must print `Verified OK`. For Windows the file is `alephgrid-X.Y.Z-x86_64-pc-windows-msvc.zip`.
@@ -335,14 +335,14 @@ Every other file is covered by the signed list of checksums. That includes the S
 then the files that you have:
 
 ```sh
-cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/CIRCLECI_PROJECT_ID/pipeline-definitions/CIRCLECI_PIPELINE_DEFINITION_ID --certificate-oidc-issuer https://oidc.circleci.com/org/CIRCLECI_ORGANIZATION_ID SHA256SUMS
+cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/c4504935-cf49-492d-b833-4af3ee0f2dde/pipeline-definitions/266aeef3-3829-5fe0-adeb-65a667c49bf3 --certificate-oidc-issuer https://oidc.circleci.com/org/88c3dc48-7d14-428d-9f5d-0e4a1c7c2a39 SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS      # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
 ```
 
 The Docker image:
 
 ```sh
-cosign verify --certificate-identity https://circleci.com/api/v2/projects/CIRCLECI_PROJECT_ID/pipeline-definitions/CIRCLECI_PIPELINE_DEFINITION_ID --certificate-oidc-issuer https://oidc.circleci.com/org/CIRCLECI_ORGANIZATION_ID ghcr.io/alephgrid/alephgrid:X.Y.Z
+cosign verify --certificate-identity https://circleci.com/api/v2/projects/c4504935-cf49-492d-b833-4af3ee0f2dde/pipeline-definitions/266aeef3-3829-5fe0-adeb-65a667c49bf3 --certificate-oidc-issuer https://oidc.circleci.com/org/88c3dc48-7d14-428d-9f5d-0e4a1c7c2a39 ghcr.io/alephgrid/alephgrid:X.Y.Z
 ```
 
 **What it does not show.** The two long values name the project on CircleCI, not a release. A person
