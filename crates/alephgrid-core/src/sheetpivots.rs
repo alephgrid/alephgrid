@@ -33,7 +33,7 @@ use crate::recalc::READ_WITHIN_CHANGE;
 use crate::reports::{aggregate_of, Measure};
 use crate::sheetfollow::{area_after, line_after, SheetThing};
 use crate::sheetrules::inside;
-use crate::sheets::{column_name, CellArea, TypedColumn, MAX_COLUMNS, MAX_ROWS};
+use crate::sheets::{column_name, CellArea, HiddenToo, TypedColumn, MAX_COLUMNS, MAX_ROWS};
 use crate::sql::ident;
 use crate::storage;
 use crate::table_formula::CellValue;
@@ -1330,9 +1330,12 @@ impl Workbook {
     pub(crate) fn sync_pivots(&mut self) -> Result<()> {
         // A pivot may read cells that read another pivot; one that reads itself stops here.
         for _ in 0..4 {
+            // On hidden sheets, and over their cells, as well.
+            let hidden = HiddenToo::new();
             if !any_pivots(&self.conn)? || !self.sync_pivots_once()? {
                 break;
             }
+            drop(hidden);
             self.save_sheets()?;
             self.sync_links()?;
         }

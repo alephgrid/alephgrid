@@ -111,8 +111,7 @@ impl Places {
     pub(crate) fn load(db: &Db) -> Result<Places> {
         let (ids, names) = {
             let sheets = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<(u32, String)> = sheets.list().into_iter().map(|s| (s.id, s.name)).collect();
-            (ids, sheets.names())
+            (sheets.every_sheet(), sheets.names())
         };
         let mut places = Places { tables: crate::sheettables::placed_tables(db, &ids)?, names: HashMap::new() };
         for n in names {

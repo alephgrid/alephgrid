@@ -1487,7 +1487,7 @@ impl Sheets {
                 let mut copy = UserModel::from_bytes(&m.to_bytes(), LANG).map_err(|e| anyhow!(e))?;
                 copy.set_hidden_formulas(self.hidden_formulas.clone());
                 for placed in self.slot_cells() {
-                    let Some((index, _)) = self.visible_sheet(&placed.cell.sheet) else { continue };
+                    let Some((index, _)) = self.calculated_sheet(&placed.cell.sheet) else { continue };
                     let (row, column) = (placed.cell.row as i32, placed.cell.column as i32);
                     let shown = m.get_formatted_cell_value(index, row, column).unwrap_or_default();
                     let value = match (m.get_cell_type(index, row, column), m.get_model().get_cell_value_by_index(index, row, column)) {

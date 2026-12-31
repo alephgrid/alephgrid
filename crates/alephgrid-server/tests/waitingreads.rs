@@ -912,3 +912,29 @@ async fn issue_393_a_total_on_a_hidden_sheet_follows_its_table() {
     }
     server.stop().await;
 }
+
+/// A cell of a hidden sheet lies between a waiting cell and the one an agent reads, and a total on
+/// that sheet waits itself. Neither earlier value is passed off as exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_cells_behind_a_hidden_sheet_are_marked_while_they_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let calc = hidden_later(&mut ws, "=Report!B1*2").await;
+    ws.ok("sheet_set", json!({ "sheet": calc, "inputs": [{ "row": 1, "column": 0, "value": "=MAX(sales[amount])+0" }] })).await;
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": [{ "row": 6, "column": 5, "value": "=Calc!A1" }, { "row": 6, "column": 6, "value": "=Calc!A2" }] })).await;
+    settled(&mut ws, p.report).await;
+    ws.ok("sheet_hide", json!({ "sheet": calc })).await;
+    let args = json!({ "workbook": wb, "sheet": "Report", "range": "F7:G7" });
+    let before = mcp.tool("read_sheet", args.clone()).await;
+    assert_eq!((numbers(&before), &before["exact"]), (vec![vec![Some(192.0), Some(96.0)]], &json!(true)), "{before}");
+    let mut held = Some(change_and_hold(&server, &wb, p.view, "amount", "500", true).await);
+    let v = mcp.read(&mut held, "read_sheet", args.clone()).await;
+    assert_eq!((&v["exact"], named(&v)), (&json!(false), BTreeSet::from([(6, 5), (6, 6)])), "{v}");
+    assert!(held.is_some(), "the cells waited all the time");
+    drop(held);
+    settled(&mut ws, p.report).await;
+    let after = mcp.tool("read_sheet", args).await;
+    assert_eq!((numbers(&after), &after["exact"]), (vec![vec![Some(1000.0), Some(500.0)]], &json!(true)), "{after}");
+    server.stop().await;
+}

@@ -49,6 +49,20 @@ impl Sheets {
         sheets.into_iter().enumerate().find(|(_, p)| p.state == "visible" && p.name.to_lowercase() == wanted).map(|(i, p)| (i as u32, p.name))
     }
 
+    /// Index and name of every sheet that is calculated: all of them, but not those the engine keeps
+    /// for itself. A hidden sheet is not shown, and its formulas still count.
+    pub(crate) fn calculated_sheets(&self) -> Vec<(u32, String)> {
+        let sheets = self.model.as_ref().map(|m| m.get_worksheets_properties()).unwrap_or_default();
+        let own = |name: &str| name == LINK_SHEET || name.starts_with(SPILL_PREFIX);
+        sheets.into_iter().enumerate().filter(|(_, p)| p.state == "visible" || !own(&p.name)).map(|(i, p)| (i as u32, p.name)).collect()
+    }
+
+    /// [`Self::visible_sheet`] for a formula: it reads hidden sheets as well.
+    pub(crate) fn calculated_sheet(&self, name: &str) -> Option<(u32, String)> {
+        let wanted = name.to_lowercase();
+        self.calculated_sheets().into_iter().find(|(_, n)| n.to_lowercase() == wanted)
+    }
+
     pub fn anchor(&self, anchor: u32) -> Anchor {
         let (Some(m), Some(sheet)) = (self.model.as_ref(), self.link_sheet()) else { return Anchor::Missing };
         let content = m.get_cell_content(sheet, anchor as i32, 1).unwrap_or_default();
@@ -79,9 +93,9 @@ impl Sheets {
         out.map_err(|e| anyhow!(e))
     }
 
-    /// The computed value of a cell on a visible sheet; `None` when there is no such sheet.
+    /// The computed value of a cell, also on a hidden sheet; `None` when there is no such sheet.
     pub fn cell_value(&self, cell: &CellRef) -> Option<CellValue> {
-        let (index, _) = self.visible_sheet(&cell.sheet)?;
+        let (index, _) = self.calculated_sheet(&cell.sheet)?;
         self.value_at(index, cell.row, cell.column)
     }
 
@@ -263,20 +277,20 @@ impl Sheets {
         })
     }
 
-    /// Formulas on the visible sheets that point into a Table without being table cells:
+    /// Formulas on the sheets, hidden ones included, that point into a Table without being table cells:
     /// those a paste, a fill, a sheet operation or an import put there.
     pub(crate) fn stray_formulas(&self) -> Vec<(u32, CellRef, String)> {
         let Some(m) = self.model.as_ref().filter(|_| !self.table_areas.is_empty()) else { return Vec::new() };
         let mut out = Vec::new();
-        for info in self.list() {
-            let Ok(ws) = m.get_model().workbook.worksheet(info.index) else { continue };
+        for (index, name) in self.calculated_sheets() {
+            let Ok(ws) = m.get_model().workbook.worksheet(index) else { continue };
             for (row, column, cell) in ws.sheet_data.cells() {
                 if !matches!(*cell, Cell::CellFormula { .. } | Cell::ArrayFormula { .. }) {
                     continue;
                 }
-                let content = m.get_cell_content(info.index, row, column).unwrap_or_default();
-                if slot_of(&content).is_none() && self.reads_table_area(&info.name, &content) {
-                    out.push((info.index, CellRef { sheet: info.name.clone(), row: row as u32, column: column as u32 }, content));
+                let content = m.get_cell_content(index, row, column).unwrap_or_default();
+                if slot_of(&content).is_none() && self.reads_table_area(&name, &content) {
+                    out.push((index, CellRef { sheet: name.clone(), row: row as u32, column: column as u32 }, content));
                 }
             }
         }
@@ -337,15 +351,14 @@ impl Sheets {
         out
     }
 
-    /// Used rows of a visible sheet, by name.
+    /// Used rows of a sheet, by name.
     pub(crate) fn used_rows(&self, sheet: &str) -> u32 {
-        let wanted = sheet.to_lowercase();
-        self.list().into_iter().find(|s| s.name.to_lowercase() == wanted).map_or(0, |s| s.rows)
+        self.model.as_ref().zip(self.calculated_sheet(sheet)).map_or(0, |(m, (index, _))| super::used_size(m, index).0)
     }
 
     /// Append the values of columns `first..=last` of a sheet to `rows`, from row `row` down.
     pub(crate) fn append_values(&self, sheet: &str, row: u32, first: u32, last: u32, rows: &mut [Vec<CellValue>]) {
-        let index = self.visible_sheet(sheet).map(|(i, _)| i);
+        let index = self.calculated_sheet(sheet).map(|(i, _)| i);
         for (i, out) in rows.iter_mut().enumerate() {
             for column in first..=last {
                 out.push(index.and_then(|s| self.value_at(s, row + i as u32, column)).unwrap_or(CellValue::Blank));
@@ -418,19 +431,19 @@ impl Sheets {
         Ok(out)
     }
 
-    /// Every table cell on the visible sheets, in sheet, row, column order.
+    /// Every table cell on the sheets, hidden ones included, in sheet, row, column order.
     pub fn slot_cells(&self) -> Vec<SlotCell> {
         let Some(m) = self.model.as_ref() else { return Vec::new() };
         let mut out = Vec::new();
-        for info in self.list() {
-            let Ok(ws) = m.get_model().workbook.worksheet(info.index) else { continue };
+        for (index, name) in self.calculated_sheets() {
+            let Ok(ws) = m.get_model().workbook.worksheet(index) else { continue };
             for (row, column, cell) in ws.sheet_data.cells() {
                 if !matches!(*cell, Cell::CellFormula { .. } | Cell::ArrayFormula { .. }) {
                     continue;
                 }
-                let content = m.get_cell_content(info.index, row, column).unwrap_or_default();
+                let content = m.get_cell_content(index, row, column).unwrap_or_default();
                 if let Some(slot) = slot_of(&content) {
-                    out.push(SlotCell { cell: CellRef { sheet: info.name.clone(), row: row as u32, column: column as u32 }, slot });
+                    out.push(SlotCell { cell: CellRef { sheet: name.clone(), row: row as u32, column: column as u32 }, slot });
                 }
             }
         }
@@ -514,7 +527,7 @@ impl Sheets {
         let model = m.get_model();
         let wb = &model.workbook;
         let names = wb.get_defined_names_with_scope();
-        let sheet_index = |name: &str| -> Option<u32> { self.visible_sheet(name).map(|(i, _)| i) };
+        let sheet_index = |name: &str| -> Option<u32> { self.calculated_sheet(name).map(|(i, _)| i) };
         let mut found = BTreeSet::new();
         let mut seen: HashSet<(u32, i32, i32)> = HashSet::new();
         let mut queue: VecDeque<(u32, i32, i32)> = VecDeque::new();

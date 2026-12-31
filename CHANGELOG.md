@@ -233,6 +233,19 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   does not go back fully: `15%`, or another input that brings a format, typed over a cell that a formula
   fills and that has a format of its own. Undo leaves the new format there, and Undo of the change that gave
   the cell its own format is refused, as before the upgrade.
+- **Formulas on a hidden sheet are calculated like all others** (#393). In 0.6.0 and earlier, a formula over
+  a Table was not worked out again while its sheet was hidden. A cell on another sheet that showed the
+  result kept the earlier number, with no mark, and an agent was told that the number was exact. Now
+  hiding a sheet changes only what you see. The same is corrected for formulas that read a Table by address
+  when that Table's sheet is hidden, for pivot tables and data tables on a hidden sheet, and for exported
+  files, where such a result was `#REF!`. A change of a Table that a pivot table on a hidden sheet reads
+  was refused. Now it goes through.
+  - Totals that are wrong for this reason are marked as waiting when the workbook is opened, and are then
+    worked out. You do not have to show the sheet.
+  - **One thing is not repaired.** When a sheet was hidden, formulas over Tables and calculated columns that
+    read a cell on it had that reference replaced by `#REF!` for good. Hiding no longer does this, but look
+    for `#REF!` in workbooks with hidden sheets and enter those references again.
+  - A column that a formula on a hidden sheet reads can no longer be deleted, as with a visible sheet.
 
 ### New: a plugin for agents
 

@@ -14,7 +14,7 @@ use crate::goalseek::CellPlace;
 use crate::sheetfollow::{area_after, line_after, SheetThing};
 use crate::sheets::trace::Block;
 use crate::sheets::whatif::{input, late, Held, Trial};
-use crate::sheets::{column_name, CellArea, SheetInput, Sheets};
+use crate::sheets::{column_name, CellArea, HiddenToo, SheetInput, Sheets};
 use crate::workbook::Workbook;
 use crate::Reader;
 
@@ -422,6 +422,8 @@ impl Workbook {
             return Ok(());
         }
         let until = Instant::now() + FOLLOW_TIME;
+        // Those on a hidden sheet follow as well: what is shown may read them.
+        let _hidden = HiddenToo::new();
         // A table may read the results of another.
         for _ in 0..3 {
             let mut changed = false;

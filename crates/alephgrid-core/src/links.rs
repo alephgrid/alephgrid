@@ -712,11 +712,11 @@ impl Workbook {
             let sheets = self.sheets();
             for l in &old {
                 let now = match sheets.anchor(l.anchor) {
-                    Anchor::At(c) => sheets.visible_sheet(&c.sheet).map(|(_, sheet)| CellRef { sheet, ..c }),
+                    Anchor::At(c) => sheets.calculated_sheet(&c.sheet).map(|(_, sheet)| CellRef { sheet, ..c }),
                     Anchor::Gone => None,
                     Anchor::Missing => {
                         missing.insert(l.anchor);
-                        sheets.visible_sheet(&l.cell.sheet).map(|(_, sheet)| CellRef { sheet, ..l.cell.clone() })
+                        sheets.calculated_sheet(&l.cell.sheet).map(|(_, sheet)| CellRef { sheet, ..l.cell.clone() })
                     }
                 };
                 if now.as_ref() != Some(&l.cell) {
@@ -746,13 +746,13 @@ impl Workbook {
                 }
             }
         }
-        // 2. One anchor per cell read on a visible sheet, keeping existing anchors in place.
+        // 2. One anchor per cell read on a sheet, keeping existing anchors in place.
         let mut wanted: Vec<(CellRef, BTreeSet<String>)> = Vec::new();
         {
             let sheets = self.sheets();
             for (t, _, f) in &formulas {
                 for c in cells_read(f) {
-                    let Some((_, sheet)) = sheets.visible_sheet(&c.sheet) else { continue };
+                    let Some((_, sheet)) = sheets.calculated_sheet(&c.sheet) else { continue };
                     let c = CellRef { sheet, ..c };
                     match wanted.iter_mut().find(|(w, _)| w.same(&c)) {
                         Some((_, readers)) => { readers.insert(t.clone()); }
@@ -761,7 +761,7 @@ impl Workbook {
                 }
             }
             for c in slot_reads(cells) {
-                let Some((_, sheet)) = sheets.visible_sheet(&c.sheet) else { continue };
+                let Some((_, sheet)) = sheets.calculated_sheet(&c.sheet) else { continue };
                 let c = CellRef { sheet, ..c };
                 if !wanted.iter().any(|(w, _)| w.same(&c)) {
                     wanted.push((c, BTreeSet::new()));

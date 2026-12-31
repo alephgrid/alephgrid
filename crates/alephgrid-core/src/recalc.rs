@@ -264,10 +264,17 @@ impl Workbook {
     /// wrong totals (#285, #286): it gets the note, and every formula over a Table waits. When
     /// this fails those cells are shown as out of date all the same, and the next change writes the
     /// marks: it must not keep the file from opening.
+    ///
+    /// A cell in use without any result waits too. Versions up to 0.6.0 dropped the results of
+    /// formulas on hidden sheets, and the sheets kept showing the earlier ones (#393).
     pub(crate) fn doubt_shown_rows(&mut self) {
         let noted = shown_rows(&self.conn);
         self.shown_rows = noted.clone();
-        if noted.as_ref().is_some_and(BTreeSet::is_empty) {
+        let lost = self.without_result().unwrap_or_else(|e| {
+            eprintln!("alephgrid-core: could not tell which formulas have no result: {e:#}");
+            BTreeSet::new()
+        });
+        if noted.as_ref().is_some_and(BTreeSet::is_empty) && lost.is_empty() {
             return;
         }
         self.doubted = match &noted {
@@ -275,10 +282,11 @@ impl Workbook {
             // Any Table, when it cannot be told which are sorted or filtered.
             None => self.sorted_or_filtered().or_else(|_| storage::user_tables(&self.conn).map(|all| all.iter().map(|t| t.to_lowercase()).collect())).unwrap_or_default(),
         };
-        let doubted = self.doubted_cells(noted.is_none()).unwrap_or_else(|e| {
+        let mut doubted = self.doubted_cells(noted.is_none()).unwrap_or_else(|e| {
             eprintln!("alephgrid-core: could not tell which formulas read rows that were still shown, so all count: {e:#}");
             self.sheets().slot_cells().into_iter().map(|p| p.slot).collect()
         });
+        doubted.extend(lost);
         match self.mark_doubted(&doubted) {
             Ok(()) => self.doubted.clear(),
             Err(e) => {
@@ -288,6 +296,17 @@ impl Workbook {
                 self.load_waiting();
             }
         }
+    }
+
+    /// The cells in use that have no result and do not wait for one.
+    fn without_result(&self) -> Result<BTreeSet<u32>> {
+        let mut lost: BTreeSet<u32> = storage::table_cells(&self.conn)?.into_iter().filter(|c| c.value.is_none() && !self.waiting.contains_key(&c.slot)).map(|c| c.slot).collect();
+        // Those of deleted formulas are kept for undo and are on no sheet.
+        if !lost.is_empty() {
+            let in_use: BTreeSet<u32> = self.sheets().slot_cells().into_iter().map(|p| p.slot).collect();
+            lost.retain(|slot| in_use.contains(slot));
+        }
+        Ok(lost)
     }
 
     /// The Tables, in lower case, whose grid need not show every record in the stored order.
