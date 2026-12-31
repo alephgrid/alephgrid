@@ -712,7 +712,7 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
         // Sheet reads name their waiting cells themselves; the rows of a Table in a range come
         // through here again.
         Request::Sheet { .. } | Request::Range { .. } => read_once(r, label, req),
-        Request::Table { .. } | Request::Query { .. } | Request::Analysis { .. } => settled_rows(r, req, || read_once(r, label, req)),
+        Request::Table { .. } | Request::Query { .. } | Request::Analysis { .. } => settled_rows(r, req, READ_AGAIN_WITHIN, || read_once(r, label, req)),
     }
 }
 
@@ -724,8 +724,8 @@ const READ_AGAIN_WITHIN: Duration = Duration::from_secs(1);
 /// The rows `read` takes from Tables, marked when a column they go by reads a sheet cell that
 /// still waits for a new result (#321). Rows and mark are of one revision: after a change in
 /// between the rows are read again, and when that does not end they are marked too. Never waits for
-/// a change that is being made.
-fn settled_rows(r: &alephgrid_core::Reader, req: &Request, read: impl Fn() -> Result<Computed>) -> Result<Computed> {
+/// a change that is being made. `within`: see [`READ_AGAIN_WITHIN`].
+fn settled_rows(r: &alephgrid_core::Reader, req: &Request, within: Duration, read: impl Fn() -> Result<Computed>) -> Result<Computed> {
     let started = std::time::Instant::now();
     let mut reads = 1;
     loop {
@@ -740,7 +740,7 @@ fn settled_rows(r: &alephgrid_core::Reader, req: &Request, read: impl Fn() -> Re
         let behind = r.rows_behind(&columns_read(req, &c), since)?;
         match behind.state {
             alephgrid_core::CellsBehind::AtRest => return Ok(c),
-            alephgrid_core::CellsBehind::Moved if reads < ROW_READS && started.elapsed() < READ_AGAIN_WITHIN => {
+            alephgrid_core::CellsBehind::Moved if reads < ROW_READS && started.elapsed() < within => {
                 reads += 1;
                 continue;
             }
@@ -3167,11 +3167,12 @@ mod tests {
             assert!(wb.borrow_mut().store_results(results).unwrap().revision.is_some());
         };
         // Reads `offers`. During the first `times` reads the cell waits, and its result is stored
-        // right after the rows were taken.
-        let read = |columns: &[&str], times: usize| {
+        // right after the rows were taken. `within` is how long the rows may be read again: the time a
+        // machine takes must not decide what is checked here.
+        let read_within = |columns: &[&str], times: usize, within: Duration| {
             let req = Request::Table { workbook: String::new(), table: "offers".into(), columns: columns.iter().map(|c| c.to_string()).collect(), filters: vec![], sort: vec![], offset: 0, limit: 10 };
             reads.set(0);
-            let c = settled_rows(&r, &req, || {
+            let c = settled_rows(&r, &req, within, || {
                 reads.set(reads.get() + 1);
                 if reads.get() > times {
                     return read_once(&r, Label::Restricted, &req);
@@ -3185,6 +3186,7 @@ mod tests {
             let last: Vec<i64> = c.rows.iter().map(|row| row.last().unwrap().as_f64().unwrap() as i64).collect();
             (last, c.outdated, reads.get())
         };
+        let read = |columns: &[&str], times: usize| read_within(columns, times, Duration::MAX);
 
         assert_eq!(read(&["id", "price"], 0), (vec![97, 98], None, 1));
         assert_eq!(read(&["id", "price"], 1), (vec![197, 198], None, 2), "read again");
@@ -3192,11 +3194,15 @@ mod tests {
         assert_eq!(n, ROW_READS);
         assert_eq!(rows, [largest.get() - 99, largest.get() - 98], "the last rows are earlier ones");
         assert!(why.is_some_and(|w| w.contains("changed while the rows were read")));
+        // Without time to read again, the earlier rows are given at once, and marked all the same.
+        let (rows, why, n) = read_within(&["id", "price"], usize::MAX, Duration::ZERO);
+        assert_eq!((rows, n), (vec![largest.get() - 99, largest.get() - 98], 1));
+        assert!(why.is_some_and(|w| w.contains("changed while the rows were read")));
         assert_eq!(read(&["id"], usize::MAX), (vec![1, 2], None, 1), "no cell is read");
         // A query reads one snapshot. Nothing waited at it, so what comes later does not matter.
         let req = Request::Query { workbook: String::new(), sql: "SELECT id, fixed FROM offers ORDER BY id".into(), params: vec![] };
         let runs = Cell::new(0);
-        let c = settled_rows(&r, &req, || {
+        let c = settled_rows(&r, &req, Duration::MAX, || {
             runs.set(runs.get() + 1);
             let c = read_once(&r, Label::Restricted, &req);
             raise();
