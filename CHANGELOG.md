@@ -6,7 +6,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
-## 0.7.0-rc.1 - 2026-12-31
+## 0.7.0 - 2026-12-31
 
 ### Read before upgrading
 
