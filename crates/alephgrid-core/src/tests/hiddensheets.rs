@@ -1051,3 +1051,262 @@ fn a_reference_is_not_taken_from_a_formula_of_another_shape() {
         assert_eq!(seen(&t.wb, OLD_REPORT, 0, 3), ("#REF!".into(), false));
     });
 }
+
+// ------------------------------------------------ #393, round 4: what else 0.6.0 can have left in a file
+
+/// Note a change that moved no cell, after the last one.
+fn note_a_change(t: &TempWb, op: &str) {
+    let revision: i64 = t.wb.conn.query_row("SELECT max(revision) + 1 FROM _rf_history", [], |r| r.get(0)).unwrap();
+    let sql = format!("INSERT INTO _rf_history (revision, op, actor, at_ms, summary, result) VALUES ({revision}, '{op}', 'local', 1798689415972, '', ''); UPDATE _rf_meta SET value = '{revision}' WHERE key = 'revision';");
+    t.wb.conn.execute_batch(&sql).unwrap();
+}
+
+/// 201,000 cells of a sheet, from row 1 and column 11: the first is 20 and the others are 0. That is more
+/// than are followed for one formula.
+fn fill_many(m: &mut ironcalc::base::Model, sheet: u32) {
+    for row in 1..=1005 {
+        for column in 11..=210 {
+            m.set_user_input(sheet, row, column, if (row, column) == (1, 11) { "20" } else { "0" }.into()).unwrap();
+        }
+    }
+}
+const MANY: &str = "$K$1:$HB$1005";
+
+/// 0.6.0 also notes "all sheets were replaced" (`all`) when it drops labels because more than 2,000 went away
+/// with their cells. A move noted before that, or by the same change, is still a move.
+#[test]
+fn a_move_counts_although_many_labels_went_away_later() {
+    // Case C, whose row came in with change 8.
+    each(&["with a later change", "with the same change"], |when| {
+        let mut t = written_by_060("C");
+        let all = if when == "with a later change" {
+            note_a_change(&t, "sheet_delete_rows");
+            r#""moved":{"1":9,"3":8},"came":{},"all":9"#
+        } else {
+            r#""moved":{"3":8},"came":{},"all":8"#
+        };
+        let changed = t.wb.conn.execute(r#"UPDATE _rf_meta SET value = replace(value, '"moved":{"3":8},"came":{},"all":1', ?) WHERE key = 'label_places' AND contains(value, '"all":1,')"#, [all]).unwrap();
+        assert_eq!(changed, 1);
+        t.reopen();
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, 3, 1), ("#REF!".into(), false));
+    });
+}
+
+/// 0.6.0 keeps what a restore replaced, for its undo. That comes back into an open workbook, by the same
+/// rules as when a file is opened.
+#[test]
+fn what_comes_back_by_undoing_a_restore_of_060_is_checked_too() {
+    let cases = [("A", (6, 5), "13250"), ("B", (1, 1), "#REF!"), ("B2", (1, 1), "25500"), ("C", (3, 1), "#REF!"), ("D", (0, 1), "#CIRC!")];
+    each(&cases, |(case, (row, column), right)| {
+        // The version: the same Table, and no other sheets.
+        let mut version = TempWb::new();
+        version.wb.create_table_from_query("sales", "SELECT i AS id, 'north' AS region, i::DOUBLE AS amount FROM range(1,51) t(i)").unwrap();
+        version.wb.checkpoint().unwrap();
+        let file = version.dir.path().join("version.duckdb");
+        std::fs::copy(version.path(), &file).unwrap();
+        let mut t = written_by_060(case);
+        t.wb.restore_version(&file, crate::Mutation { id: None, op: "restore_version", actor: None, summary: "restore".into() }).unwrap();
+        // 0.6.0 has neither note, and the state it replaced is kept as it was.
+        t.wb.conn.execute_batch("DELETE FROM _rf_meta WHERE key IN ('shown_rows', 'waiting_cells'); DELETE FROM _rf_was__rf_meta WHERE key IN ('shown_rows', 'waiting_cells');").unwrap();
+        let kept: i64 = t.wb.conn.query_row("SELECT count(*) FROM _rf_was__rf_table_cells WHERE kind IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1);
+        t.reopen();
+        for round in ["undone", "undone, redone and undone"] {
+            t.wb.undo_step(None, false).unwrap().unwrap();
+            let (text, waits) = seen(&t.wb, OLD_REPORT, row, column);
+            assert!(waits || text == right, "{round}: it shows {text} and is not marked");
+            work_out(&mut t.wb);
+            assert_eq!(seen(&t.wb, OLD_REPORT, row, column), (right.into(), false), "{round}");
+            t.wb.undo_step(None, true).unwrap().unwrap();
+        }
+        t.wb.undo_step(None, false).unwrap().unwrap();
+        t.reopen();
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, row, column), (right.into(), false), "opened again");
+        type_in(&mut t.wb, OLD_REPORT, 9, 9, "5");
+    });
+}
+
+/// 0.6.0 did not follow references into hidden sheets, so it took a visible formula that is fed by more
+/// cells there than are followed. Such a workbook is not locked now, and the count is right.
+#[test]
+fn many_cells_on_a_hidden_sheet_do_not_lock_a_workbook_of_060() {
+    each(&[()], |()| {
+        let mut t = written_by_060("B2");
+        // Report!B1 is the sum of many cells of `Calc`, 20, and Report!D1 counts the amounts that are 20.
+        on_the_sheets(&t, |m| {
+            fill_many(m, 1);
+            let cells = [(1, 1, 2, String::new()), (2, 2, 2, String::new()), (2, 1, 2, format!("=SUM(Calc!{MANY})")), (OLD_LINKS, 1, 1, "=Report!$B$1".into()), (OLD_LINKS, 1, 2, "1".into()), (2, 1, 4, "=_rf_links!$B$1".into())];
+            cells.into_iter().for_each(|(sheet, row, column, text)| m.set_user_input(sheet, row, column, text).unwrap());
+        });
+        t.wb.conn.execute_batch("UPDATE _rf_table_cells SET formula = 'COUNTIFS(sales[amount],Report!B1)', kind = 'number', num = 1; INSERT INTO _rf_links (anchor, sheet, row, col, kind, num) VALUES (1, 'Report', 1, 2, 'number', 20);").unwrap();
+        t.reopen();
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, 0, 3), ("1".into(), false), "opened");
+        change_record(&mut t.wb, "sales", "amount", "20");
+        type_in(&mut t.wb, OLD_REPORT, 9, 5, "1");
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, 0, 3), ("2".into(), false), "two amounts are 20 now");
+        t.reopen();
+        type_in(&mut t.wb, OLD_REPORT, 9, 5, "2");
+    });
+}
+
+/// The same limit does not hide a circle: case D, with many more cells that feed `Report!B1`.
+#[test]
+fn a_circle_fed_by_many_cells_is_not_told_as_a_number() {
+    each(&[()], |()| {
+        let mut t = written_by_060("D");
+        on_the_sheets(&t, |m| {
+            fill_many(m, 2);
+            m.set_user_input(2, 1, 2, format!("=Calc!A1+0*SUM({MANY})")).unwrap();
+        });
+        t.reopen();
+        type_in(&mut t.wb, OLD_REPORT, 9, 5, "1");
+        work_out(&mut t.wb);
+        let (text, waits) = seen(&t.wb, OLD_REPORT, 0, 1);
+        assert!(waits || text.starts_with('#'), "B1 is in a circle and shows {text} without a mark");
+    });
+}
+
+/// Case C after 0.6.0 showed `Calc` again (the "after changes" dump of the real file): it anchored the stale
+/// address `Report!B1`, a blank cell now, and stored 0. `Report!D4` counts the same with a formula of a
+/// sheet that was never hidden, whose address 0.6.0 followed.
+fn shown_again_by_060() -> TempWb {
+    let t = written_by_060("C");
+    on_the_sheets(&t, |m| {
+        m.set_sheet_state(1, ironcalc::base::types::SheetState::Visible).unwrap();
+        let cells = [(OLD_LINKS, 1, 1, "=Report!$B$1"), (OLD_LINKS, 1, 2, "0"), (OLD_LINKS, 2, 1, "=Report!$B$2"), (OLD_LINKS, 2, 2, "16"), (2, 4, 4, "=_rf_links!$B$2")];
+        cells.iter().for_each(|(sheet, row, column, text)| m.set_user_input(*sheet, *row, *column, text.to_string()).unwrap());
+    });
+    t.wb.conn
+        .execute_batch(
+            "UPDATE _rf_table_cells SET kind = 'number', num = 0;
+             INSERT INTO _rf_table_cells (slot, formula, kind, num) VALUES (2, 'COUNTIFS(sales[region],Report!B2)', 'number', 16);
+             INSERT INTO _rf_links (anchor, sheet, row, col, kind, num, text) VALUES (1, 'Report', 1, 2, 'blank', NULL, NULL), (2, 'Report', 2, 2, 'text', NULL, 'north');
+             INSERT INTO _rf_steps BY NAME SELECT * REPLACE (9 AS step, 'sheet_unhide' AS op, 'show sheet' AS label, [9] AS flips, 9 AS last) FROM _rf_steps WHERE step = 7;",
+        )
+        .unwrap();
+    note_a_change(&t, "sheet_unhide");
+    t
+}
+
+/// While the undo steps are kept, the file says that `Calc` was hidden when a row came in above the cell
+/// its formula reads, and that nothing was typed since: the address is stale.
+#[test]
+fn a_number_060_worked_out_from_a_stale_address_does_not_stay() {
+    each(&[()], |()| {
+        let mut t = shown_again_by_060();
+        t.reopen();
+        work_out(&mut t.wb);
+        let (text, waits) = seen(&t.wb, OLD_REPORT, 3, 1);
+        assert!(waits || text == "16" || text == "#REF!", "B4 shows {text} without a mark; right is 16");
+    });
+}
+
+/// Guard: what is done about that leaves the formula of a sheet that was never hidden alone, with the undo
+/// steps and without them.
+#[test]
+fn a_formula_that_060_followed_stays_as_it_is() {
+    each(&[true, false], |steps| {
+        let mut t = shown_again_by_060();
+        if !steps {
+            t.wb.conn.execute("DELETE FROM _rf_steps", []).unwrap();
+        }
+        t.reopen();
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, 3, 3), ("16".into(), false));
+        assert_eq!(t.wb.sheets().cell_detail(OLD_REPORT, 3, 3).unwrap().input, "=COUNTIFS(sales[region],B2)");
+    });
+}
+
+/// `SUM(sales[amount])*Report!B1` on a sheet that 0.6.0 hid, showed and hid again. When it was shown the
+/// sheet engine was given the formula anew, from the text. So what it holds is a proof only when no row
+/// had come in while the sheet was hidden the first time.
+#[test]
+fn what_the_engine_holds_proves_nothing_after_a_move_and_a_show() {
+    // When the row came in above Report!B1, which holds 2.
+    each(&["never", "while hidden first", "while hidden again"], |row| {
+        let mut t = with_formula("SUM(sales[amount])*Report!B1", "=12750*Report!B1");
+        if row == "while hidden first" {
+            on_the_sheets(&t, |m| {
+                m.insert_rows(2, 1, 1).unwrap();
+                m.set_user_input(OLD_LINKS, 1, 2, "=12750*Report!B1".into()).unwrap();
+            });
+            note_a_move(&t, "sheet_insert_rows", 3);
+        }
+        note_a_change(&t, "sheet_unhide");
+        note_a_change(&t, "sheet_hide");
+        if row == "while hidden again" {
+            on_the_sheets(&t, |m| m.insert_rows(2, 1, 1).unwrap());
+            note_a_move(&t, "sheet_insert_rows", 3);
+        }
+        t.reopen();
+        work_out(&mut t.wb);
+        let (text, waits) = seen(&t.wb, OLD_REPORT, u32::from(row != "never"), 3);
+        assert!(!waits && (text == "25500" || row != "never" && text == "#REF!"), "it shows {text}, waiting {waits}; right is 25500");
+    });
+}
+
+/// Someone opens a workbook with this version and then goes on with 0.6.0, which keeps the notes of this
+/// version and does not know them: E1 and E3 with both notes in the file.
+#[test]
+fn results_a_later_session_of_060_left_behind_are_found() {
+    each(&[("E1", (1, 0, 0), "5005500"), ("E3", (2, 1, 0), "18")], |(case, (sheet, row, column), right)| {
+        let mut t = written_by_060(case);
+        t.wb.conn.execute("INSERT INTO _rf_meta VALUES ('shown_rows', '[]'), ('waiting_cells', '[]')", []).unwrap();
+        t.reopen();
+        let (text, waits) = seen(&t.wb, sheet, row, column);
+        assert!(waits || text == right, "opened, it shows {text} and is not marked");
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, sheet, row, column), (right.into(), false), "worked out");
+    });
+}
+
+/// Longer formulas: `Calc!A1` (5) is lost and `Report!B1` (3) moved down a row. The number is that of the formula
+/// as it was typed, or the cell says `#REF!`. What the sheet engine held is taken from this version.
+#[test]
+fn a_longer_formula_gives_what_it_gave_or_an_error() {
+    let formulas = [
+        "=SUM(sales[amount])*A1-Report!B1",
+        "=(SUM(sales[amount])-A1)*-(Report!B1%)",
+        "=IF(SUM(sales[amount])>A1,(A1+2)*Report!B1,-A1)",
+        "=IF(A1>Report!B1,SUM(sales[amount])/(A1/Report!B1),1)",
+        "=-(SUM(sales[amount])+A1)%*(Report!B1-A1)",
+        "=(A1+SUM(sales[amount]))-(Report!B1-A1)^3",
+        "=SUM(sales[amount])-(A1-(Report!B1-1))",
+        "=(-A1)^2+SUM(sales[amount])-(Report!B1-A1)",
+        "=A1%%*SUM(sales[amount])/(Report!B1*A1)",
+    ];
+    each(&formulas, |formula| {
+        let value = |wb: &Workbook, sheet: &str, row: u32, column: u32| wb.sheets().cell_value(&crate::table_formula::CellRef { sheet: sheet.into(), row, column });
+        let mut typed = TempWb::new();
+        typed.wb.create_table_from_query("sales", "SELECT (i*10)::DOUBLE AS amount FROM range(1,51) t(i)").unwrap();
+        typed.wb.with_sheets(|s| s.create("Calc").and_then(|_| s.create("Report")).map(|_| ())).unwrap();
+        type_in(&mut typed.wb, OLD_REPORT, 0, 1, "3");
+        type_in(&mut typed.wb, OLD_CALC, 0, 0, "5");
+        type_in(&mut typed.wb, OLD_CALC, 0, 1, formula);
+        work_out(&mut typed.wb);
+        let right = match value(&typed.wb, "Calc", 1, 2) { Some(CellValue::Number(n)) => n, other => panic!("typed, it gives {other:?}") };
+        let held = typed.wb.sheets().slot_content(1);
+        let stored: String = typed.wb.conn.query_row("SELECT formula FROM _rf_table_cells", [], |r| r.get(0)).unwrap();
+        assert!(stored.contains("Calc!A1") && stored.contains("Report!B1"), "{stored}");
+
+        let mut t = with_formula(&stored.replace("Calc!A1", "#REF!"), &held);
+        on_the_sheets(&t, |m| {
+            m.set_user_input(1, 1, 1, "5".into()).unwrap();
+            m.set_user_input(2, 1, 2, "3".into()).unwrap();
+            m.insert_rows(2, 1, 1).unwrap();
+        });
+        note_a_move(&t, "sheet_insert_rows", 3);
+        t.reopen();
+        work_out(&mut t.wb);
+        assert!(!seen(&t.wb, OLD_REPORT, 1, 3).1, "it still waits");
+        match value(&t.wb, "Report", 2, 4) {
+            Some(CellValue::Number(n)) => assert!((n - right).abs() < 1e-6, "it gives {n}; typed, it gave {right}; the engine held {held}"),
+            Some(CellValue::Error(e)) => { assert_eq!(e, "#REF!"); eprintln!("{formula}: #REF!, the engine held {held}") }
+            other => panic!("it gives {other:?}; typed, it gave {right}"),
+        }
+    });
+}
