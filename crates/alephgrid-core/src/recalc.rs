@@ -338,7 +338,6 @@ impl Workbook {
         }
         storage::set_table_cell_values(&self.conn, &new)?;
         let kept: Vec<(u32, Inputs)> = inputs.into_iter().filter(|(slot, _)| needs.contains(slot)).collect();
-        self.set_waiting(left)?;
         if !new.is_empty() {
             let cells = storage::table_cells(&self.conn)?;
             self.sheet_epoch += 1;
@@ -346,6 +345,8 @@ impl Workbook {
             self.sheets().set_slot_values(&new, &kept)?;
             self.save_sheets()?;
         }
+        // After the values, so that nobody waits for this change before it has any.
+        self.set_waiting(left)?;
         self.go_on_calculating(!new.is_empty())?;
         Ok(!new.is_empty())
     }
@@ -362,7 +363,7 @@ impl Workbook {
         self.show_waiting(waiting);
         // The marks changed, whether or not a value did.
         self.derived_sheets = true;
-        Ok(())
+        crate::faults::check("set_waiting")
     }
 
     /// Go by the notes in the file, as after opening it or taking a change back.

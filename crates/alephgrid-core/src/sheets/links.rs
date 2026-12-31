@@ -236,7 +236,14 @@ impl Sheets {
     }
 
     /// The table cells that wait for a new result, by slot.
+    ///
+    /// A mark that goes counts as a change of the sheets, also when no value is written: until the
+    /// change commits, a reader would get the earlier value and nothing that says so. A mark that
+    /// comes does not count. An earlier value with a mark misleads nobody.
     pub(crate) fn set_waiting(&mut self, slots: HashSet<u32>) {
+        if !self.waiting.is_subset(&slots) {
+            self.changes += 1;
+        }
         self.waiting = slots;
         self.waiting_cells.take();
     }

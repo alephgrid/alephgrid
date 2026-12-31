@@ -87,6 +87,179 @@ fn an_old_result_stays_until_the_new_one_is_stored() {
     assert_eq!(t.wb.revision().unwrap(), before, "no input changed");
 }
 
+/// While results are stored their marks go before their values are in place. A reader in between
+/// waits for the change, and never gets the earlier value without its mark.
+#[test]
+fn a_mark_taken_away_inside_a_change_is_not_seen_before_the_change_ends() {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 0, "=MAX(sales[amount])"), (1, 0, "=A1*2")]);
+    calculate(&mut t);
+    edit_record(&mut t, 0, "amount", "500");
+    let reader = t.wb.reader().unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    let (go, may) = std::sync::mpsc::channel::<()>();
+    let job = std::thread::spawn(move || {
+        may.recv().unwrap();
+        let block = reader.sheets().fetch_from(s, 0, 2, 0, 1).unwrap();
+        let shown: Vec<String> = block.rows.iter().map(|r| r[0].as_ref().unwrap().0.clone()).collect();
+        tell.send((shown, block.stale)).unwrap();
+    });
+    let mut early = None;
+    let done = t.wb.mutating("test", None, |wb| -> anyhow::Result<()> {
+        wb.set_waiting(Default::default())?;
+        go.send(()).unwrap();
+        // Long enough for a reader that does not wait; one that does gets its answer below.
+        early = told.recv_timeout(std::time::Duration::from_secs(1)).ok();
+        anyhow::bail!("taken back")
+    });
+    assert!(done.is_err());
+    let seen = early.unwrap_or_else(|| told.recv_timeout(std::time::Duration::from_secs(20)).expect("the reader goes on when the change ends"));
+    job.join().unwrap();
+    assert_eq!(seen, (vec!["96".to_string(), "192".to_string()], vec![(0, 0), (1, 0)]), "the earlier values, and that they wait");
+}
+
+/// The same with the real order of things: someone reads again and again while results are stored.
+#[test]
+fn whoever_reads_while_results_are_stored_gets_a_mark_or_the_new_value() {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 0, "=MAX(sales[amount])"), (1, 0, "=A1*2")]);
+    calculate(&mut t);
+    let mut bad = Vec::new();
+    for value in 1000..1005 {
+        edit_record(&mut t, 0, "amount", &value.to_string());
+        let results = t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+        let reader = t.wb.reader().unwrap();
+        let (ready, begun) = std::sync::mpsc::channel();
+        let job = std::thread::spawn(move || {
+            let mut ready = Some(ready);
+            loop {
+                let block = reader.sheets().fetch_from(s, 0, 1, 0, 1).unwrap();
+                if block.stale.is_empty() {
+                    return block.rows[0][0].as_ref().unwrap().0.clone();
+                }
+                ready.take().map(|r| r.send(()));
+            }
+        });
+        begun.recv().unwrap();
+        t.wb.store_results(results).unwrap();
+        let shown = job.join().unwrap();
+        if shown != value.to_string() {
+            bad.push((value, shown));
+        }
+    }
+    assert!(bad.is_empty(), "{} of 5 reads got the earlier value without a mark: {:?}", bad.len(), &bad[..bad.len().min(3)]);
+}
+
+/// What cells show, and those of them that wait.
+type Read = (Vec<String>, Vec<(u32, u32)>);
+
+/// Someone reads A1 and A2 while `change` is at the fault point `at`: before its "commit", or when
+/// it has just changed which cells wait. What they get, and whether they had to wait for its end.
+fn read_before_commit(t: &mut TempWb, s: u32, at: &'static str, change: impl FnOnce(&mut TempWb)) -> (bool, Read) {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let reader = t.wb.reader().unwrap();
+    let ((go, may), (tell, told), (keep, kept)) = (channel::<()>(), channel::<Read>(), channel());
+    let job = std::thread::spawn(move || {
+        may.recv().unwrap();
+        let block = reader.sheets().fetch_from(s, 0, 2, 0, 1).unwrap();
+        tell.send((block.rows.iter().map(|r| r[0].as_ref().unwrap().0.clone()).collect(), block.stale)).unwrap();
+    });
+    crate::faults::run_at(at, move || {
+        go.send(()).unwrap();
+        keep.send((told.recv_timeout(Duration::from_secs(1)).ok(), told)).unwrap();
+    });
+    change(t);
+    let (early, told) = kept.try_recv().expect("the change came to that point");
+    let waited = early.is_none();
+    let seen = early.unwrap_or_else(|| told.recv_timeout(Duration::from_secs(20)).expect("the reader goes on when the change ends"));
+    job.join().unwrap();
+    (waited, seen)
+}
+
+/// A1 is the largest amount and shows 96, A2 is twice that. Amount 0 has become 500, and both wait.
+fn largest_that_waits() -> (TempWb, u32) {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 0, "=MAX(sales[amount])"), (1, 0, "=A1*2")]);
+    calculate(&mut t);
+    edit_record(&mut t, 0, "amount", "500");
+    (t, s)
+}
+
+fn read(values: [&str; 2], waits: bool) -> Read {
+    (values.map(String::from).to_vec(), if waits { vec![(0, 0), (1, 0)] } else { Vec::new() })
+}
+
+/// Only a change that takes marks away or writes cells is waited for.
+#[test]
+fn a_reader_does_not_wait_for_a_change_that_stores_no_result() {
+    let (mut t, s) = largest_that_waits();
+    let put_off = read_before_commit(&mut t, s, "commit", |t| edit_record(t, 1, "amount", "700"));
+    assert_eq!(put_off, (false, read(["96", "192"], true)), "a change that puts results off");
+
+    t.wb.create_table_from_query("other", "SELECT 1 AS n").unwrap();
+    let view = t.wb.open_view(spec("other")).unwrap().view_id;
+    let elsewhere = read_before_commit(&mut t, s, "commit", |t| { t.wb.edit(view, &[edit(0, "n", "2")]).unwrap(); });
+    assert_eq!(elsewhere, (false, read(["96", "192"], true)), "a Table that no formula reads, while cells wait");
+
+    calculate(&mut t);
+    let at_rest = read_before_commit(&mut t, s, "commit", |t| { t.wb.edit(view, &[edit(0, "n", "3")]).unwrap(); });
+    assert_eq!(at_rest, (false, read(["700", "1400"], false)), "the same while nothing waits");
+}
+
+/// The last change is taken back: 96 is right again, and no value is written. Until that is
+/// committed the largest amount is 500, so 96 without a mark is wrong.
+#[test]
+fn a_change_that_makes_the_earlier_value_right_again_is_waited_for() {
+    type Change = fn(&mut TempWb);
+    let back: [(&str, Change); 2] = [("an edit", |t| edit_record(t, 0, "amount", "0")), ("undo", |t| { t.wb.undo_step(None, false).unwrap().unwrap(); })];
+    for (what, change) in back {
+        let (mut t, s) = largest_that_waits();
+        t.wb.put_off_results(None);
+        assert_eq!(read_before_commit(&mut t, s, "commit", change), (true, read(["96", "192"], false)), "{what}");
+    }
+
+    // The change fails: the marks are there again before anybody reads.
+    let (mut t, s) = largest_that_waits();
+    t.wb.put_off_results(None);
+    let failed = read_before_commit(&mut t, s, "commit", |t| {
+        crate::faults::fail_next("commit");
+        let view = t.wb.shared.table_view("sales").id;
+        t.wb.edit(view, &[edit(0, "amount", "0")]).unwrap_err();
+    });
+    assert_eq!(failed, (true, read(["96", "192"], true)), "an edit that fails");
+}
+
+/// A result that is stored, or given up, is read with its value or not at all, also when it is
+/// the one shown before.
+#[test]
+fn whoever_reads_before_a_store_commits_waits_for_it() {
+    let (mut t, s) = largest_that_waits();
+    let stored = read_before_commit(&mut t, s, "set_waiting", |t| { calculate(t); });
+    assert_eq!(stored, (true, read(["500", "1000"], false)), "a new result");
+
+    t.wb.calculate(None).unwrap();
+    assert_eq!(stale(&t, s), [(0, 0), (1, 0)], "Calculate now reads the rows again");
+    let same = read_before_commit(&mut t, s, "set_waiting", |t| { calculate(t); });
+    assert_eq!(same, (true, read(["500", "1000"], false)), "the same result again");
+
+    edit_record(&mut t, 0, "amount", "600");
+    let given_up = read_before_commit(&mut t, s, "set_waiting", |t| { t.wb.fail_results(&t.wb.waiting_tickets(), "it took too long").unwrap(); });
+    assert_eq!(given_up, (true, read(["#CALC!", "#CALC!"], false)), "no result");
+}
+
+/// By hand, the cells that read a total are calculated after it is stored, in the same change.
+/// Nobody gets them as they were in between.
+#[test]
+fn by_hand_what_reads_a_total_is_not_read_before_it_follows() {
+    let (mut t, s) = largest_that_waits();
+    t.wb.set_calculation(crate::CalculationOptions { manual: true, ..Default::default() }).unwrap();
+    t.wb.calculate(None).unwrap();
+    assert_eq!(stale(&t, s), [(0, 0), (1, 0)]);
+    let seen = read_before_commit(&mut t, s, "set_waiting", |t| { calculate(t); });
+    assert_eq!(seen, (true, read(["500", "1000"], false)));
+}
+
 #[test]
 fn sums_counts_and_averages_move_with_an_edit() {
     let (mut t, s) = report();

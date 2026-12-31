@@ -7,18 +7,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// What a test runs at a point (see [`run_at`]).
-#[cfg(test)]
+#[cfg(debug_assertions)]
 type Pause = Box<dyn FnOnce()>;
 
 thread_local! {
     static ARMED: RefCell<HashMap<&'static str, u32>> = RefCell::new(HashMap::new());
-    #[cfg(test)]
+    #[cfg(debug_assertions)]
     static PAUSES: RefCell<HashMap<&'static str, Pause>> = RefCell::new(HashMap::new());
 }
 
-/// Run `f` at the next check of `point` on this thread, to order it with other threads.
-#[cfg(test)]
-pub(crate) fn run_at(point: &'static str, f: impl FnOnce() + 'static) {
+/// Run `f` at the next check of `point` on this thread, to order it with other threads. In debug
+/// builds only: a release has no such points.
+#[cfg(debug_assertions)]
+pub fn run_at(point: &'static str, f: impl FnOnce() + 'static) {
     PAUSES.with(|p| {
         p.borrow_mut().insert(point, Box::new(f));
     });
@@ -41,7 +42,7 @@ pub fn reset() {
 }
 
 pub(crate) fn check(point: &'static str) -> anyhow::Result<()> {
-    #[cfg(test)]
+    #[cfg(debug_assertions)]
     if let Some(f) = PAUSES.with(|p| p.borrow_mut().remove(point)) {
         f();
     }
