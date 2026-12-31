@@ -1310,3 +1310,184 @@ fn a_longer_formula_gives_what_it_gave_or_an_error() {
         }
     });
 }
+
+// ---- After the third review ----
+
+/// Rolling averages over the same column read each of its cells many times. They are few cells all the
+/// same: 3,300 here, though the ranges of the averages have 1,100,000 cells between them.
+#[test]
+fn a_workbook_with_many_rolling_averages_takes_changes() {
+    each(&[false, true], |hide| {
+        let mut b = Book::new();
+        let (report, calc) = (b.report, b.calc);
+        let ones: Vec<_> = (0..2200).map(|r| sheet_input(r, 1, "1")).collect();
+        let sums: Vec<_> = (0..1100).map(|r| sheet_input(r, 2, &if r == 0 { "=B1".into() } else { format!("=C{r}+AVERAGE(B{}:B{})", r + 1, r + 1000) })).collect();
+        b.t.wb.set_sheet_cells(calc, &ones).unwrap();
+        b.t.wb.set_sheet_cells(calc, &sums).unwrap();
+        type_in(&mut b.t.wb, report, 0, 0, "=SUM(sales[amount])*Calc!C1100");
+        if hide {
+            b.hide(calc);
+        }
+        change_record(&mut b.t.wb, "sales", "amount", "5");
+        type_in(&mut b.t.wb, report, 5, 5, "1");
+        work_out(&mut b.t.wb);
+        // The sum of the averages is 1,100 and the total 47000.
+        assert_eq!(b.shown(), ["51700000".to_string()], "hidden {hide}");
+    });
+}
+
+/// Work out what waits, for as long as that ends; what goes on waiting stays marked.
+fn work_out_or_leave(wb: &mut Workbook) {
+    for _ in 0..10 {
+        let Some(results) = wb.reader().unwrap().waiting_results().unwrap() else { return };
+        wb.store_results(results).unwrap_or_else(|e| panic!("the results were refused: {e:#}"));
+    }
+}
+
+/// The check at opening fails, for once or again when it is tried again, and then the workbook is changed.
+/// No wrong number may be stored as if it were right, and the next opening still finds what it needs.
+#[test]
+fn a_change_after_a_failed_check_stores_no_wrong_number() {
+    // The case, how often the check fails, the cell that shows the result, and what is right after the change.
+    each(&[("B2", 1, (1, 1), "25494"), ("B2", 3, (1, 1), "25494"), ("C", 1, (3, 1), "16"), ("C", 3, (3, 1), "16")], |(case, times, (row, column), right)| {
+        let mut t = written_by_060(case);
+        crate::faults::fail_times("mend", times);
+        t.reopen();
+        change_record(&mut t.wb, "sales", "amount", "7");
+        work_out_or_leave(&mut t.wb);
+        crate::faults::reset();
+        let fine = |(text, waits): (String, bool)| waits || text == right || text.starts_with('#');
+        let shown = seen(&t.wb, OLD_REPORT, row, column);
+        assert!(fine(shown.clone()), "after the change it shows {shown:?}; right is {right}");
+        t.reopen();
+        work_out(&mut t.wb);
+        let shown = seen(&t.wb, OLD_REPORT, row, column).0;
+        // Of B2 the file says which cell was lost; of C an error is right too.
+        assert!(shown == right || (case == "C" && shown == "#REF!"), "opened again it shows {shown}; right is {right}");
+    });
+}
+
+/// Case D: the circle of 0.6.0 is not known as one when the check failed. Changes are taken all the same.
+#[test]
+fn a_change_after_a_failed_check_is_not_refused_for_an_old_circle() {
+    each(&[()], |()| {
+        let mut t = written_by_060("D");
+        crate::faults::fail_next("mend");
+        t.reopen();
+        type_in(&mut t.wb, OLD_REPORT, 9, 5, "1");
+        work_out_or_leave(&mut t.wb);
+        let (text, waits) = seen(&t.wb, OLD_REPORT, 0, 1);
+        assert!(waits || text.starts_with('#'), "B1 is in a circle and shows {text} without a mark");
+    });
+}
+
+/// An undo step of `Calc` whose cells cannot be read, made at `revision`.
+fn unreadable_step(t: &TempWb, revision: u32) {
+    let sql = format!(
+        "INSERT INTO _rf_steps BY NAME SELECT 100 AS step, 'local' AS actor, 'sheet_set' AS op, 'edit' AS label, 1798689415519 AS at_ms, [{revision}] AS flips, {revision} AS last, true AS done, '[]' AS parts,
+         '{{\"touched\":[2],\"moved\":[],\"tabs\":[],\"settings\":[],\"lines\":false,\"reordered\":false,\"formulas\":true,\"names\":false}}' AS sheets, 'not a step'::BLOB AS cells, 0 AS rows_kept, 0 AS cells_kept;"
+    );
+    t.wb.conn.execute_batch(&sql).unwrap();
+}
+
+/// One step that cannot be read may have entered any formula. It does not end the whole check.
+#[test]
+fn an_unreadable_step_does_not_end_the_check() {
+    each(&["a reference to give back", "before the sheet was hidden", "after it was shown again"], |case| {
+        let mut t = if case == "a reference to give back" { written_by_060("B2") } else { shown_again_by_060() };
+        unreadable_step(&t, if case == "after it was shown again" { 10 } else { 1 });
+        t.reopen();
+        type_in(&mut t.wb, OLD_REPORT, 9, 5, "1");
+        work_out(&mut t.wb);
+        match case {
+            "a reference to give back" => assert_eq!(seen(&t.wb, OLD_REPORT, 1, 1), ("25500".into(), false)),
+            // It came too early to have entered the formula after the row moved: the address is stale.
+            "before the sheet was hidden" => {
+                let text = seen(&t.wb, OLD_REPORT, 3, 1).0;
+                assert!(text == "16" || text == "#REF!", "B4 shows {text}; right is 16");
+            }
+            // It may have entered this very formula, which is then right as it is.
+            _ => assert_eq!(seen(&t.wb, OLD_REPORT, 3, 1), ("0".into(), false)),
+        }
+    });
+}
+
+/// Case D with 201,000 formulas of `Calc` before the total in what `Report!B1` reads. That is more than are
+/// followed, so the circle is not found that way.
+fn far_circle() -> TempWb {
+    let t = written_by_060("D");
+    on_the_sheets(&t, |m| {
+        for row in 1..=1005 {
+            for column in 11..=210 {
+                m.set_user_input(1, row, column, "=0".into()).unwrap();
+            }
+        }
+        m.set_user_input(2, 1, 2, format!("=0*SUM(Calc!{MANY})+Calc!A1")).unwrap();
+    });
+    t
+}
+
+/// Guard for the fixture: the circle is out of reach, or the two tests below show nothing.
+fn is_far(wb: &Workbook) {
+    let cell = crate::links::cells_read("Report!B1");
+    let found = wb.sheets().slots_feeding(&cell, &[]);
+    assert!(found.partly && found.slots.is_empty(), "the circle is found by following the cells");
+}
+
+/// Only the circle itself is an error. A formula that reads it and can do without gives its number.
+#[test]
+fn a_formula_that_only_reads_a_far_circle_gives_its_own_number() {
+    each(&[()], |()| {
+        let mut t = far_circle();
+        // `Report!F1`, which was there when 0.6.0 wrote the file. The ids add up to 15.
+        on_the_sheets(&t, |m| m.set_user_input(2, 1, 6, "=_rf_links!$B$2".into()).unwrap());
+        t.wb.conn.execute_batch("INSERT INTO _rf_table_cells (slot, formula) VALUES (2, 'IFERROR(Report!B1,0)+SUM(offers[id])');").unwrap();
+        t.reopen();
+        is_far(&t.wb);
+        let both = |wb: &Workbook| (seen(wb, OLD_REPORT, 0, 1).0, seen(wb, OLD_REPORT, 0, 5));
+        work_out(&mut t.wb);
+        let marked = both(&t.wb);
+        type_in(&mut t.wb, OLD_REPORT, 9, 5, "1");
+        work_out(&mut t.wb);
+        let right = ("#CIRC!".to_string(), ("15".to_string(), false));
+        assert_eq!([marked, both(&t.wb)], [right.clone(), right], "once the circle is marked, and after a change");
+    });
+}
+
+/// The same circle, worked out in the background instead of within the change.
+#[test]
+fn results_of_a_far_circle_are_not_refused_in_the_background() {
+    each(&["as opened", "after a change"], |when| {
+        let mut t = far_circle();
+        t.reopen();
+        is_far(&t.wb);
+        t.wb.put_off_above = Some(0);
+        if when == "after a change" {
+            change_record(&mut t.wb, "offers", "id", "7");
+        }
+        work_out_or_leave(&mut t.wb);
+        let (text, waits) = seen(&t.wb, OLD_REPORT, 0, 1);
+        assert!(waits || text.starts_with('#'), "B1 is in a circle and shows {text} without a mark");
+    });
+}
+
+/// The circle goes through the last cell of a range, behind more than a million cells of ranges that hold
+/// only numbers (201,000 different ones). It refuses no change.
+#[test]
+fn a_circle_behind_ranges_of_plain_numbers_does_not_refuse_changes() {
+    each(&[()], |()| {
+        let t = written_by_060("D");
+        on_the_sheets(&t, |m| {
+            fill_many(m, 2);
+            m.set_user_input(2, 1005, 210, "=Calc!A1".into()).unwrap();
+            let sums: Vec<String> = [1004, 1003, 1002, 1001, 1005].iter().map(|row| format!("SUM($K$1:$HB${row})")).collect();
+            m.set_user_input(2, 1, 2, format!("={}", sums.join("+"))).unwrap();
+        });
+        let mut t = t;
+        t.reopen();
+        type_in(&mut t.wb, OLD_REPORT, 9, 5, "1");
+        work_out(&mut t.wb);
+        let (text, waits) = seen(&t.wb, OLD_REPORT, 0, 1);
+        assert!(waits || text.starts_with('#'), "B1 is in a circle and shows {text} without a mark");
+    });
+}
