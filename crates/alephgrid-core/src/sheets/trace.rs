@@ -4,6 +4,7 @@
 //! Read from the parsed formulas the sheet engine holds. References worked out while a formula
 //! runs (`INDIRECT`, `OFFSET`) are not seen.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
@@ -179,45 +180,58 @@ impl Sheets {
 
     /// The cells of all sheets that wait for a result, or read one that does (from 1).
     pub(crate) fn waiting_cells(&self) -> &HashSet<(u32, i32, i32)> {
-        self.waiting_cells.get_or_init(|| {
-            let mut out = HashSet::new();
-            if self.waiting.is_empty() {
-                return out;
+        self.waiting_cells.get_or_init(|| self.cells_behind(&self.waiting))
+    }
+
+    /// [`Self::waiting_cells`] when the file said that `slots` wait. The file is read first, and a change
+    /// may store results and take their marks off the sheets before these are looked at: so both count.
+    /// While such a change is open, the sheets are not looked at (`Shared::try_committed_sheets`).
+    pub(crate) fn waiting_cells_with(&self, slots: &HashSet<u32>) -> Cow<'_, HashSet<(u32, i32, i32)>> {
+        if slots.is_subset(&self.waiting) {
+            return Cow::Borrowed(self.waiting_cells());
+        }
+        Cow::Owned(self.cells_behind(&self.waiting.union(slots).copied().collect()))
+    }
+
+    /// The cells (from 1) that show the results `slots`, and those that read one of them.
+    fn cells_behind(&self, slots: &HashSet<u32>) -> HashSet<(u32, i32, i32)> {
+        let mut out = HashSet::new();
+        if slots.is_empty() {
+            return out;
+        }
+        let Some(m) = self.model.as_ref() else { return out };
+        let mut waiting = Waiting::default();
+        for c in self.slot_cells().iter().filter(|c| slots.contains(&c.slot)) {
+            if let Some((sheet, _)) = self.calculated_sheet(&c.cell.sheet) {
+                waiting.add(sheet, c.cell.row as i32, c.cell.column as i32);
             }
-            let Some(m) = self.model.as_ref() else { return out };
-            let mut waiting = Waiting::default();
-            for c in self.slot_cells().iter().filter(|c| self.waiting.contains(&c.slot)) {
-                if let Some((sheet, _)) = self.calculated_sheet(&c.cell.sheet) {
-                    waiting.add(sheet, c.cell.row as i32, c.cell.column as i32);
+        }
+        let Some(formulas) = self.formula_reads() else {
+            // Too many to tell which of them read a cell that waits: any may.
+            for (sheet, _) in self.calculated_sheets() {
+                let Ok(ws) = m.get_model().workbook.worksheet(sheet) else { continue };
+                let formulas = ws.sheet_data.cells().filter(|(_, _, c)| matches!(**c, Cell::CellFormula { .. } | Cell::ArrayFormula { .. } | Cell::SpillCell { .. }));
+                out.extend(formulas.filter(|(row, column, _)| waiting.has(sheet, *row, *column) || slot_of(&m.get_cell_content(sheet, *row, *column).unwrap_or_default()).is_none()).map(|(row, column, _)| (sheet, row, column)));
+            }
+            return out;
+        };
+        for _ in 0..MAX_ROUNDS {
+            let mut spread = false;
+            for ((sheet, row, column), reads) in &formulas {
+                if !waiting.has(*sheet, *row, *column) && reads.iter().any(|b| waiting.any_in(b)) {
+                    // A cell a table answers by itself has its own word on this.
+                    let content = if self.table_cells.is_empty() { String::new() } else { m.get_cell_content(*sheet, *row, *column).unwrap_or_default() };
+                    spread |= slot_of(&content).is_none() && waiting.add(*sheet, *row, *column);
                 }
             }
-            let Some(formulas) = self.formula_reads() else {
-                // Too many to tell which of them read a cell that waits: any may.
-                for (sheet, _) in self.calculated_sheets() {
-                    let Ok(ws) = m.get_model().workbook.worksheet(sheet) else { continue };
-                    let formulas = ws.sheet_data.cells().filter(|(_, _, c)| matches!(**c, Cell::CellFormula { .. } | Cell::ArrayFormula { .. } | Cell::SpillCell { .. }));
-                    out.extend(formulas.filter(|(row, column, _)| waiting.has(sheet, *row, *column) || slot_of(&m.get_cell_content(sheet, *row, *column).unwrap_or_default()).is_none()).map(|(row, column, _)| (sheet, row, column)));
-                }
-                return out;
-            };
-            for _ in 0..MAX_ROUNDS {
-                let mut spread = false;
-                for ((sheet, row, column), reads) in &formulas {
-                    if !waiting.has(*sheet, *row, *column) && reads.iter().any(|b| waiting.any_in(b)) {
-                        // A cell a table answers by itself has its own word on this.
-                        let content = if self.table_cells.is_empty() { String::new() } else { m.get_cell_content(*sheet, *row, *column).unwrap_or_default() };
-                        spread |= slot_of(&content).is_none() && waiting.add(*sheet, *row, *column);
-                    }
-                }
-                if !spread {
-                    break;
-                }
+            if !spread {
+                break;
             }
-            for ((sheet, column), rows) in waiting.0 {
-                out.extend(rows.into_iter().map(|row| (sheet, row, column)));
-            }
-            out
-        })
+        }
+        for ((sheet, column), rows) in waiting.0 {
+            out.extend(rows.into_iter().map(|row| (sheet, row, column)));
+        }
+        out
     }
 
     /// What the formula of a cell reads (from 1), a table cell's by the formula it shows.

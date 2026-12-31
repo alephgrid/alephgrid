@@ -210,6 +210,9 @@ fn pct(x: f64) -> String {
     if p.abs() >= 10.0 { format!("{p:.0}%") } else { format!("{p:.1}%") }
 }
 
+/// Said of rows of Tables that go by results which are not there yet.
+const ROWS_WAIT: &str = "; its rows go by results that still wait to be worked out, so they may change";
+
 /// Check every premise against the data `r` reads now (see the module docs).
 pub fn evaluate(state: &Shared, workbook: &str, r: &alephgrid_core::Reader, premises: &[Premise]) -> Vec<PremiseCheck> {
     let started = Instant::now();
@@ -227,7 +230,11 @@ pub fn evaluate(state: &Shared, workbook: &str, r: &alephgrid_core::Reader, prem
             let sheet = p.tool == "read_sheet" || (p.tool == "read_range" && p.tables.is_empty());
             let moved: Vec<String> = p.tables.iter().filter(|t| data.get(&t.table.to_lowercase()) != Some(&t.data_rev)).map(|t| t.table.clone()).collect();
             if !sheet && moved.is_empty() {
-                return check("holds", if p.tables.is_empty() { "it reads no table".into() } else { format!("none of the tables it read changed since revision {}", p.revision) }, None, None, vec![]);
+                let reason = if p.tables.is_empty() { "it reads no table".into() } else { format!("none of the tables it read changed since revision {}", p.revision) };
+                // Data of a Table does not change when a sheet cell that its formulas read begins to
+                // wait: it does when the new result arrives.
+                let wait = !p.tables.is_empty() && crate::mcp::rows_still_wait(r, &p.request, &p.tables);
+                return check("holds", if wait { format!("{reason}{ROWS_WAIT}") } else { reason }, None, None, vec![]);
             }
             let changes = r.table_changes(&moved, p.revision, 5).unwrap_or_default();
             if p.coarse && moved.is_empty() {
@@ -240,7 +247,7 @@ pub fn evaluate(state: &Shared, workbook: &str, r: &alephgrid_core::Reader, prem
                 return check("unchecked", format!("not checked again: checking a change's evidence stops after {} seconds", PREMISES_TIME.as_secs()), None, None, changes);
             }
             let (out, fired) = with_time_limit(r.interrupt_handle(), PREMISE_TIME, || crate::mcp::rerun(r, p.label, &p.request));
-            let (columns, rows, truncated, masking, waiting) = match out {
+            let (columns, rows, truncated, masking, waiting, outdated) = match out {
                 Ok(v) => v,
                 Err(_) if fired => return check("unchecked", format!("it could not run again within {} seconds", PREMISE_TIME.as_secs()), None, None, changes),
                 Err(e) => return check("moved", format!("it no longer runs: {e:#}"), None, None, changes),
@@ -253,6 +260,7 @@ pub fn evaluate(state: &Shared, workbook: &str, r: &alephgrid_core::Reader, prem
                     1 => format!("{reason}; 1 of the cells it read still waits for a new result, so it may change"),
                     n => format!("{reason}; {n} of the cells it read still wait for new results, so they may change"),
                 };
+                let reason = if outdated { format!("{reason}{ROWS_WAIT}") } else { reason };
                 check(status, reason, rows, change, changes)
             };
             if masking != p.masking {
