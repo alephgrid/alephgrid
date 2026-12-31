@@ -6,6 +6,12 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Read before upgrading
+
+- **Back up first.** The storage format of workbooks stays at 14, so no copy is made at the first open. To
+  go back to 0.6.0, restore that backup. Do not go on using a workbook in 0.6.0 after this version has
+  opened it: totals that 0.6.0 then saves wrong can stay wrong with no mark.
+
 ### Security
 
 - **The install script closes the settings file on Linux** (#249). `/etc/alephgrid/alephgrid.env` can hold
@@ -95,16 +101,18 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   from 0.6.0. Now a read at that moment makes no difference to the note.
 - **Totals that 0.6.0 or earlier saved wrong are put right once.** The first open of a file last changed by
   an earlier version works out every formula over a Table again, from the rows, except those on hidden
-  sheets (#393). They are marked as waiting until then. Later opens calculate nothing new.
-  This is not done again when a file that this version has opened is changed by an earlier version and then
-  opened here. A total left wrong that way has no mark and stays wrong until a value in the column it adds
-  up is changed, or until someone chooses *Calculate now*. A total by address is also put right when the
-  filter is cleared, or changed to another one and back. Opening the file again, waiting, changing another
-  column or a plain cell and setting the same filter again do not put it right.
+  sheets (#393). They are marked as waiting until then. Later opens calculate nothing new. A formula that
+  reads the wrong cell is not put right, because it is worked out from that cell again: see the hidden
+  sheets (#393) and the deleted sheets (#433) under Known issues. This is not done again when a file that
+  this version has opened is changed by an earlier version and then opened here. A total left wrong that way
+  has no mark and stays wrong until a value in the column it adds up is changed, or until someone chooses
+  *Calculate now*. A total by address is also put right when the filter is cleared, or changed to another
+  one and back. Opening the file again, waiting, changing another column or a plain cell and setting the
+  same filter again do not put it right.
 - **Calculate now works formulas over Tables out again from the rows** (#290). So it puts a wrong total
-  right, except on a hidden sheet (#393). Each *Calculate now* is one revision and one line in the history,
-  "Calculated the sheets". A result an agent read before it is reported as out of date when it is checked
-  afterwards, as after any change.
+  right, except on a hidden sheet (#393) and in a formula that reads the wrong cell. Each *Calculate now* is
+  one revision and one line in the history, "Calculated the sheets". A result an agent read before it is
+  reported as out of date when it is checked afterwards, as after any change.
 - **An edit made right after *Calculate now* can be undone** (#290). In 0.6.0 Undo refused it. A file that
   already holds such an edit is put right the first time someone uses Undo in it or changes it.
 - **A total read while its new result is stored has the waiting mark or the new value** (#309). For a
@@ -224,8 +232,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   rows they show in `stale`, as `[row, column]` counted from 0. Each page of `fetch_result` lists its own.
   The receipt, the ledger entry and `verify_result` give the number. Before, the answer gave the earlier
   value and called itself exact. A read with no waiting cell is answered as before. (#292) Not covered yet:
-  a total whose condition cell waits (#394), a cell that waits behind a hidden sheet (#395), and manual
-  calculation (#392).
+  old totals on hidden sheets (#393), a total whose condition cell waits (#394), a cell that waits behind a
+  hidden sheet (#395), a chain of Tables (#361), and manual calculation (#392). docs/MCP.md lists more
+  cases.
 - A proposal made while cells it rests on still wait holds until their new results arrive. The review
   says how many cells waited when it was checked. (#292)
 - `read_range` and `preview_table` say `"exact": false` when a Table is sorted or filtered by formula
@@ -308,21 +317,22 @@ These faults are known in this release. Each has an issue, and a fix is planned.
 
 #### Hidden sheets
 
-- A sheet that 0.6.0 or earlier hid keeps old totals: its formulas over Tables do not follow them, and cells
-  that read them show old numbers with no mark. Show the sheet and the totals follow again. It then stays
-  visible until the next version. (#393)
+- A sheet that 0.6.0 or earlier hid, or that came hidden in an imported file, keeps old totals: its formulas
+  over Tables do not follow them. Cells that read them show old numbers with no mark, and an agent is told
+  that they are exact. Show the sheet and the totals follow again. It then stays visible until the next
+  version. (#393)
 - Some of these sheets cannot be shown: a formula over a Table on them also reads a single cell, or has
-  `#REF!` in it, even as text, and may be damaged. Such a sheet stays hidden and is not updated until the next version,
-  which checks it and repairs what it can. Do not use numbers that come from it. (#393)
+  `#REF!` in it, even as text, and may be damaged. Such a sheet stays hidden and is not updated until the
+  next version, which checks it and repairs what it can. Do not use numbers that come from it. (#393)
 - A sheet cannot be hidden yet if it has formulas over Tables, pivot tables over Tables or data tables that
   depend on them, or cells that such formulas or Table columns read. (#393)
 - Do not type a formula that reads a hidden sheet, or a Table on one. It can show a wrong number. (#393)
 - If you hid a sheet in 0.6.0 or earlier, moved cells and then showed it again, check its formulas over
-  Tables by hand. (#393)
+  Tables, and formulas copied from them to other sheets, by hand. (#393)
 - An agent can read an earlier value as exact when a cell it reads waits behind a cell on a hidden sheet.
   (#395)
-- A change to a Table whose own sheet is hidden cannot be undone until the sheet is shown. Undo answers
-  "unknown sheet 0". (#435)
+- A change to a Table whose own sheet is hidden cannot be undone while it is hidden. Undo answers "unknown
+  sheet 0". Showing the sheet is itself a step, so Undo would first hide it again. (#435)
 
 #### Totals and calculation
 
@@ -332,8 +342,9 @@ These faults are known in this release. Each has an issue, and a fix is planned.
   new values before you copy them. (#198)
 - Copying a cell that is still waiting for its result takes the earlier value and says nothing. Wait for the
   cell, then copy. (#291)
-- Undoing the deletion of a sheet can leave its formulas over Tables reading an old address. Check those
-  formulas after the Undo. (#433)
+- After you undo the deletion of a sheet, its formulas over Tables can read the wrong cell and show a wrong
+  number with no mark, if cells moved in between. Check the addresses in those formulas after the Undo.
+  (#433)
 - A calculated column that is changed to read a column added after it shows `#REF!`. Type the earlier
   formula again. (#195)
 - A formula that lists more than about 1,800 values from a Table shows `#ERROR!`. (#184)
@@ -359,6 +370,9 @@ These faults are known in this release. Each has an issue, and a fix is planned.
   the agent reads. (#392)
 - The waiting mark does not spread through a chain of Tables, so an earlier value can be read as exact. A
   Table that reads a cell that changes at every calculation never settles. (#361)
+- Some other cells that wait are read as exact: those that depend on a waiting cell through `INDIRECT` or
+  `OFFSET` or through a long chain of formulas, and those in a workbook with more than 300,000 formulas.
+  docs/MCP.md has the list.
 - The reason shown for a waiting row deletion can say "0 filled cells" when the rows are full. Check the
   rows before you approve. (#211)
 - With review of changes on, a change is not stopped when an ordinary cell beside a Table changed after it
@@ -455,13 +469,13 @@ These faults are known in this release. Each has an issue, and a fix is planned.
 - Text typed right after Cmd+G while a change is saving can go into the selected cell and replace it, also a
   formula. Use Undo. (#216, #217)
 - A word typed with a pause can be cut in two after a refused insert or during a slow sort, replacing the
-  cell's value. Use Undo. (#134)
+  cell's value. Undo brings the value back; check the cells you typed. (#134)
 - Text typed at once after cut or copy, paste and moving back can land in the pasted cell, mostly on a slow
   connection. Use Undo. (#119)
 - With manual calculation, a Table on a locked sheet can be changed through a cell that it reads. (#350)
 - Pressing a format button while editing saves the entry, and further typing replaces it. Use Undo. (#122)
 - Very fast entry on a busy machine can give "too many requests in flight" and lose entries. Check the cells
-  named. (#157)
+  you typed. (#157)
 - Changing a column formula under a filter says "updated in all 8 rows" (the shown rows) but changes every
   row. (#202)
 - Split text to columns or Replace can run for minutes and then fail when a result starts with `-` or `=`
