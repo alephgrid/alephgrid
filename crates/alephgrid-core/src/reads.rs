@@ -35,6 +35,13 @@ type Node = (String, String);
 /// A table's columns in relation order, and its formulas as (name, formula, is_sheet).
 type Layout = (Vec<String>, Vec<(String, String, bool)>);
 
+/// A formula column in spreadsheet syntax, with its names as stored.
+pub(crate) struct ColumnFormula {
+    pub table: String,
+    pub column: String,
+    pub formula: String,
+}
+
 /// Column-level dependencies of every formula column in the workbook, so lookups across
 /// tables can tell real circular references from tables that merely look each other up.
 pub(crate) struct Graph {
@@ -45,7 +52,7 @@ pub(crate) struct Graph {
 
 impl Graph {
     /// Nodes reachable from `from` (not including `from` unless a path leads back to it).
-    fn closure(&self, from: &[Node]) -> std::collections::HashSet<Node> {
+    pub(crate) fn closure(&self, from: &[Node]) -> std::collections::HashSet<Node> {
         let mut seen = std::collections::HashSet::new();
         let mut stack: Vec<Node> = from.iter().flat_map(|n| self.deps.get(n).cloned().unwrap_or_default()).collect();
         while let Some(n) = stack.pop() {
@@ -410,8 +417,14 @@ impl Db<'_> {
 
     /// Dependencies of every formula column in the workbook.
     pub(crate) fn graph(&self) -> Result<Graph> {
+        self.graph_of(|_| true)
+    }
+
+    /// [`Self::graph`] of the Tables that `wanted` names, by their names in lower case. Describes
+    /// only those: with them must be every Table their formulas read.
+    pub(crate) fn graph_of(&self, wanted: impl Fn(&str) -> bool) -> Result<Graph> {
         let mut layouts = HashMap::new();
-        for t in storage::user_tables(self.conn)? {
+        for t in storage::user_tables(self.conn)?.into_iter().filter(|t| wanted(&t.to_lowercase())) {
             layouts.insert(t.to_lowercase(), self.layout(&t)?);
         }
         let mut deps = HashMap::new();
@@ -437,6 +450,27 @@ impl Db<'_> {
             }
         }
         Ok(Graph { deps, tables })
+    }
+
+    /// The Tables `from` and every Table their formulas read, directly or through others (in lower
+    /// case), each with its spreadsheet formulas. One query; no Table is described.
+    pub(crate) fn formulas_reached(&self, from: impl IntoIterator<Item = String>) -> Result<std::collections::BTreeMap<String, Vec<ColumnFormula>>> {
+        let mut all: HashMap<String, Vec<ColumnFormula>> = HashMap::new();
+        let mut stmt = self.conn.prepare("SELECT table_name, name, formula FROM _rf_columns WHERE language = 'sheet' ORDER BY position")?;
+        for row in stmt.query_map([], |r| Ok(ColumnFormula { table: r.get(0)?, column: r.get(1)?, formula: r.get(2)? }))? {
+            let f = row?;
+            all.entry(f.table.to_lowercase()).or_default().push(f);
+        }
+        let mut reached = std::collections::BTreeMap::new();
+        let mut stack: Vec<String> = from.into_iter().map(|t| t.to_lowercase()).collect();
+        while let Some(t) = stack.pop() {
+            if let std::collections::btree_map::Entry::Vacant(place) = reached.entry(t) {
+                let formulas = all.remove(place.key()).unwrap_or_default();
+                stack.extend(formulas.iter().flat_map(|f| crate::links::tables_read(&f.formula)));
+                place.insert(formulas);
+            }
+        }
+        Ok(reached)
     }
 
     /// For each table (lowercase), the other tables whose formulas read it directly. Only
