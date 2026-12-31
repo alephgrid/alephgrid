@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 const LATE: Duration = Duration::from_secs(300);
 /// Names a file that gets a line with the time of every case, to measure them in a loop.
 const TIMES: &str = "ALEPHGRID_TEST_TIMES";
+/// Seconds that take the place of every limit, to catch a case that only takes unusually long.
+const LIMIT: &str = "ALEPHGRID_TEST_LIMIT";
 
 struct Steps {
     since: Instant,
@@ -51,6 +53,7 @@ fn sample() -> String {
 
 /// Run `check` on a thread of its own, which may panic or never end. What went wrong, if anything.
 pub(super) fn within<T: std::fmt::Debug + Copy + Send + 'static>(limit: Duration, case: T, check: fn(T)) -> Result<(), String> {
+    let limit = std::env::var(LIMIT).ok().and_then(|s| s.parse().ok()).map_or(limit, Duration::from_secs);
     within_or(limit, LATE, case, check, |text| to_the_screen(&text()))
 }
 

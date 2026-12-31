@@ -377,7 +377,8 @@ fn undo_and_redo_reach_back_into_the_session_of_070() {
             all_right(&mut t.wb, &[case.visible], true, "and the Table changed");
         }
     };
-    let limit = std::time::Duration::from_secs(60);
+    // Most take 5 s. On a loaded laptop one of 100 took 42 s.
+    let limit = std::time::Duration::from_secs(180);
     let wrong: Vec<String> = ALL.iter().filter_map(|name| watch::within(limit, *name, there_and_back).err().map(|why| format!("{name}: {why}"))).collect();
     assert!(wrong.is_empty(), "{} of {} went wrong\n{}", wrong.len(), ALL.len(), wrong.join("\n"));
 }
