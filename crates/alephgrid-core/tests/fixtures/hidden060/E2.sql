@@ -1,0 +1,38 @@
+-- What release 0.6.0 stored (case E2): Calc hidden with two data tables over A1: C1:D4 with D1 =SUM(sales[amount])*$A$1, F1:G4 with G1 =Report!$B$1*$A$1; Report!A1 =Calc!D3, A2 =Calc!G3; then the first amount 10 -> 510 and Report!B1 7 -> 9.
+-- Written from a file of that release; laid over a new workbook that holds the same Table.
+UPDATE main.sales SET amount = 510 WHERE _rf_id = 0;
+DELETE FROM _rf_meta WHERE key NOT IN ('format', 'workbook_id');
+INSERT INTO _rf_meta VALUES ('revision', '20');
+INSERT INTO _rf_meta VALUES ('label_places', '{"tables":{},"moved":{},"came":{},"all":1,"lost":[],"columns":[],"restores":[]}');
+INSERT INTO _rf_meta VALUES ('sheet_layouts', '[1,2,3,13]');
+INSERT INTO _rf_meta VALUES ('ids_of_sheets', '4');
+INSERT INTO _rf_meta VALUES ('sheet_data_tables:2', '{"tables":[{"area":{"row":0,"column":2,"rows":4,"columns":2},"column_input":{"row":0,"column":0},"stale":false,"mark":"77a04302fa63d2eb"},{"area":{"row":0,"column":5,"rows":4,"columns":2},"column_input":{"row":0,"column":0},"stale":false,"mark":"55439a5ae2500757"}]}');
+DELETE FROM _rf_columns;
+DELETE FROM _rf_sheet_tables;
+INSERT INTO _rf_sheet_tables (table_name, sheet_id, col, column_order, view, view_rev, source) VALUES ('sales', '1', '0', '[]', '{"table":"sales","sort":[],"filters":[],"hidden":[]}', '0', '{"kind":"query","label":"","read_only":false,"write_back":false,"refreshed_at":1798689447539}');
+DELETE FROM _rf_table_cells;
+INSERT INTO _rf_table_cells (slot, formula, kind, num, text) VALUES (1, 'SUM(sales[amount])*#REF!', NULL, NULL, NULL);
+DELETE FROM _rf_links;
+UPDATE _rf_tables SET gen = 0, data_rev = 19 WHERE table_name = 'sales';
+DELETE FROM _rf_history WHERE revision > 1;
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('2', NULL, 'sheet_create', 'local', '1798689447746', 'Added sheet "Calc"', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('3', NULL, 'sheet_create', 'local', '1798689447827', 'Added sheet "Report"', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('4', NULL, 'sheet_set', 'local', '1798689447903', 'Changed cell B1', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('5', NULL, 'sheet_set', 'local', '1798689448024', 'Changed cell A1', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('6', NULL, 'sheet_set', 'local', '1798689448235', 'Changed cell C2', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('7', NULL, 'sheet_set', 'local', '1798689448312', 'Changed cell C3', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('8', NULL, 'sheet_set', 'local', '1798689448553', 'Changed cell C4', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('9', NULL, 'sheet_set', 'local', '1798689448682', 'Changed cell F2', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('10', NULL, 'sheet_set', 'local', '1798689448737', 'Changed cell F3', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('11', NULL, 'sheet_set', 'local', '1798689448783', 'Changed cell F4', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('12', NULL, 'sheet_set', 'local', '1798689448930', 'Changed cell D1', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('13', NULL, 'sheet_set', 'local', '1798689449010', 'Changed cell G1', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('14', NULL, 'sheet_data_table_set', 'local', '1798689449177', 'Made a data table of C1:D4', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('15', NULL, 'sheet_data_table_set', 'local', '1798689449320', 'Made a data table of F1:G4', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('16', NULL, 'sheet_set', 'local', '1798689449418', 'Changed cell A1', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('17', NULL, 'sheet_set', 'local', '1798689449628', 'Changed cell A2', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('18', NULL, 'sheet_hide', 'local', '1798689451830', 'Hid a sheet', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('19', NULL, 'edit', 'local', '1798689452051', 'Changed 1 table cell', '');
+INSERT INTO _rf_history (revision, mutation_id, op, actor, at_ms, summary, result) VALUES ('20', NULL, 'sheet_set', 'local', '1798689457440', 'Changed cell B1', '');
+DELETE FROM _rf_sheets;
+INSERT INTO _rf_sheets VALUES (from_hex('000004085041314131413141310A000A0002459673616C657343616C635265706F72745F72665F6C696E6B730A0E0700FFFFFF040004000400041E00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000501FE1104024137643764376417122152252222222222525250040000000000000000F03F000000000000F03F0000000000E7C840000000000000F03F0000000000001C4000000000000000400000000000E7D84000000000000000400000000000002C4000000000000008400000000040ADE240000000000000084000000000000035400000000000002240040A0000040A1A040A00560E000000000000E7C84000000000000022400000000000E7D8400000000000002C400000000000E7C84006043406046001084E01097544605F72665F6C696E6B7321523143325265706F727421523143322A5231433143616C6321525B325D435B335D43616C6321525B315D435B365D43616C63215231433131323735302A43616C6321523143310404790439500A000A00040A00040A000F0A000A00000100000000040C0205496E746572040200020801000000000000000104000400040004000101010101010104000400040004000400000000000000000001066E6F726D616C040004000008776F726B626F6F6B0C417369612F4B6F6C6B61746102656E0F49726F6E43616C63205368656574730731302E303030300D49726F6E43616C6320557365720D49726F6E43616C63205573657214323032362D31322D33315430333A35373A32375A14323032362D31322D33315430333A35373A32375A00064F6666696365072330303030303007234646464646460723343435343641072345374536453607233434373243340723454437443331072341354135413507234646433030300723354239424435072337304144343707233035363343310723393534463732'));

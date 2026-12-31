@@ -938,3 +938,153 @@ async fn issue_393_cells_behind_a_hidden_sheet_are_marked_while_they_wait() {
     assert_eq!((numbers(&after), &after["exact"]), (vec![vec![Some(1000.0), Some(500.0)]], &json!(true)), "{after}");
     server.stop().await;
 }
+
+// ------------------------------------------------------------------ #393: workbooks release 0.6.0 wrote
+
+/// A workbook in the state release 0.6.0 stored, opened by a server of this version (see the README
+/// beside the SQL). `Calc` is hidden; the total to look at is on `Report`.
+async fn from_060(dir: &std::path::Path, table: &str, sql: &str, state: &str) -> (TestServer, String, Ws, Mcp) {
+    let server = governed(dir).await;
+    let wb = server.create_workbook("Old").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": table, "sql": sql })).await;
+    ws.close().await;
+    server.stop().await;
+    let file = files_under(dir).into_iter().find(|p| p.extension().is_some_and(|e| e == "duckdb") && p.to_string_lossy().contains(&wb)).unwrap();
+    let old = duckdb::Connection::open(&file).unwrap();
+    old.execute_batch(state).unwrap();
+    drop(old);
+    let server = governed(dir).await;
+    let ws = server.ws(&wb).await;
+    let mcp = agent(&server, &wb).await;
+    (server, wb, ws, mcp)
+}
+
+fn sales_060(rows: u32) -> String {
+    format!("SELECT i AS id, CASE i%3 WHEN 0 THEN 'north' WHEN 1 THEN 'south' ELSE 'east' END AS region, (i*10)::DOUBLE AS amount FROM range(1,{}) t(i)", rows + 1)
+}
+
+/// The view everyone shares of a Table.
+async fn view_of(ws: &mut Ws, table: &str) -> Value {
+    let sheets = ws.ok("sheets", json!({})).await;
+    let view = sheets.as_array().unwrap().iter().flat_map(|s| s["tables"].as_array().cloned().unwrap_or_default()).find(|t| t["name"] == table);
+    view.unwrap_or_else(|| panic!("no Table {table}: {sheets}"))["view_id"].clone()
+}
+
+/// Read one cell of `Report` as an agent until it is `right` and exact. No answer before that may call
+/// itself exact.
+async fn told_only(mcp: &mut Mcp, wb: &str, cell: &str, right: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let v = mcp.tool("read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": format!("{cell}:{cell}") })).await;
+        let shown = text_of(&v["rows"][0][0]);
+        if shown == right {
+            return;
+        }
+        assert!(v["exact"] != true, "{cell} is told as exact with {shown:?}; right is {right}: {v}");
+        assert!(std::time::Instant::now() < deadline, "10 seconds after opening, {cell} shows {shown:?}, not {right}: {v}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Changes that have nothing to do with what is wrong, and showing the sheet, are taken.
+async fn takes_changes(ws: &mut Ws, table: &str, column: &str, value: &str, name: &str) {
+    let view = view_of(ws, table).await;
+    let mut refused = Vec::new();
+    let sheets = ws.ok("sheets", json!({})).await;
+    let report = sheets.as_array().unwrap().iter().find(|s| s["name"] == "Report").unwrap()["index"].clone();
+    for (op, params) in [
+        ("edit", json!({ "view_id": view, "view_rev": 0, "edits": [{ "row": 0, "column": column, "value": value }] })),
+        ("sheet_set", json!({ "sheet": report, "inputs": [{ "row": 9, "column": 5, "value": value }] })),
+        ("sheet_create", json!({ "name": name })),
+    ] {
+        if let Err(e) = ws.call(op, params).await {
+            refused.push(format!("{op}: {e}"));
+        }
+    }
+    assert!(refused.is_empty(), "refused: {refused:?}");
+}
+
+/// Case B2, `SUM(sales[amount])*#REF!`: an agent is told the error, and the workbook takes changes, also
+/// after the server was started again.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_a_lost_reference_of_060_is_told_and_refuses_no_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, wb, mut ws, mut mcp) = from_060(dir.path(), "sales", &sales_060(50), include_str!("../../alephgrid-core/tests/fixtures/hidden060/B2.sql")).await;
+    told_only(&mut mcp, &wb, "B2", "#REF!").await;
+    takes_changes(&mut ws, "sales", "amount", "20", "One").await;
+    ws.close().await;
+    server.stop().await;
+    let server = governed(dir.path()).await;
+    let mut ws = server.ws(&wb).await;
+    takes_changes(&mut ws, "sales", "amount", "30", "Two").await;
+    ws.ok("sheet_unhide", json!({ "name": "Calc" })).await;
+    told_only(&mut agent(&server, &wb).await, &wb, "B2", "#REF!").await;
+    server.stop().await;
+}
+
+/// Case B, `COUNTIFS(sales[region],#REF!)`: never a count of 0, or the earlier 16, as exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_a_lost_criterion_of_060_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, wb, mut ws, mut mcp) = from_060(dir.path(), "sales", &sales_060(50), include_str!("../../alephgrid-core/tests/fixtures/hidden060/B.sql")).await;
+    told_only(&mut mcp, &wb, "B2", "#REF!").await;
+    takes_changes(&mut ws, "sales", "amount", "20", "One").await;
+    server.stop().await;
+}
+
+/// Case C: the anchor is gone and a row came in above. The right count, an error, or an answer that is
+/// not exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_a_dropped_anchor_of_060_is_not_told_as_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, wb, mut ws, mut mcp) = from_060(dir.path(), "sales", &sales_060(50), include_str!("../../alephgrid-core/tests/fixtures/hidden060/C.sql")).await;
+    // While the task that works results out has its turn, and after it.
+    for _ in 0..20 {
+        let v = mcp.tool("read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": "B4:B4" })).await;
+        let shown = text_of(&v["rows"][0][0]);
+        assert!(v["exact"] != true || shown == "16" || shown.starts_with('#'), "B4 is told as exact with {shown:?}; right is 16: {v}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    takes_changes(&mut ws, "sales", "amount", "20", "One").await;
+    server.stop().await;
+}
+
+/// Case D: a circle through a hidden sheet, which 0.6.0 accepted. The workbook takes every change that
+/// makes no new one, the way out of it included.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_a_circle_060_accepted_is_told_and_refuses_no_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, wb, mut ws, mut mcp) = from_060(dir.path(), "offers", "SELECT i AS id FROM range(1,6) t(i)", include_str!("../../alephgrid-core/tests/fixtures/hidden060/D.sql")).await;
+    takes_changes(&mut ws, "offers", "id", "7", "One").await;
+    told_only(&mut mcp, &wb, "B1", "#CIRC!").await;
+    ws.ok("sheet_unhide", json!({ "name": "Calc" })).await;
+    let sheets = ws.ok("sheets", json!({})).await;
+    let report = sheets.as_array().unwrap().iter().find(|s| s["name"] == "Report").unwrap()["index"].clone();
+    // The ids are 7, 2, 3, 4 and 5 now.
+    ws.ok("sheet_set", json!({ "sheet": report, "inputs": [{ "row": 0, "column": 1, "value": "2" }, { "row": 0, "column": 2, "value": "=Calc!A1" }] })).await;
+    told_only(&mut mcp, &wb, "C1", "42").await;
+    server.stop().await;
+}
+
+/// Cases E1 and E3: results 0.6.0 left behind, which nothing in the file marks.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_results_060_left_behind_are_not_told_as_exact() {
+    let mut wrong = Vec::new();
+    for (rows, cell, right, state) in [
+        (1000, "A1", "5005500", include_str!("../../alephgrid-core/tests/fixtures/hidden060/E1.sql")),
+        (50, "A2", "18", include_str!("../../alephgrid-core/tests/fixtures/hidden060/E3.sql")),
+    ] {
+        let one = tokio::spawn(async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, wb, _ws, mut mcp) = from_060(dir.path(), "sales", &sales_060(rows), state).await;
+            told_only(&mut mcp, &wb, cell, right).await;
+            server.stop().await;
+        });
+        if let Err(e) = one.await {
+            let why = e.into_panic();
+            wrong.push(format!("{cell}: {}", why.downcast_ref::<String>().cloned().unwrap_or_default()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
