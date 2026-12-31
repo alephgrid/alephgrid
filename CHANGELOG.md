@@ -215,6 +215,15 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   and Linux too, a new realm cannot be named like a device, such as `con`, and a backup with such a
   workbook id is not restored; the server never makes such ids. On Linux a long name in a script such as
   Chinese or Hindi is no longer refused: a name can have 255 characters. (#335)
+- **A download is never offered under the name of a Windows device.** A workbook or Table called `CON` is
+  offered as `_CON.xlsx`, and a picture of a chart with such a title gets `_` too. Other names stay as
+  they are. (#354)
+- An Arrow file with a very long name, from about 243 bytes, can be imported. (#355)
+- **An error about a broken file names the file as you sent it.** For a Parquet or gzip file it told the
+  server's own path of the upload, and `alephgrid FILE` printed that path in full. (#357)
+- **A Table gets a free name when only the capitals differ.** With a Table `Orders`, importing
+  `orders.csv` failed with a catalog error; now it makes `orders_2`. The same holds for a Table that you
+  make from a query or rename. You can still change only the capitals of a Table's own name. (#358)
 - **A restore that is refused no longer removes a folder that was there before.** This was so on macOS and
   Linux when a folder already had the name that the restore wanted to work in. An empty data folder that
   was closed to other users now stays closed when you restore into it. On Windows the restored folder is

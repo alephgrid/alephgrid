@@ -1184,10 +1184,9 @@ pub(crate) fn http_job(class: Class, state: &Shared) -> crate::state::Job {
 
 /// The name of an uploaded file as the person sent it. [`receive`] decides what it is on disk.
 fn upload_name(filename: &str) -> ApiResult<String> {
-    let name = std::path::Path::new(filename)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
+    let name = crate::names::sent_name(filename, cfg!(windows))
         .filter(|s| !s.starts_with('.'))
+        .map(str::to_string)
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid filename"))?;
     if crate::names::is_too_long(&name) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, crate::names::TOO_LONG));
@@ -1267,7 +1266,11 @@ async fn receive(state: &Shared, workbook: &str, file_name: &str, headers: &Head
         drop(file);
         // Arrow files are decoded in a process of their own; the engine reads its Parquet copy.
         if alephgrid_core::import::Format::from_path(&path) == alephgrid_core::import::Format::Arrow {
-            crate::governance::adbc::copy_arrow_file(&path).await?;
+            crate::governance::adbc::copy_arrow_file(&path).await.map_err(|e| {
+                let mut e = ApiError::from(e);
+                e.1 = alephgrid_core::import::without_folder(&e.1, &path, file_name);
+                e
+            })?;
         }
         Ok::<(), ApiError>(())
     }
@@ -1509,7 +1512,7 @@ async fn export(
     let _slot = state.job_slot(&space.id).map_err(ApiError::from)?;
     let spec: ViewSpec = serde_json::from_str(&q.spec).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     let h = open(&state, &id).await?;
-    let file_name = format!("{}.{}", spec.table, q.format.extension());
+    let file_name = crate::names::download_name(&spec.table, q.format.extension());
     let table = spec.table.clone();
     let scratch = state.scratch_dir(crate::state::EXPORTS, &id)?;
     // Removed with the request and its job, also when the request is cut off.
@@ -1640,7 +1643,7 @@ async fn export_sheets(State(state): State<Shared>, Extension(p): Extension<Prin
     // One of the space's bulk-job slots while this runs (7.07).
     let _slot = state.job_slot(&space.id).map_err(ApiError::from)?;
     let h = open(&state, &id).await?;
-    let name = h.meta.lock().unwrap().name.replace(['"', '/', '\\', '\r', '\n'], "");
+    let file_name = crate::names::download_name(&h.meta.lock().unwrap().name, if ods { "ods" } else { "xlsx" });
     let scratch = state.scratch_dir(crate::state::EXPORTS, &id)?;
     let held = crate::state::UploadFiles::new(&state, scratch.clone());
     let path = scratch.join(if ods { "sheets.ods" } else { "sheets.xlsx" });
@@ -1662,15 +1665,14 @@ async fn export_sheets(State(state): State<Shared>, Extension(p): Extension<Prin
     if let Some((dir, file, bytes)) = kept {
         drop(held);
         audit(bytes);
-        let file_name = format!("{name}.{}", if ods { "ods" } else { "xlsx" });
         let download = state.downloads.register(&id, dir, file, &file_name);
         return Ok(Json(SheetsExported { download, file_name, bytes, tables: report.tables, rows_left_out, notes: report.notes }).into_response());
     }
     let (file, len) = open_then_unlink(Ok(()), &path, &scratch).await?;
     drop(held);
     audit(len);
-    let (kind, ext) = if ods { ("application/vnd.oasis.opendocument.spreadsheet", "ods") } else { ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx") };
-    let mut res = file_response(file, len, kind, &format!("{name}.{ext}"));
+    let kind = if ods { "application/vnd.oasis.opendocument.spreadsheet" } else { "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" };
+    let mut res = file_response(file, len, kind, &file_name);
     res.headers_mut().insert(ROWS_LEFT_OUT, rows_left_out.into());
     Ok(res)
 }

@@ -6,7 +6,9 @@
 //! on a workbook's engine, so no query can name it. Columns are copied as columns; nothing is
 //! turned into rows on the way.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -229,11 +231,28 @@ pub fn open_file(path: &Path) -> Result<Batches> {
     Ok(Box::new(StreamReader::try_new_buffered(file, None)?))
 }
 
+/// The most bytes of a file's name that the name of its copy repeats.
+const REPEATED: usize = 100;
+
+/// What the copy of a file called `name` is called, before its ending. A long name is cut, so that
+/// the copy's fits on every system; the digest keeps two files with the same start apart.
+pub(crate) fn copy_stem(name: &OsStr) -> Cow<'_, str> {
+    use sha2::{Digest, Sha256};
+    let text = name.to_string_lossy();
+    if name.to_str().is_some() && text.len() <= REPEATED {
+        return text;
+    }
+    let mut at = text.len().min(REPEATED);
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let digest: String = Sha256::digest(name.as_encoded_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{digest}", &text[..at]).into()
+}
+
 /// Where the Parquet copy of an Arrow file is kept: beside it, so it goes when the upload goes.
 pub fn sidecar(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(".parquet");
-    name.into()
+    path.with_file_name(format!("{}.parquet", copy_stem(path.file_name().unwrap_or_default())))
 }
 
 /// Make the Parquet copy of an Arrow file that every later step reads (its preview and its
