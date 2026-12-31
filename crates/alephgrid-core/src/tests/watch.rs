@@ -28,7 +28,7 @@ pub(super) fn step(what: impl std::fmt::Display) {
 }
 
 /// Past what the test runner holds back until a test has ended: it may never end.
-fn say(text: &str) {
+fn to_the_screen(text: &str) {
     let _ = std::io::stderr().write_all(format!("{text}\n").as_bytes());
 }
 
@@ -51,10 +51,10 @@ fn sample() -> String {
 
 /// Run `check` on a thread of its own, which may panic or never end. What went wrong, if anything.
 pub(super) fn within<T: std::fmt::Debug + Copy + Send + 'static>(limit: Duration, case: T, check: fn(T)) -> Result<(), String> {
-    within_or(limit, LATE, case, check)
+    within_or(limit, LATE, case, check, |text| to_the_screen(&text()))
 }
 
-fn within_or<T: std::fmt::Debug + Copy + Send + 'static>(limit: Duration, late: Duration, case: T, check: fn(T)) -> Result<(), String> {
+fn within_or<T: std::fmt::Debug + Copy + Send + 'static>(limit: Duration, late: Duration, case: T, check: fn(T), say: fn(&dyn Fn() -> String)) -> Result<(), String> {
     let steps = Arc::new(Steps { since: Instant::now(), lines: Mutex::default() });
     let (done, ended) = channel();
     let noted = steps.clone();
@@ -67,14 +67,14 @@ fn within_or<T: std::fmt::Debug + Copy + Send + 'static>(limit: Duration, late: 
     let out = match ended.recv_timeout(limit) {
         Ok(out) => out.map_err(|why| if steps.lines.lock().unwrap().is_empty() { why } else { format!("{why}\n{}", so_far()) }),
         Err(_) => {
-            say(&format!("{case:?} did not end within {} s, {}", limit.as_secs_f64(), so_far()));
-            say(&sample());
+            say(&|| format!("{case:?} did not end within {} s, {}", limit.as_secs_f64(), so_far()));
+            say(&sample);
             let end = match ended.recv_timeout(late) {
                 Ok(out) => format!("ended late, after {:.1} s: {out:?}", steps.since.elapsed().as_secs_f64()),
                 Err(_) => format!("did not end within {:.1} s", steps.since.elapsed().as_secs_f64()),
             };
             let end = format!("{case:?} {end}\n{}", so_far());
-            say(&end);
+            say(&|| end.clone());
             Err(end)
         }
     };
@@ -98,9 +98,10 @@ fn a_case_that_takes_too_long_says_where_it_was() {
         step("the last step");
         assert!(case != "wrong", "it is wrong");
     };
-    assert_eq!(within_or(ms(60_000), ms(1), "quick", slow), Ok(()));
-    let wrong = within_or(ms(60_000), ms(1), "wrong", slow).unwrap_err();
+    // Says nothing here, and so takes no sample.
+    assert_eq!(within_or(ms(60_000), ms(1), "quick", slow, |_| ()), Ok(()));
+    let wrong = within_or(ms(60_000), ms(1), "wrong", slow, |_| ()).unwrap_err();
     assert!(wrong.starts_with("it is wrong") && wrong.contains("the last step"), "{wrong}");
-    let late = within_or(ms(50), ms(60_000), "slow", slow).unwrap_err();
+    let late = within_or(ms(50), ms(60_000), "slow", slow, |_| ()).unwrap_err();
     assert!(late.contains("ended late") && late.contains("the first step") && late.contains("the last step"), "{late}");
 }
