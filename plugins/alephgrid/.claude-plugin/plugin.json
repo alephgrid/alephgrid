@@ -1,6 +1,6 @@
 {
   "name": "alephgrid",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Work in Alephgrid workbooks: open big tables, analyse them, and make changes a person can undo or approve. Connects your own Alephgrid and its public documentation, and adds a skill.",
   "author": {
     "name": "Alephgrid",

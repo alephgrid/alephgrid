@@ -91,7 +91,7 @@ brew install alephgrid/tap/alephgrid   # Homebrew, then run: alephgrid
 It opens http://127.0.0.1:7878. Choose **Sample: US flights** for 10 million rows to try. With Docker:
 
 ```sh
-docker run -p 7878:7878 -v alephgrid-data:/data ghcr.io/alephgrid/alephgrid
+docker run -p 127.0.0.1:7878:7878 -v alephgrid-data:/data ghcr.io/alephgrid/alephgrid
 ```
 
 **Windows without npm or Python.** In PowerShell, with the version you want in place of both `X.Y.Z`

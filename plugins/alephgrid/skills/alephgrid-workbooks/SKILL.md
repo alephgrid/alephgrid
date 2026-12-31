@@ -34,7 +34,9 @@ npx alephgrid        # with Node 18 or newer
 uvx alephgrid        # with uv
 ```
 
-With Homebrew: `brew install alephgrid/tap/alephgrid`, then `alephgrid`. On Windows, use WSL or Docker.
+With Homebrew: `brew install alephgrid/tap/alephgrid`, then `alephgrid`. On Windows (64-bit Intel and AMD), use `npx alephgrid` or `uvx
+alephgrid`; WSL and Docker are not needed. Python functions and ADBC drivers do not work there; Docker and
+WSL have Python functions.
 
 - Ask which folder to start in. Workbooks are kept in `alephgrid-data` inside that folder. In another
   folder the list of workbooks is empty.

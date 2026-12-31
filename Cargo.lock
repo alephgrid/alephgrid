@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "alephgrid-auth"
-version = "0.7.0-rc.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "alephgrid-core"
-version = "0.7.0-rc.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "arrow-ipc",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "alephgrid-server"
-version = "0.7.0-rc.1"
+version = "0.7.0"
 dependencies = [
  "adbc_core",
  "adbc_driver_manager",
