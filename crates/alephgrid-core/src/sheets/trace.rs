@@ -196,7 +196,7 @@ impl Sheets {
     /// The cells (from 1) that show the results `slots`, and those that read one of them.
     fn cells_behind(&self, slots: &HashSet<u32>) -> HashSet<(u32, i32, i32)> {
         let mut out = HashSet::new();
-        if slots.is_empty() {
+        if slots.is_empty() && self.unsure.is_empty() {
             return out;
         }
         let Some(m) = self.model.as_ref() else { return out };
@@ -204,6 +204,11 @@ impl Sheets {
         for c in self.slot_cells().iter().filter(|c| slots.contains(&c.slot)) {
             if let Some((sheet, _)) = self.calculated_sheet(&c.cell.sheet) {
                 waiting.add(sheet, c.cell.row as i32, c.cell.column as i32);
+            }
+        }
+        for (sheet, (id, _)) in self.every_sheet().into_iter().enumerate().filter(|_| !self.unsure.is_empty()) {
+            for a in self.unsure.iter().filter(|(on, _)| *on == id).map(|(_, a)| a) {
+                (a.row..a.row + a.rows).for_each(|r| (a.column..a.column + a.columns).for_each(|c| { waiting.add(sheet as u32, r as i32 + 1, c as i32 + 1); }));
             }
         }
         let Some(formulas) = self.formula_reads() else {

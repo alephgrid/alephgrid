@@ -6,6 +6,12 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Read before upgrading
+
+- **Back up first.** The storage format of workbooks stays at 14, so no copy is made at the first open. To
+  go back to 0.6.0, restore that backup. Do not go on using a workbook in 0.6.0 after this version has
+  opened it: totals that 0.6.0 then saves wrong can stay wrong with no mark.
+
 ### Security
 
 - **The install script closes the settings file on Linux** (#249). `/etc/alephgrid/alephgrid.env` can hold
@@ -23,6 +29,71 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Fixed
 
+- **A sheet that formulas over Tables need can no longer be hidden, for now** (#393). While a sheet is
+  hidden, a formula over a Table on it does not follow the Table: a cell elsewhere that shows the total keeps
+  an old number, with no mark. Hiding could also damage such formulas. So Alephgrid now refuses to hide a
+  sheet that has a formula over a Table, a pivot table over a Table, or a data table that depends on one, and
+  a sheet whose cells such a formula or a column of a Table reads. All other sheets are hidden as before.
+  Undo of showing such a sheet is refused too, and the steps before it cannot be undone then. The next
+  version calculates hidden sheets, and hiding will work for all of them.
+  - **If a workbook already has such a hidden sheet, show it.** Its totals then follow their Tables again.
+    Until you do, they are old, and so is every cell that reads them. Nothing marks them. Once shown, the
+    sheet stays visible to everyone who can open the workbook until the next version, and Undo stops there.
+  - **Some of these sheets cannot be shown in this version.** The message says that an earlier
+    version may have damaged the formulas. This is so when a formula over a Table on the sheet also reads a
+    single cell, or has `#REF!` in it, even if you caused the `#REF!` yourself. Two rare reasons are a range in
+    such a formula that was not followed, and a formula that cannot be read. Leave the sheet as it is: the
+    next version checks it and repairs what it can. Do not use numbers that come from it. If you need them
+    now, enter the formulas again on a visible sheet. Before, showing some of these sheets ended in an
+    internal error.
+  - **Do not type a formula that reads a hidden sheet, or a Table on one.** It can show a wrong number.
+  - **If you hid a sheet in 0.6.0 or earlier, moved cells and then showed it again,** check its formulas over
+    Tables by hand: the addresses in them can be those of other cells.
+  - An imported `.xlsx` or `.ods` file can have a hidden sheet with formulas over a Table. The import now
+    says so and names the sheet.
+- **Hiding works again for every sheet: formulas on a hidden sheet are calculated like all others** (#393).
+  The refusals of 0.7.0 are gone, also those of Undo and Redo. In 0.6.0 and earlier, a formula over
+  a Table was not worked out again while its sheet was hidden. A cell on another sheet that showed the
+  result kept the earlier number, with no mark, and an agent was told that the number was exact. Now
+  hiding a sheet changes only what you see. The same is corrected for formulas that read a Table by address
+  when that Table's sheet is hidden, for pivot tables and data tables on a hidden sheet, and for exported
+  files, where such a result was `#REF!`. A change of a Table that a pivot table on a hidden sheet reads
+  was refused. Now it goes through.
+  - **If you hid a sheet in 0.6.0 or earlier, read this.** Hiding a sheet could damage the formulas on it,
+    and formulas elsewhere that read it. This version checks such a workbook when you open it, and checks what
+    comes back when you undo a restore. You do not have to show the sheet. Results that were left behind are
+    marked as waiting and then worked out, also in data tables and in formulas that you typed while the sheet
+    of the Table was hidden. Where the earlier version replaced a reference by `#REF!`, the reference comes
+    back if the file still says which cell it was. If it does not, the formula keeps `#REF!`, and its cell and
+    every cell that reads it show that error. The same happens when a formula reads a cell by an address that
+    may be out of date, because cells moved while the sheet was hidden. **Show your hidden sheets and look for
+    `#REF!`**, in calculated columns too, and enter those references again.
+  - **A sheet that 0.7.0 refused to show** is checked in the same way, the first time this version opens the
+    workbook. 0.7.0 left it as it was, so nothing that the check needs is lost. Afterwards you can show it.
+    Its formulas have their right numbers, or `#REF!` where a cell cannot be told.
+  - A hidden sheet that comes with an imported `.xlsx` or `.ods` file follows its Tables too. So the import
+    no longer says that it does not.
+  - **Some workbooks can hold a wrong number that no program can find.** This is so if, in 0.6.0 or earlier,
+    you hid a sheet, then inserted, deleted or moved rows, columns or cells on any sheet, and then showed the
+    hidden sheet again. The formulas on it can read the wrong cell since then, and they look like any other
+    formula. This version corrects to `#REF!` what the undo steps still show. It cannot do so when the hiding
+    or the move is no longer among the last 200 steps, when a version was restored since, or when the steps
+    leave open whether the formula was entered again after the move. It also cannot do so when the sheet came
+    hidden in a file you imported, because no step says that it was hidden. A copy of such a formula has the
+    same fault, also on a sheet that was never hidden: a cell you copied, or a sheet you duplicated.
+    **Check by hand:** on every sheet that was once hidden or came hidden in a file, and in cells and sheets
+    copied from one, open each formula over a Table that also reads single cells, such as
+    `=COUNTIFS(sales[region],Report!B1)`, and see that each address is the cell you mean. If one is not,
+    enter it again.
+  - A circle of formulas that went through a hidden sheet was accepted before. Now its cell shows `#CIRC!`
+    and says why. The workbook takes all other changes, and the circle ends when you change one of its cells.
+    New circles are refused, as before.
+  - A formula over a Table that holds `#REF!` could stop a change with an internal error, or count 0. Now it
+    shows `#REF!`, also when the error is inside `IFERROR`, and it stops no change.
+  - A list of allowed values that is kept on a hidden sheet offers its values again.
+  - While a cell waits for its new result, cells and rows of Tables that read it through a hidden sheet are
+    marked too, and an agent is told so. (#395)
+  - A column that a formula on a hidden sheet reads can no longer be deleted, as with a visible sheet.
 - **A copy made while a change was running could be incomplete or empty** (#166). This could happen to a
   duplicated workbook, a named version and a backup, scheduled backups too, in 0.6.0 and earlier.
   The change could also report "commit failed" although it was saved. A copy is now complete before
@@ -65,23 +136,26 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   a while, when the workbook was opened again, or when a calculated column of a large Table was worked out
   again, and the totals still counted it. Now an idle grid keeps such rows while a formula reads them by
   address. In the other two cases they go, and those formulas are marked as waiting until they are worked
-  out again.
+  out again. One case is left: a row that leaves the filter while the grid is being built (#324).
 - **Looking at a Table during a change no longer makes the next open calculate again** (#308). When a
   sorted or filtered Table was read while a change was saved, the workbook noted that its totals could be
   out of date, although no row had moved. The next open then worked the formulas over that Table out once
   more, with the same results, and changed the file. This could happen at the second open after an upgrade
   from 0.6.0. Now a read at that moment makes no difference to the note.
 - **Totals that 0.6.0 or earlier saved wrong are put right once.** The first open of a file last changed by
-  an earlier version works out every formula over a Table again, from the rows. They are marked as waiting
-  until then. Later opens calculate nothing new.
-  This is not done again when a file that this version has opened is changed by an earlier version and then
-  opened here. A total left wrong that way has no mark and stays wrong until a value in the column it adds
-  up is changed, or until someone chooses *Calculate now*. A total by address is also put right when the
-  filter is cleared, or changed to another one and back. Opening the file again, waiting, changing another
-  column or a plain cell and setting the same filter again do not put it right.
-- **Calculate now works formulas over Tables out again from the rows** (#290). So it puts a wrong total right.
-  Each *Calculate now* is one revision and one line in the history, "Calculated the sheets". A result an
-  agent read before it is reported as out of date when it is checked afterwards, as after any change.
+  an earlier version works out every formula over a Table again, from the rows, except those on hidden
+  sheets (#393). They are marked as waiting until then. Later opens calculate nothing new. A formula that
+  reads the wrong cell is not put right, because it is worked out from that cell again: see the hidden
+  sheets (#393) and the deleted sheets (#433) under Known issues. This is not done again when a file that
+  this version has opened is changed by an earlier version and then opened here. A total left wrong that way
+  has no mark and stays wrong until a value in the column it adds up is changed, or until someone chooses
+  *Calculate now*. A total by address is also put right when the filter is cleared, or changed to another
+  one and back. Opening the file again, waiting, changing another column or a plain cell and setting the
+  same filter again do not put it right.
+- **Calculate now works formulas over Tables out again from the rows** (#290). So it puts a wrong total
+  right, except on a hidden sheet (#393) and in a formula that reads the wrong cell. Each *Calculate now* is
+  one revision and one line in the history, "Calculated the sheets". A result an agent read before it is
+  reported as out of date when it is checked afterwards, as after any change.
 - **An edit made right after *Calculate now* can be undone** (#290). In 0.6.0 Undo refused it. A file that
   already holds such an edit is put right the first time someone uses Undo in it or changes it.
 - **A total read while its new result is stored has the waiting mark or the new value** (#309). For a
@@ -189,18 +263,21 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - An agent that reads a narrow range far to the right of a sheet, such as `CV1:CV5000`, gets every
   cell. Before, the rows past a point came back empty and the answer still called itself exact. This
   applies to `read_sheet` and `read_range`. (#294)
-- Sheet cells an agent read with `read_range` count as evidence of what it proposes, as with
-  `read_sheet`. If they change, the proposal is refused or goes stale, and nothing is written. Before,
-  the reviewer was told that the evidence held. The reviewer now sees which range was read. An ordinary
-  cell read together with a Table's rows in one range is not checked yet; read it on its own if a
-  proposal rests on it. (#295)
+- Sheet cells an agent read with `read_range` count as evidence of what it proposes, as with `read_sheet`.
+  If they change, the proposal is refused or goes stale, and nothing is written. Before, the reviewer was
+  told that the evidence held. The reviewer now sees which range was read. An ordinary cell read together
+  with a Table's rows in one range is not checked yet (#304); read it on its own if a proposal rests on it.
+  (#295)
 - After the upgrade, evidence from an earlier wide read that came back with empty rows (#294) counts as
   changed. A proposal that rests on it goes stale; the agent can read again and propose again.
 - An agent that reads a formula cell while its new result is worked out is told so. `read_sheet` and
-  `read_range` say `"exact": false` and how many cells waited (`waiting_cells`), and list those among
-  the rows they show in `stale`, as `[row, column]` counted from 0. Each page of `fetch_result` lists
-  its own. The receipt, the ledger entry and `verify_result` give the number. Before, the answer gave
-  the earlier value and called itself exact. A read with no waiting cell is answered as before. (#292)
+  `read_range` say `"exact": false` and how many cells waited (`waiting_cells`), and list those among the
+  rows they show in `stale`, as `[row, column]` counted from 0. Each page of `fetch_result` lists its own.
+  The receipt, the ledger entry and `verify_result` give the number. Before, the answer gave the earlier
+  value and called itself exact. A read with no waiting cell is answered as before. (#292) Not covered yet:
+  old totals on hidden sheets (#393), a total whose condition cell waits (#394), a cell that waits behind a
+  hidden sheet (#395), a chain of Tables (#361), and manual calculation (#392). docs/MCP.md lists more
+  cases.
 - A proposal made while cells it rests on still wait holds until their new results arrive. The review
   says how many cells waited when it was checked. (#292)
 - `read_range` and `preview_table` say `"exact": false` when a Table is sorted or filtered by formula
@@ -251,50 +328,13 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   minutes as `-0:10`. Less than the format shows is `0:00`, without a sign. The number in the cell was
   always right. Only formats with one of these in brackets are corrected: `[h]`, `[m]` or `[s]`. Plain
   `h:mm` still shows a time below zero wrongly, as `-3:30`.
-- **Undo takes a number format away again** (#149). After Undo of a typed `15%`, of a date, of *Split text to
-  columns* or of a filled formula, the empty cell kept the format, and a `7` typed there showed as `700%`. The
-  cell is now as it was before, with the format of its row or column if that has one. Cells that kept such a format
-  from an earlier Undo keep it until you clear it. One kind of change made before the upgrade still
-  does not go back fully: `15%`, or another input that brings a format, typed over a cell that a formula
-  fills and that has a format of its own. Undo leaves the new format there, and Undo of the change that gave
-  the cell its own format is refused, as before the upgrade.
-- **Formulas on a hidden sheet are calculated like all others** (#393). In 0.6.0 and earlier, a formula over
-  a Table was not worked out again while its sheet was hidden. A cell on another sheet that showed the
-  result kept the earlier number, with no mark, and an agent was told that the number was exact. Now
-  hiding a sheet changes only what you see. The same is corrected for formulas that read a Table by address
-  when that Table's sheet is hidden, for pivot tables and data tables on a hidden sheet, and for exported
-  files, where such a result was `#REF!`. A change of a Table that a pivot table on a hidden sheet reads
-  was refused. Now it goes through.
-  - **If you hid a sheet in 0.6.0 or earlier, read this.** Hiding a sheet could damage the formulas on it,
-    and formulas elsewhere that read it. This version checks such a workbook when you open it, and checks what
-    comes back when you undo a restore. You do not have to show the sheet. Results that were left behind are
-    marked as waiting and then worked out, also in data tables and in formulas that you typed while the sheet
-    of the Table was hidden. Where the earlier version replaced a reference by `#REF!`, the reference comes
-    back if the file still says which cell it was. If it does not, the formula keeps `#REF!`, and its cell and
-    every cell that reads it show that error. The same happens when a formula reads a cell by an address that
-    may be out of date, because cells moved while the sheet was hidden. **Show your hidden sheets and look for
-    `#REF!`**, in calculated columns too, and enter those references again.
-  - **Some workbooks can hold a wrong number that no program can find.** This is so if, in 0.6.0 or earlier,
-    you hid a sheet, then inserted, deleted or moved rows, columns or cells on any sheet, and then showed the
-    hidden sheet again. The formulas on it can read the wrong cell since then, and they look like any other
-    formula. This version corrects to `#REF!` what the undo steps still show. It cannot do so when the hiding
-    or the move is no longer among the last 200 steps, when a version was restored since, or when the steps
-    leave open whether the formula was entered again after the move. It also cannot do so when the sheet came
-    hidden in a file you imported, because no step says that it was hidden. A copy of such a formula has the
-    same fault, also on a sheet that was never hidden: a cell you copied, or a sheet you duplicated.
-    **Check by hand:** on every sheet that was once hidden or came hidden in a file, and in cells and sheets
-    copied from one, open each formula over a Table that also reads single cells, such as
-    `=COUNTIFS(sales[region],Report!B1)`, and see that each address is the cell you mean. If one is not,
-    enter it again.
-  - A circle of formulas that went through a hidden sheet was accepted before. Now its cell shows `#CIRC!`
-    and says why. The workbook takes all other changes, and the circle ends when you change one of its cells.
-    New circles are refused, as before.
-  - A formula over a Table that holds `#REF!` could stop a change with an internal error, or count 0. Now it
-    shows `#REF!`, also when the error is inside `IFERROR`, and it stops no change.
-  - A list of allowed values that is kept on a hidden sheet offers its values again.
-  - While a cell waits for its new result, cells and rows of Tables that read it through a hidden sheet are
-    marked too, and an agent is told so. (#395)
-  - A column that a formula on a hidden sheet reads can no longer be deleted, as with a visible sheet.
+- **Undo takes a number format away again** (#149). After Undo of a typed `15%`, of a date, of *Split text
+  to columns* or of a filled formula, the empty cell kept the format, and a `7` typed there showed as
+  `700%`. The cell is now as it was before, with the format of its row or column if that has one. Cells that
+  kept such a format from an earlier Undo keep it until you clear it. One kind of change made before the
+  upgrade still does not go back fully: `15%`, or another input that brings another number format, typed
+  over a cell that a formula fills and that has a format of its own. Undo leaves the new format there, and
+  Undo of the change that gave the cell its own format is refused, as before the upgrade.
 
 ### New: a plugin for agents
 
@@ -313,6 +353,220 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   docs/OPERATIONS.md, "Windows", lists what else is different.
 - The Windows program is not code-signed yet. Windows may show "Windows protected your PC", and Smart
   App Control may block it. docs/OPERATIONS.md, "Windows", says how to check a download.
+
+### Known issues
+
+These faults are known in this release. Each has an issue, and a fix is planned.
+
+#### Hidden sheets
+
+- If you hid a sheet in 0.6.0 or earlier, moved cells and then showed it again, check its formulas over
+  Tables, and formulas copied from them to other sheets, by hand. (#393)
+- A change to a Table whose own sheet is hidden cannot be undone while it is hidden. Undo answers "unknown
+  sheet 0". Showing the sheet is itself a step, so Undo would first hide it again. (#435)
+
+#### Totals and calculation
+
+- A total can disagree with the rows on screen if a row leaves a filter while the Table is still loading.
+  Close and open the workbook. (#324)
+- After a custom function changes, old values can stay on screen while the status says "Saved". Wait for the
+  new values before you copy them. (#198)
+- Copying a cell that is still waiting for its result takes the earlier value and says nothing. Wait for the
+  cell, then copy. (#291)
+- After you undo the deletion of a sheet, its formulas over Tables can read the wrong cell and show a wrong
+  number with no mark, if cells moved in between. Check the addresses in those formulas after the Undo.
+  (#433)
+- A calculated column that is changed to read a column added after it shows `#REF!`. Type the earlier
+  formula again. (#195)
+- A formula that lists more than about 1,800 values from a Table shows `#ERROR!`. (#184)
+- On very large Tables with decimals, the same total can differ in its last digits between calculations.
+  Round before you compare totals. (#352)
+- On very large Tables, a calculation that runs out of time can show `#CALC!` also in cells that were
+  already worked out. (#267)
+- A column that reads a Python column added after it can be refused as a "circular reference" that does not
+  exist. (#196)
+- A Python function marked "Result can change by itself" cannot be calculated again from the app. (#177)
+- A formula typed beside a live PostgreSQL table fills only one cell and says nothing. (#199)
+- While many formulas over a large Table are worked out, its rows can appear late, mostly at the first open
+  after an upgrade. Wait for it to finish. (#296)
+- Many `SUMIFS` that depend on one cell can be slow: 14 of them took 5 seconds on a small Table. (#200)
+- A Table can be worked out in the background even when it is small, if formulas name it many times. (#347)
+- A custom function column that is given a calculation makes every edit slow. Put the value in a column and
+  convert it to values. (#197)
+
+#### What agents are told
+
+- A total whose condition is a cell that still waits is read as exact. (#394)
+- With manual calculation, a cell that is older than its inputs is read as exact. Use *Calculate now* before
+  the agent reads. (#392)
+- The waiting mark does not spread through a chain of Tables, so an earlier value can be read as exact. A
+  Table that reads a cell that changes at every calculation never settles. (#361)
+- Some other cells that wait are read as exact: those that depend on a waiting cell through `INDIRECT` or
+  `OFFSET` or through a long chain of formulas, and those in a workbook with more than 300,000 formulas.
+  docs/MCP.md has the list.
+- The reason shown for a waiting row deletion can say "0 filled cells" when the rows are full. Check the
+  rows before you approve. (#211)
+- With review of changes on, a change is not stopped when an ordinary cell beside a Table changed after it
+  was read together with the Table. Read such cells on their own. (#304)
+- The column samples an agent gets can leave out values and do not mention empty cells. (#259)
+- A proposal for a new Table whose name is taken is refused with "this change would change nothing". Use
+  another name. (#367)
+- A read during a large calculation can take 7 to 11 seconds. (#322)
+- The plugin for agents sends documentation searches to alephgrid.dev and does not warn about an `http://`
+  address. Use `https://` for a server on another computer. (#316)
+
+#### Dates, times and numbers
+
+- The cell editor shows only 15 digits of a number, so an edit of a longer number changes its last digits.
+  (#301)
+- A date and time with a time zone, copied from a Table, is text in a sheet. Formulas such as `MAX` leave it
+  out. (#372)
+- Dates in a sheet made from a query or from a Table view are text. Formulas such as `MAX` and `COUNTIFS`
+  leave them out. (#381)
+- *Convert to range* turns times, and dates with parts of a second, into text. (#380)
+- A date and time shown in another time zone pastes the stored clock time, not the shown one. (#373)
+- A very large paste from another workbook can fall back to plain text with no message, so `007` becomes 7.
+  Paste in smaller parts. (#382)
+- A change made with SQL drops a time-zone offset. Send the time in UTC. (#162)
+- SQL changes, webhook update rules and period locks can read `4/1/27` as a day in the year 4. Write
+  `2027-04-01`. (#147, #283)
+- Converting a text column to dates can read `4/1/27` as the year 4. Check the preview. (#146)
+- Changing a time removes its parts of a second without saying so. (#378)
+- Editing a time in an `[h]:mm` cell removes the seconds that the cell does not show. (#377)
+- Paste values of a date from another workbook gives a number such as 46357. Give the cell a date format.
+  (#374)
+- A date copied from a sheet of another workbook arrives in or beside a Table as a number such as 46357, or
+  a date column refuses it. (#375)
+- A date copied from a Table into a number column of a workbook on 0.6.0 is stored as a number such as
+  46357. (#383)
+- A date before 1 March 1900, copied from a sheet into other spreadsheet programs, can arrive one day late.
+  (#376)
+- The format `mm:ss` shows the month where the minutes should be. The value is not changed. (#379)
+- The format `hh:mm d/m/yy` shows the month as 0. The value is not changed. (#148)
+- A date filter "is one of" with `4/1/27`, or with a time on a day column, finds no rows. Write dates as
+  `2027-04-01`, without a time. (#293)
+- A negative time cannot be typed: `-2:30` becomes text and `-26:24` shows `#SPILL!`. Use a formula such as
+  `=-2.5/24`. (#298)
+- A formula that gives a date, percent or money can show as a plain number in a file added to a workbook.
+  Set the format again. (#151)
+- `EDATE` shows a plain number. Give the cell a date format. (#205)
+- `Dec 2026` or `2026-12` typed in a date cell stays text. Type the full date. (#204)
+- Analyze can show sums with extra digits, such as 710549.4500000018. (#178)
+
+#### Windows
+
+- ADBC drivers do not work on Windows yet. (#338)
+- Restoring or checking a backup whose files are read-only fails with "access is denied". Clear the
+  read-only attribute first. (#339)
+- A backup with keys cannot be written to a FAT or exFAT drive, and the message names the data folder. Use
+  an NTFS drive. (#341)
+- Signing out of Windows ends the server without a clean stop. Confirmed changes are safe. Stop it with
+  Ctrl-C first. (#340)
+- Deleting a workbook can fail while another program, such as a virus scanner, holds one of its files. Try
+  again when it is done. (#345)
+- The install script can delete `README.md`, `LICENSE` or `alephgrid.exe.old` files that you put in its
+  install folder. Use a folder only for Alephgrid. Uninstall can also leave the `PATH` entry. (#364)
+- On a Windows that is not in English, a full disk can show a general error, and the reserved space is not
+  freed. (#342)
+- Stopping `alephgrid wrap` can leave the wrapped server running. End it in Task Manager. (#343)
+
+#### Import and export
+
+- With the default settings, files over 32 GiB are refused. Raise `--temp-budget` to at least twice the file
+  size. (#252)
+- `alephgrid extensions install` fails with "HTTP 404", so S3, Iceberg and Lance sources may not be usable
+  on a new install. (#172)
+- `alephgrid extensions --help` starts the install instead of printing help. (#171)
+- Excel export from the home screen saves a workbook with a non-English name as underscores. Rename the
+  file. (#369)
+- A damaged Parquet file of a few bytes shows a raw error. (#176)
+- Get data can report fewer values that do not fit than the file has. (#210)
+
+#### Connected databases
+
+- A MySQL `TIME` value over 24 hours added later makes every refresh fail. Add the table again. (#227)
+- A MySQL `FLOAT` such as 1.1 arrives as 1.100000023841858. (#233)
+- The list of database tables stops at 1,000 without saying so. Use a query for the others. (#234)
+- A MySQL row over about 32 MB is refused with a raw error. (#228)
+- A MySQL value over 64 MB gives "Input/output error" instead of the size limit. (#229)
+- A misspelt MySQL user name can give a message about an unsupported sign-in method. Check the user name.
+  (#230)
+- "I created it" gives no message when the marker table for write-back is still missing. (#207)
+- A failed refresh does not say why. Click the source name to see the reason. (#208)
+- The source name does not show that a refresh schedule is set. See Data > Connected tables. (#218)
+
+#### Editing and formats
+
+- Text typed right after Cmd+G while a change is saving can go into the selected cell and replace it, also a
+  formula. Use Undo. (#216, #217)
+- A word typed with a pause can be cut in two after a refused insert or during a slow sort, replacing the
+  cell's value. Undo brings the value back; check the cells you typed. (#134)
+- Text typed at once after cut or copy, paste and moving back can land in the pasted cell, mostly on a slow
+  connection. Use Undo. (#119)
+- With manual calculation, a Table on a locked sheet can be changed through a cell that it reads. (#350)
+- Pressing a format button while editing saves the entry, and further typing replaces it. Use Undo. (#122)
+- Very fast entry on a busy machine can give "too many requests in flight" and lose entries. Check the cells
+  you typed. (#157)
+- Changing a column formula under a filter says "updated in all 8 rows" (the shown rows) but changes every
+  row. (#202)
+- Split text to columns or Replace can run for minutes and then fail when a result starts with `-` or `=`
+  and reads as a huge formula. The cells are unchanged. (#302)
+- Replace can match a formatted number such as `$1,234.50` and change nothing. (#150)
+- Text typed can be dropped or not entered: after a tool in "More tools" (#120), after F2 before the cell
+  has loaded (#123), right after "New sheet" (#124), after closing a message (#138), after closing the File
+  menu or Sort (#139), or on a row brought back by Undo (#144). Click a cell and check what you typed.
+- A table row typed at once after undoing a new row is refused. The not-saved note keeps the text. (#125)
+- "Correct" in the not-saved note keeps only the first dropped entry. (#142)
+- After clicking a row that is moving, typing, the formula bar or toolbar commands can stop working until
+  you click a cell or press Escape. (#135, #136, #137)
+- When two people cause two conflicts in a row, only the last message is shown. (#126)
+- The fill handle and column resizing do nothing while a sort or insert is still running. (#140)
+- Sorting with only a filled formula column selected does nothing. Select one cell instead. (#154)
+- Merging from the command palette and typing at once on a slow connection can refuse the second word.
+  (#158)
+- An emoji from a picker is lost when it is the first character typed on a selected cell. Press F2 first.
+  (#159)
+- AutoSum leaves the corner empty when it adds up both rows and columns. (#186)
+- Flash fill can also fill the empty heading above the examples. Type a heading first. (#187)
+- In a Table, "Keep it, and mark the cell" keeps a wrong value but does not mark it. (#191)
+- A Table validation rule with one limit shows "null" or "NaN". (#192)
+- A chart made from a pivot table also draws the totals. Select the cells without totals first. (#203)
+- After closing a window by clicking outside it, the keyboard does not work in the grid. Click a cell.
+  (#225)
+
+#### Sharing and sign-in
+
+- With `--session-idle-minutes 5`, people are signed out while they work. Use a larger value. (#240)
+- A link to a workbook shows an error instead of the sign-in page when you are signed out. Sign in first,
+  then open the link. (#236)
+- A commenter cannot correct, delete or resolve their own comment. (#239)
+- Change history and Activity show internal ids instead of names. (#238)
+
+#### Server and backups
+
+- A backup can fail while the open workbooks use the whole memory budget. Raise `--memory-budget` or back up
+  at a quiet time. (#235)
+- A restore without the passphrase says the backup holds no master key when it does. Set the passphrase and
+  restore again. (#241)
+- Administration says "made" for a backup that is still running. (#244)
+- When the disk is full, the message is a raw error. The change is not applied. (#245)
+- `--host localhost` and `--host ::1` stop with "invalid host/port". Use `127.0.0.1`. (#253)
+
+#### Screen and messages
+
+- After a change of more than 200 cells, the change marks also cover cells that did not change. (#221)
+- The Delete column window says the values are permanently removed. Undo brings them back. (#219)
+- Some messages are worded wrongly, such as "Pasted 1 cells." (#127)
+- On the toolbar, the Right arrow key stops at Undo while Redo is off. (#129)
+- A right click followed by Escape during a sort still opens the menu. (#141)
+- Leaving while a save is slow can ask twice. (#143)
+- A pivot heading can lose its first letter in a narrow column. (#155)
+- The find bar's match count may not follow a change made in another window. (#156)
+- When the server stops, an open browser is sometimes not told why its workbook closed. (#161)
+- In a short window the filter panel's Apply button can be out of reach. Type in its search box. (#164)
+- In narrow windows, parts can be cut off or covered: Print (#183), the Analyze pane (#206), workbook names
+  on the home page (#242). Widen the window.
+- A date and time column from PostgreSQL can open too narrow and show `####`. Widen it. (#214)
 
 ## 0.6.0 - 2026-12-27
 

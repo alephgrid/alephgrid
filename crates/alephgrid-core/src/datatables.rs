@@ -416,6 +416,13 @@ impl Workbook {
         out
     }
 
+    /// The results of all data tables, by the id of their sheet.
+    pub(crate) fn data_table_results(&self) -> Vec<(u32, CellArea)> {
+        let ids: Vec<u32> = self.sheets().every_sheet().into_iter().map(|(id, _)| id).collect();
+        let of = |id: u32| crate::sheetfollow::stored::<SheetDataTables>(&self.conn, id).ok().flatten().unwrap_or_default();
+        ids.into_iter().flat_map(|id| of(id).tables.iter().map(|t| (id, t.results())).collect::<Vec<_>>()).collect()
+    }
+
     /// Work the data tables out again whose inputs the change in progress touched, as part of it.
     pub(crate) fn settle_data_tables(&mut self) -> Result<()> {
         if self.is_flipping().is_some() || !any(&self.conn)? {

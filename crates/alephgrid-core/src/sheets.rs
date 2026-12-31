@@ -168,6 +168,9 @@ pub struct Sheets {
     refusals: std::collections::HashMap<u32, String>,
     /// Table cells whose result is out of date, by slot (see `recalc.rs`).
     waiting: std::collections::HashSet<u32>,
+    /// Cells that count as waiting too, by sheet id: results of data tables that may be from an earlier state,
+    /// because the check of what an earlier version left failed (`mend.rs`).
+    unsure: Vec<(u32, CellArea)>,
     /// Them and every cell that reads one, worked out when asked (see `trace.rs`).
     waiting_cells: std::sync::OnceLock<std::collections::HashSet<(u32, i32, i32)>>,
     /// Where the Tables are and the names pointing into them (see `reads_table_area`).
@@ -284,6 +287,7 @@ impl Sheets {
             carried: Vec::new(),
             refusals: Default::default(),
             waiting: Default::default(),
+            unsure: Default::default(),
             waiting_cells: Default::default(),
             table_areas: Vec::new(),
             table_names: Vec::new(),

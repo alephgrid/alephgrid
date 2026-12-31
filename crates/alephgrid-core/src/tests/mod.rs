@@ -162,3 +162,5 @@ mod functions;
 mod analysis;
 
 mod catalog;
+
+mod hiddenguard;

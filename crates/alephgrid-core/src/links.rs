@@ -805,11 +805,11 @@ impl Workbook {
         let mut delta = Delta::default();
         let old = storage::links(&self.conn)?;
         let mut formulas = self.all_sheet_formulas()?;
-        let slot_reads = |cells: &[storage::TableCell]| -> Vec<CellRef> {
-            cells.iter().filter(|c| slots.contains(&c.slot)).flat_map(|c| cells_read(&c.formula)).collect()
+        let slot_reads = |cells: &[storage::TableCell], without: &BTreeSet<u32>| -> Vec<CellRef> {
+            cells.iter().filter(|c| slots.contains(&c.slot) && !without.contains(&c.slot)).flat_map(|c| cells_read(&c.formula)).collect()
         };
         let tracking = self.follow_ranges(cells, slots, &mut delta)?;
-        if old.is_empty() && formulas.iter().all(|(_, _, f)| cells_read(f).is_empty()) && slot_reads(cells).is_empty() {
+        if old.is_empty() && formulas.iter().all(|(_, _, f)| cells_read(f).is_empty()) && slot_reads(cells, &BTreeSet::new()).is_empty() {
             if tracking {
                 self.save_sheets()?;
             }
@@ -839,6 +839,9 @@ impl Workbook {
         for (from, to) in &moved {
             moved_to.entry(place(from)).or_insert_with(|| to.clone());
         }
+        // The address in a formula that could not be checked may be that of another cell by now (`mend.rs`):
+        // it is neither followed nor given an anchor that would vouch for it.
+        let unchecked = self.unmended.clone().unwrap_or_default();
         let mut structure: BTreeSet<String> = BTreeSet::new();
         if !moved.is_empty() {
             for (t, name, f) in &formulas {
@@ -851,7 +854,7 @@ impl Workbook {
             if !structure.is_empty() {
                 formulas = self.all_sheet_formulas()?;
             }
-            for c in cells.iter_mut() {
+            for c in cells.iter_mut().filter(|c| !unchecked.contains(&c.slot)) {
                 let map = |r: &CellRef| moved_to.get(&place(r)).cloned();
                 // A formula only the sheet engine can read is left alone.
                 if let Some(updated) = rewrite_cells(&c.formula, map).unwrap_or(None) {
@@ -879,7 +882,10 @@ impl Workbook {
             for (t, _, f) in &formulas {
                 by_tables.extend(cells_read(f).into_iter().filter_map(|c| Some((want(c)?, t))));
             }
-            slot_reads(cells).into_iter().for_each(|c| { want(c); });
+            slot_reads(cells, &unchecked).into_iter().for_each(|c| { want(c); });
+            // An anchor there is stays.
+            let there: HashSet<(String, u32, u32)> = old.iter().map(|l| place(&l.cell)).collect();
+            cells.iter().filter(|c| unchecked.contains(&c.slot) && slots.contains(&c.slot)).flat_map(|c| cells_read(&c.formula)).filter(|c| there.contains(&place(c)) && !moved_to.contains_key(&place(c))).for_each(|c| { want(c); });
             for (at, t) in by_tables {
                 wanted[at].1.insert(t.clone());
             }

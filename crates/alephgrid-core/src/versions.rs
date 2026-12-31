@@ -249,7 +249,6 @@ impl Workbook {
         self.mend_contents(old, revision)?;
         // A check that failed was of other contents.
         self.unmended = None;
-        self.unsaved.clear();
         Ok(())
     }
 }

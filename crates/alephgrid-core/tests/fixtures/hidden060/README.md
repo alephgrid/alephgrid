@@ -6,4 +6,5 @@ byte. The first line of a file says what was typed. 0.6.0 stored no result for a
 a hidden sheet, dropped the anchors of the cells it read, and wrote `#REF!` for a cell of its own sheet.
 
 Undo steps are in `C.sql` and `D.sql` only: elsewhere one step is the edit of a Table, whose kept rows
-are not here. The SQL is run on the workbook's file by `hiddensheets.rs` and `waitingreads.rs`.
+are not here. The SQL is run on the workbook's file by `hiddensheets.rs`, `hiddenguard.rs` and `waitingreads.rs`, and
+`B2.sql` by `sheettables.rs` of the server.
