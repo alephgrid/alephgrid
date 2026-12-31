@@ -385,7 +385,9 @@ fn a_hidden_data_table_is_not_left_wrong_by_an_undo_into_070() {
                 t.wb.acting_as("local", |wb| wb.undo_step(None, false)).unwrap().unwrap();
             }
             match then {
-                "another change" => drop(t.wb.set_sheet_cells(REPORT, &[sheet_input(20, 0, "1")]).unwrap()),
+                "another change" => {
+                    t.wb.set_sheet_cells(REPORT, &[sheet_input(20, 0, "1")]).unwrap();
+                }
                 _ => t.reopen(),
             }
             work_out(&mut t.wb);
