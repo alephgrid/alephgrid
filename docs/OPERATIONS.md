@@ -291,7 +291,8 @@ type alephgrid-X.Y.Z-x86_64-pc-windows-msvc.zip.sha256
 ```
 
 Take the `.sha256` file from the [release page](https://github.com/alephgrid/alephgrid/releases). A
-match shows that you have the file that is on that page. It does not show who built it.
+match shows that you have the file that is on that page. It does not show who built it:
+[Check who built a download](#check-who-built-a-download) does.
 
 **What is different on Windows:**
 
@@ -310,6 +311,49 @@ match shows that you have the file that is on that page. It does not show who bu
   scanner or a backup program. Try again when it is done.
 - When the database reports a full disk, the server recognizes that only on English Windows.
 - It was tested only on Windows Server 2022, not on Windows 10 or 11.
+
+## Check who built a download
+
+Releases after 0.7.0-rc.1 are signed with [Sigstore](https://www.sigstore.dev). A signature shows that
+this project's builds on CircleCI made the file, and that nobody changed it since. The check is free
+and needs no account. It needs [cosign](https://github.com/sigstore/cosign/releases) 3 or later.
+
+**It does not remove warnings.** macOS and Windows do not look at these signatures. They warn about a
+file from a browser as before.
+
+An archive has its signature beside it on the
+[release page](https://github.com/alephgrid/alephgrid/releases), in a file of the same name with
+`.sigstore.json` at the end. Download both and type, on one line:
+
+```sh
+cosign verify-blob --bundle alephgrid-X.Y.Z-TARGET.tar.gz.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/CIRCLECI_PROJECT_ID/pipeline-definitions/CIRCLECI_PIPELINE_DEFINITION_ID --certificate-oidc-issuer https://oidc.circleci.com/org/CIRCLECI_ORGANIZATION_ID alephgrid-X.Y.Z-TARGET.tar.gz
+```
+
+It must print `Verified OK`. For Windows the file is `alephgrid-X.Y.Z-x86_64-pc-windows-msvc.zip`.
+
+Every other file is covered by the signed list of checksums. That includes the SBOMs. Check the list,
+then the files that you have:
+
+```sh
+cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/CIRCLECI_PROJECT_ID/pipeline-definitions/CIRCLECI_PIPELINE_DEFINITION_ID --certificate-oidc-issuer https://oidc.circleci.com/org/CIRCLECI_ORGANIZATION_ID SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS      # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
+```
+
+The Docker image:
+
+```sh
+cosign verify --certificate-identity https://circleci.com/api/v2/projects/CIRCLECI_PROJECT_ID/pipeline-definitions/CIRCLECI_PIPELINE_DEFINITION_ID --certificate-oidc-issuer https://oidc.circleci.com/org/CIRCLECI_ORGANIZATION_ID ghcr.io/alephgrid/alephgrid:X.Y.Z
+```
+
+**What it does not show.** The two long values name the project on CircleCI, not a release. A person
+who may push to the repository could sign something else from a branch. To rule that out, read the tag
+in the certificate. It must be `refs/tags/vX.Y.Z`:
+
+```sh
+jq -r .verificationMaterial.certificate.rawBytes SHA256SUMS.sigstore.json | base64 -d | openssl x509 -inform DER -noout -text | grep -A1 57264.1.14:
+```
+
+The npm packages and the PyPI wheels have no such signature.
 
 ## Docker
 

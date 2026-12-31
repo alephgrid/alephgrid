@@ -16,6 +16,8 @@ tier) refuses unlisted skips, forgiving test commands, retries, and options that
 | **release** | `run_release = true`, `release_version`, on a tag (`tools/ci.sh release vX.Y.Z`) | every nightly job on the tagged commit, then binaries, SBOMs and the artifact check (`tools/release/verify.sh`); the draft release waits for all of them, then (after approval) GitHub release, Docker image, npm and PyPI; see [RELEASING.md](RELEASING.md) |
 | **windows** | `run_windows = true` (`tools/ci.sh windows`) | the native Windows port alone, on a Windows VM: client type check and bundle, build, smoke test (`tools/windows_smoke.py`), every Rust suite (`tools/windows_tests.sh`), on three machines: two share the library tests, the third has the smoke test and the server's suites; the job stops at the first failing stage and after about an hour |
 | **windows-release** | `run_windows_release = true` (`tools/ci.sh windows-release`) | the Windows part of a release, on a branch: release build with the C++ runtime linked in, smoke tests, zip, SBOM, artifact check, then the npm package, the wheel and `tools/install.ps1` installed from the built files on another machine (`tools/release/windows_install.sh`); the job `release-windows` keeps the zip as an artifact. Beside it, the Windows tests in the form of a release: `windows-build` builds the program without a cache, `windows-compile` the tests, then `windows` runs them. Publishes nothing |
+| **sign-check** | `run_sign_check = true` (`tools/ci.sh sign-check`) | signs a throwaway file, and an image in a registry inside the job, with the scripts of a release; verifies both, checks that a changed file is refused, and prints who the certificate names ([RELEASING.md](RELEASING.md#signatures)). Publishes nothing, but Sigstore's public log keeps its entries |
+| **tap-check** | `run_tap_check = true` (`tools/ci.sh tap-check`) | installs the public Homebrew formula on a Mac, runs its test, checks the version, and shows what `brew audit --strict` finds ([RELEASING.md](RELEASING.md#homebrew)). Publishes nothing |
 
 The nightly long runs are three jobs side by side, each well inside the job time limit:
 `long-props` (2,000-case property tests as four shards of 500 with nightly-changing seeds
@@ -230,6 +232,8 @@ tools/ci.sh check              # PR tier on the current branch (pushed), Chromiu
 tools/ci.sh check --all        # the same without a scope: everything
 tools/ci.sh scope              # show the scope of the current branch and why; starts nothing
 tools/ci.sh nightly my-branch  # the nightly tier, on a named branch
+tools/ci.sh sign-check         # sign and verify a throwaway file and image
+tools/ci.sh tap-check          # install the Homebrew formula on a Mac
 tools/ci.sh status             # workflows of the latest pipeline, with a link
 tools/ci.sh status 42          # of pipeline 42
 ```
@@ -295,6 +299,8 @@ tier:
 | pr (`check`) | yes | yes: the scope `all` passed on 29 Dec with the test gate and the fuzz targets (pipelines 366, 370, 372, 374 and 378, 824 browser tests in Chromium; 374 and 378 with the job `server-binary`, 378 with the documentation tests). A branch with three tests that fail on purpose ended red in exactly those jobs and machines, and each check named its test (pipeline 379; the branch is deleted). The scopes `docs` (383), `web` (385) and `server` (387) passed too; 385 and 387 showed the uneven split on new branches. The split by `web/e2e/minutes.json` passed as the first run of a new branch (pipeline 396: six browser machines with 9.2 to 9.7 minutes of tests each) |
 | nightly | yes (7 Nov) | not yet: no schedule set up and not started by hand since these jobs were added |
 | windows-release | yes (25 Dec) | yes, on 25 December 2026 (pipeline 172, without a cache), and on 30 December 2026 with the scoped npm name. The Windows tests in the form of a release ran twice that day. The first run passed (pipeline 437). In the second, one job that built the program and the tests ran out of time (pipeline 441), so it is now two jobs. They passed without a cache on 31 December 2026 (pipeline 452): `windows-build` 32.8 minutes, `windows-compile` 18.6, the tests on three machines 31.5, and the three machines compiled nothing again |
+| sign-check | yes (31 Dec) | not yet |
+| tap-check | yes (31 Dec) | not yet |
 | release | yes (test jobs and artifact check added 7 Nov) | never (needs the `release` context and a tag) |
 
 Run locally on 7 Nov: the test gate, `tools/mutants.py` (9 killed, 1 known survivor), the fuzz targets (64 cases each; then up to 5,000 cases
@@ -340,6 +346,11 @@ In the repository:
   3. Put version and hash into `v=` and `sha256=`.
   4. Run `tools/ci.sh check --all`. `tools/test_shares.py` reads the runner's JSON list of tests and
      uses its `slice` partition, so read the release notes for changes to either.
+* `cosign`, which signs the release, is downloaded at a pinned version and installed only if its SHA-256
+  matches. Both stand in the command `cosign-setup`; the hash is the line of `cosign-linux-amd64` in
+  the release's `cosign_checksums.txt`. Update both together, and run `tools/ci.sh sign-check` on that
+  branch. `release-sign` has no context, so the tool runs without the publishing tokens there. In
+  `release-docker` it needs the login to the registry. The other tokens are taken out of its environment.
 * Third-party images in the release jobs run by digest, before the registry token is given to
   docker: `tonistiigi/binfmt` (arm64 emulation) and `moby/buildkit` (the image builder). To
   update one, look up the new digest (`docker buildx imagetools inspect tonistiigi/binfmt:latest`)

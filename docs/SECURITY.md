@@ -54,6 +54,8 @@ file is 0600 or a folder is 0700, on Windows:
 Not available on Windows: Python functions, because their sandbox does not exist there, and keeping
 the master key in the system's credential store. Both are refused with a message. The Windows
 program is not code-signed yet: [OPERATIONS.md](OPERATIONS.md#windows) says how to check a download.
+Releases after 0.7.0-rc.1 have signatures that show who built them, on every system:
+[Check who built a download](OPERATIONS.md#check-who-built-a-download).
 
 ## The browser boundary
 

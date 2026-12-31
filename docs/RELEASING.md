@@ -6,7 +6,7 @@ release is 0.6.0.
 
 | Channel | What users run | Built by |
 |---|---|---|
-| GitHub Releases | download `alephgrid-VERSION-TARGET.tar.gz`, `.zip` for Windows (+ `SHA256SUMS`, SBOMs), or run `tools/install.sh` or `tools/install.ps1` | `release-linux-*`, `release-macos`, `release-windows`, `release-sbom` |
+| GitHub Releases | download `alephgrid-VERSION-TARGET.tar.gz`, `.zip` for Windows (+ `SHA256SUMS`, SBOMs, signatures), or run `tools/install.sh` or `tools/install.ps1` | `release-linux-*`, `release-macos`, `release-windows`, `release-sbom`, `release-sign` |
 | Docker | `docker run -p 7878:7878 ghcr.io/alephgrid/alephgrid` | `release-docker` (`Dockerfile.release`, from the tested binaries) |
 | npm (also pnpm, yarn, bun) | `npx alephgrid` · `npm i -g alephgrid` | `release-npm` (`tools/release/npm.mjs`) |
 | PyPI (also pipx, uv) | `uvx alephgrid` · `pipx install alephgrid` · `pip install alephgrid` | `release-pypi` (`tools/release/pypi.py`) |
@@ -14,8 +14,8 @@ release is 0.6.0.
 
 Every archive, image, npm package and wheel holding the binary carries `LICENSE`, `NOTICE` and
 `THIRD-PARTY-NOTICES.md` (written by `tools/licenses.py`; the image keeps them in
-`/usr/share/doc/alephgrid/`). Archives and SBOMs are checksummed but **not yet signed**:
-signatures (for example Sigstore/cosign for the image and the archives) are deferred.
+`/usr/share/doc/alephgrid/`). Archives and SBOMs are checksummed, and the archives, the checksums and
+the image are signed: see [Signatures](#signatures).
 
 Targets: Linux x86_64 and arm64 (built on Debian 11, so they need glibc 2.31 or newer: Debian
 11+, Ubuntu 20.04+, RHEL 9), macOS Apple silicon and Intel (macOS 11+), Windows x86_64 (tested
@@ -35,6 +35,57 @@ binary as an installed script, so pip, pipx and uv put `alephgrid` on the PATH.
 `manylinux_2_31_x86_64` / `manylinux_2_31_aarch64` (pip 20.3 or newer) and `macosx_11_0_arm64` /
 `macosx_11_0_x86_64`, `win_amd64`, and refuses a Linux binary that links a library outside the manylinux set.
 PyPI accepts files up to 100 MB by default; a larger wheel needs a limit increase from PyPI first.
+
+## Signatures
+
+Releases after 0.7.0-rc.1 are signed with [Sigstore](https://www.sigstore.dev) and its tool `cosign`.
+There is no key to keep. CircleCI gives the job a short-lived identity token. Sigstore gives a
+certificate for it that is valid for minutes, and cosign signs with it. The certificate names this
+project on CircleCI. Sigstore keeps each signature in a public log, with the ids of the organization
+and the project, the repository, and the branch or tag. The log cannot be edited.
+
+| What | Signed by | Where the signature is |
+|---|---|---|
+| `SHA256SUMS`, which lists every archive and SBOM | `release-sign` | `SHA256SUMS.sigstore.json` in the GitHub release |
+| each archive, the Windows zip too | `release-sign` | `<archive>.sigstore.json` in the GitHub release |
+| the Docker image, by digest | `release-docker` | in the registry, beside the image |
+
+[OPERATIONS.md](OPERATIONS.md#check-who-built-a-download) has the commands that people type to verify,
+and says what a signature does not show. Signatures do not silence the warnings of macOS and Windows.
+npm packages and PyPI wheels are not signed.
+
+**What stops a release.** `release-sign` runs after every test and check, and the draft waits for it.
+Each signature is verified as soon as it is made, with the values that people use. If anything fails,
+there is no draft. The job hands on only the signatures. `release-draft` compares the checksums again
+and stops if a file is not the one that was signed. `release-docker` pushes the image without a tag,
+signs it, and only then sets the tags. If signing fails there, `latest` stays where it was.
+
+### Fill in who signs, once
+
+The issuer and the identity stand in `tools/release/sign.sh`, `README.md` and `docs/OPERATIONS.md`. As
+long as they hold `CIRCLECI_ORGANIZATION_ID`, `CIRCLECI_PROJECT_ID` and
+`CIRCLECI_PIPELINE_DEFINITION_ID`, `release-check` stops every release.
+
+1. Run `tools/ci.sh sign-check my-branch`. It signs a throwaway file, and an image in a registry of its
+   own, and verifies both. It publishes nothing, but the public log keeps its entries.
+2. Its step "Sign and verify a file" prints the two values, and the certificate. The certificate
+   must show the same ones.
+3. Put the three ids into the three files, and run it again. The last step must say that the
+   documents name the same signer.
+
+The values change if the project is set up again on CircleCI. Then do this again, and keep the old
+values in OPERATIONS.md for the older releases. Run `sign-check` also after an update of cosign.
+
+### When Sigstore is down
+
+`release-sign` fails, and nothing is drafted. Look at <https://status.sigstore.dev>. Wait, then choose
+*Rerun workflow from failed* in CircleCI: it takes the files that are already built. `release-docker`
+runs after the approval, so there the GitHub release, npm and PyPI can be public before the image is.
+Rerun it the same way. There is no switch to release without signatures.
+
+Signing again is safe. It makes a new certificate and a new entry in the log, and the earlier ones stay
+valid. Verifying a file needs only the file and its `.sigstore.json`; cosign may fetch Sigstore's public
+keys the first time.
 
 ## Once: accounts and secrets
 
@@ -263,12 +314,14 @@ mistakes; it is read from the tag, so it does not replace the settings.
      module-preload helper and the font files, added by `tools/release/web_sbom.mjs`). The
      C/C++ libraries inside DuckDB are not in cargo's graph; they are listed in
      `THIRD-PARTY-NOTICES.md`;
-   * creates a **draft** GitHub release with the archives, the SBOMs and `SHA256SUMS` (drafts
-     are visible only to maintainers);
+   * after all of that, signs `SHA256SUMS` and the archives (`release-sign`, see
+     [Signatures](#signatures));
+   * creates a **draft** GitHub release with the archives, the SBOMs, `SHA256SUMS` and the signatures
+     (drafts are visible only to maintainers);
    * stops at **`approve-publish`**.
 5. Check the draft on GitHub → Releases: notes, files, sizes. Download one archive and run it.
 6. In CircleCI, approve `approve-publish`. Then, in parallel: the release is published, the
-   image `ghcr.io/alephgrid/alephgrid:X.Y.Z` and `:latest` is pushed for amd64 and arm64 (a
+   image `ghcr.io/alephgrid/alephgrid:X.Y.Z` and `:latest` is pushed for amd64 and arm64 and signed (a
    [pre-release](#pre-releases) leaves `:latest` alone), the npm packages are published (see
    [npm: trusted publishing](#npm-trusted-publishing); the platform packages first, Windows before
    the others, so that a mistake in its setup on npm stops the job at once; then the job waits,
@@ -277,7 +330,8 @@ mistakes; it is read from the tag, so it does not replace the settings.
    wheel already there with the same bytes is skipped; any other file under that name stops the
    job). PyPI versions follow PEP 440: `X.Y.Z` stays `X.Y.Z`, `X.Y.Z-rc.N` becomes `X.Y.ZrcN`.
 7. Check: `npx alephgrid@X.Y.Z --version`, `uvx alephgrid@X.Y.Z --version`,
-   `docker run --rm ghcr.io/alephgrid/alephgrid:X.Y.Z --version`. On Windows, also the
+   `docker run --rm ghcr.io/alephgrid/alephgrid:X.Y.Z --version`, and the `cosign` commands from
+   [OPERATIONS.md](OPERATIONS.md#check-who-built-a-download). On Windows, also the
    `tools/install.ps1` line from [OPERATIONS.md](OPERATIONS.md#windows).
 
 If a build fails before approval, fix it on `main`, move the tag only if nothing was published
@@ -328,7 +382,7 @@ pre-release then; it may be left.
 
 The formula installs the release's own archives, so nothing is built. Its source is
 `packaging/homebrew/`, which has the layout of the tap repository `alephgrid/homebrew-tap`:
-`README.md` and `Formula/alephgrid.rb`. The tap does not exist yet; a maintainer creates it.
+`README.md` and `Formula/alephgrid.rb`. A maintainer updates the tap by hand.
 
 After a stable release is public (step 6), on a branch from `main`:
 
@@ -348,8 +402,11 @@ git -C ../homebrew-tap commit -m "alephgrid $v"
 git -C ../homebrew-tap push
 ```
 
-Check it: `brew update && brew install alephgrid/tap/alephgrid && brew test alephgrid/tap/alephgrid`,
-then `brew audit --strict --online --formula alephgrid/tap/alephgrid`.
+Check it: `tools/ci.sh tap-check main`. On a Mac in CircleCI it installs the formula from the public tap,
+runs the formula's own test, and prints the installed version. It fails if that is not the version
+of `packaging/homebrew/` on the branch, so a tap that was not updated shows. It prints what
+`brew audit --strict` finds, and does not fail for that. It publishes nothing and needs no secret. By
+hand: `brew update && brew install alephgrid/tap/alephgrid && brew test alephgrid/tap/alephgrid`.
 
 The script refuses pre-releases and a checksum file that lacks one of the four archives. Edit the
 formula's text in the script, not in the written file. Homebrew treats a formula without bottles as

@@ -105,6 +105,10 @@ It checks the download's SHA-256 and needs no administrator rights. The Windows 
 code-signed yet, so Windows may warn about it: [what you will see, and what is different on
 Windows](docs/OPERATIONS.md#windows).
 
+**Check a download** (releases after 0.7.0-rc.1) with [cosign](https://github.com/sigstore/cosign), for
+example `SHA256SUMS`; [more, and what it shows](docs/OPERATIONS.md#check-who-built-a-download):
+`cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/CIRCLECI_PROJECT_ID/pipeline-definitions/CIRCLECI_PIPELINE_DEFINITION_ID --certificate-oidc-issuer https://oidc.circleci.com/org/CIRCLECI_ORGANIZATION_ID SHA256SUMS`
+
 To let an agent in, open a workbook, choose **Connect agent**, and copy the command it shows. For
 Claude Code it looks like this:
 
