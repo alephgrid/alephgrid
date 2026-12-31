@@ -32,6 +32,11 @@ pub(crate) fn cells_read(formula: &str) -> Vec<CellRef> {
     references(formula).map(|refs| refs.into_iter().filter_map(|r| match r { Reference::Cell { cell, .. } => Some(cell), _ => None }).collect()).unwrap_or_default()
 }
 
+/// A cell as [`CellRef::same`] compares it.
+fn place(c: &CellRef) -> (String, u32, u32) {
+    (c.sheet.to_lowercase(), c.row, c.column)
+}
+
 /// The tables a formula reads whole columns of (lowercase).
 pub(crate) fn tables_read(formula: &str) -> Vec<String> {
     references(formula)
@@ -464,8 +469,8 @@ impl Workbook {
                     }
                 }
             }
+            storage::set_table_cell_values(&self.conn, &writes)?;
             for (slot, value) in &writes {
-                storage::set_table_cell_value(&self.conn, *slot, value)?;
                 if let Some(c) = index.get(slot).and_then(|i| cells.get_mut(*i)) {
                     c.value = Some(value.clone());
                 }
@@ -765,10 +770,15 @@ impl Workbook {
                 }
             }
         }
+        // Formulas can read thousands of cells, so they are looked up by their place.
+        let mut moved_to: HashMap<(String, u32, u32), Option<CellRef>> = HashMap::new();
+        for (from, to) in &moved {
+            moved_to.entry(place(from)).or_insert_with(|| to.clone());
+        }
         let mut structure: BTreeSet<String> = BTreeSet::new();
         if !moved.is_empty() {
             for (t, name, f) in &formulas {
-                let map = |c: &CellRef| moved.iter().find(|(from, _)| from.same(c)).map(|(_, to)| to.clone());
+                let map = |c: &CellRef| moved_to.get(&place(c)).cloned();
                 if let Some(updated) = rewrite_cells(f, map).map_err(|e| anyhow!("formula error: {e}"))? {
                     self.conn.execute("UPDATE _rf_columns SET formula = ? WHERE table_name = ? AND name = ?", duckdb::params![updated, t, name])?;
                     structure.insert(t.clone());
@@ -778,7 +788,7 @@ impl Workbook {
                 formulas = self.all_sheet_formulas()?;
             }
             for c in cells.iter_mut() {
-                let map = |r: &CellRef| moved.iter().find(|(from, _)| from.same(r)).map(|(_, to)| to.clone());
+                let map = |r: &CellRef| moved_to.get(&place(r)).cloned();
                 // A formula only the sheet engine can read is left alone.
                 if let Some(updated) = rewrite_cells(&c.formula, map).unwrap_or(None) {
                     storage::set_table_cell_formula(&self.conn, c.slot, &updated)?;
@@ -789,43 +799,45 @@ impl Workbook {
         }
         // 2. One anchor per cell read on a sheet, keeping existing anchors in place.
         let mut wanted: Vec<(CellRef, BTreeSet<String>)> = Vec::new();
+        let mut known: HashMap<(String, u32, u32), usize> = HashMap::new();
         {
             let sheets = self.sheets();
-            for (t, _, f) in &formulas {
-                for c in cells_read(f) {
-                    let Some((_, sheet)) = sheets.calculated_sheet(&c.sheet) else { continue };
-                    let c = CellRef { sheet, ..c };
-                    match wanted.iter_mut().find(|(w, _)| w.same(&c)) {
-                        Some((_, readers)) => { readers.insert(t.clone()); }
-                        None => wanted.push((c, BTreeSet::from([t.clone()]))),
-                    }
-                }
-            }
-            for c in slot_reads(cells) {
-                let Some((_, sheet)) = sheets.calculated_sheet(&c.sheet) else { continue };
+            let mut names: HashMap<String, Option<String>> = HashMap::new();
+            let mut want = |c: CellRef| -> Option<usize> {
+                let sheet = names.entry(c.sheet.clone()).or_insert_with(|| sheets.calculated_sheet(&c.sheet).map(|(_, sheet)| sheet)).clone()?;
                 let c = CellRef { sheet, ..c };
-                if !wanted.iter().any(|(w, _)| w.same(&c)) {
+                Some(*known.entry(place(&c)).or_insert_with(|| {
                     wanted.push((c, BTreeSet::new()));
-                }
+                    wanted.len() - 1
+                }))
+            };
+            let mut by_tables = Vec::new();
+            for (t, _, f) in &formulas {
+                by_tables.extend(cells_read(f).into_iter().filter_map(|c| Some((want(c)?, t))));
+            }
+            slot_reads(cells).into_iter().for_each(|c| { want(c); });
+            for (at, t) in by_tables {
+                wanted[at].1.insert(t.clone());
             }
         }
-        let now_at = |l: &Link| -> Option<CellRef> {
-            match moved.iter().find(|(from, _)| from == &l.cell) { Some((_, to)) => to.clone(), None => Some(l.cell.clone()) }
-        };
         let mut used: BTreeSet<u32> = BTreeSet::new();
         let mut assigned: Vec<(u32, CellRef, Option<&Link>)> = Vec::new();
-        for (w, _) in &wanted {
-            if let Some(l) = old.iter().find(|l| !used.contains(&l.anchor) && now_at(l).is_some_and(|c| c.same(w))) {
+        let mut held: Vec<Option<&Link>> = vec![None; wanted.len()];
+        for l in &old {
+            let now = moved_to.get(&place(&l.cell)).cloned().unwrap_or_else(|| Some(l.cell.clone()));
+            if let Some(at) = now.and_then(|c| known.get(&place(&c))) {
+                held[*at].get_or_insert(l);
+            }
+        }
+        for ((w, _), l) in wanted.iter().zip(&held) {
+            if let Some(l) = l {
                 used.insert(l.anchor);
                 assigned.push((l.anchor, w.clone(), Some(l)));
             }
         }
         let mut anchors: Vec<(u32, Option<CellRef>)> = Vec::new();
         let mut next = 1u32;
-        for (w, _) in &wanted {
-            if assigned.iter().any(|(_, c, _)| c.same(w)) {
-                continue;
-            }
+        for (w, _) in wanted.iter().zip(&held).filter(|(_, l)| l.is_none()).map(|(w, _)| w) {
             while used.contains(&next) {
                 next += 1;
             }
@@ -852,7 +864,7 @@ impl Workbook {
             let sheets = self.sheets();
             for (anchor, cell, link) in &assigned {
                 let value = sheets.cell_value(cell).unwrap_or(CellValue::Blank);
-                let readers = wanted.iter().find(|(w, _)| w.same(cell)).map(|(_, r)| r.clone()).unwrap_or_default();
+                let readers = known.get(&place(cell)).map(|at| wanted[*at].1.clone()).unwrap_or_default();
                 match link {
                     Some(l) if l.value == value => {}
                     Some(l) if kind(&l.value) == kind(&value) => data.extend(readers),

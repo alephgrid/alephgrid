@@ -217,11 +217,11 @@ impl Workbook {
         for (slot, value) in values {
             left.remove(&slot);
             if had.get(&slot) != Some(&&value) {
-                storage::set_table_cell_value(&self.conn, slot, &value)?;
                 needs.insert(slot);
                 new.push((slot, value));
             }
         }
+        storage::set_table_cell_values(&self.conn, &new)?;
         let kept: Vec<(u32, Inputs)> = inputs.into_iter().filter(|(slot, _)| needs.contains(slot)).collect();
         self.set_waiting(left)?;
         if !new.is_empty() {
