@@ -331,20 +331,25 @@ fn a_formula_typed_in_070_on_a_sheet_shown_again_keeps_its_address() {
 /// shown as it was at that time, also with an opening in the middle.
 #[test]
 fn undo_and_redo_reach_back_into_the_session_of_070() {
-    each(&ALL, |name| {
+    use watch::step as note;
+    let there_and_back = |name| {
         for reopened in [false, true] {
+            note(format!("make the file, reopened {reopened}"));
             let mut t = written_by_070(name);
             let case = case(name);
+            note("open it");
             t.reopen();
             let (sheet, row, column, right, _) = case.visible[0];
             let check = |wb: &mut Workbook, (at, right, is_hidden): Undone, when: &str| {
                 let (row, column) = at.unwrap_or((row, column));
                 assert_eq!(hidden(wb), if is_hidden { vec![case.was_hidden] } else { vec![] }, "{when}");
                 shows(wb, (sheet, row, column), right, false, when);
+                note(format!("{when}: work out what waits"));
                 work_out(wb);
                 shows(wb, (sheet, row, column), right, true, when);
             };
             let step = |wb: &mut Workbook, redo: bool, when: &str| {
+                note(when);
                 let done = wb.acting_as("local", |wb| wb.undo_step(None, redo)).unwrap_or_else(|e| panic!("{when} was refused: {e:#}"));
                 assert!(done.is_some(), "{when}: there was nothing to take back");
             };
@@ -356,6 +361,7 @@ fn undo_and_redo_reach_back_into_the_session_of_070() {
                 check(&mut t.wb, *state, &when);
             }
             if reopened {
+                note("open it again");
                 t.reopen();
             }
             for (i, state) in states.iter().enumerate().rev().skip(1) {
@@ -363,11 +369,17 @@ fn undo_and_redo_reach_back_into_the_session_of_070() {
                 step(&mut t.wb, true, &when);
                 check(&mut t.wb, *state, &when);
             }
+            note("look at all cells");
             all_right(&mut t.wb, &[case.visible], false, "all done again");
+            note("change the Table");
             change_table(&mut t.wb, name);
+            note("look at all cells");
             all_right(&mut t.wb, &[case.visible], true, "and the Table changed");
         }
-    });
+    };
+    let limit = std::time::Duration::from_secs(60);
+    let wrong: Vec<String> = ALL.iter().filter_map(|name| watch::within(limit, *name, there_and_back).err().map(|why| format!("{name}: {why}"))).collect();
+    assert!(wrong.is_empty(), "{} of {} went wrong\n{}", wrong.len(), ALL.len(), wrong.join("\n"));
 }
 
 /// A data table on a hidden sheet, after undoing steps that 0.7.0 made without working it out. A wrong

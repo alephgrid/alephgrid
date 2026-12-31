@@ -463,15 +463,8 @@ fn from_060(case: &str) -> TempWb {
 fn each<T: std::fmt::Debug + Copy + Send + 'static>(cases: &[T], check: fn(T)) {
     let mut wrong = Vec::new();
     for case in cases.iter().copied() {
-        let (done, ended) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(case)));
-            let _ = done.send(out.map_err(|e| e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()));
-        });
-        match ended.recv_timeout(std::time::Duration::from_secs(60)) {
-            Ok(Ok(())) => {}
-            Ok(Err(why)) => wrong.push(format!("{case:?}: {why}")),
-            Err(_) => wrong.push(format!("{case:?}: did not end within 60 s")),
+        if let Err(why) = watch::within(std::time::Duration::from_secs(60), case, check) {
+            wrong.push(format!("{case:?}: {why}"));
         }
     }
     assert!(wrong.is_empty(), "{} of {} went wrong\n{}", wrong.len(), cases.len(), wrong.join("\n"));
@@ -480,7 +473,9 @@ fn each<T: std::fmt::Debug + Copy + Send + 'static>(cases: &[T], check: fn(T)) {
 /// Work out what waits, as the server's task does.
 fn work_out(wb: &mut Workbook) {
     for _ in 0..10 {
+        watch::step("- ask for results");
         let Some(results) = wb.reader().unwrap().waiting_results().unwrap() else { return };
+        watch::step("- store them");
         wb.store_results(results).unwrap();
     }
     panic!("something still waits");
@@ -1339,7 +1334,9 @@ fn a_workbook_with_many_rolling_averages_takes_changes() {
 /// Work out what waits, for as long as that ends; what goes on waiting stays marked.
 fn work_out_or_leave(wb: &mut Workbook) {
     for _ in 0..10 {
+        watch::step("- ask for results");
         let Some(results) = wb.reader().unwrap().waiting_results().unwrap() else { return };
+        watch::step("- store them");
         wb.store_results(results).unwrap_or_else(|e| panic!("the results were refused: {e:#}"));
     }
 }
@@ -1498,35 +1495,49 @@ fn a_circle_behind_ranges_of_plain_numbers_does_not_refuse_changes() {
 #[test]
 fn every_total_is_held_back_when_the_steps_cannot_be_read() {
     each(&["changed", "changed twice", "the Table changed", "worked out"], |case| {
+        use watch::step;
+        step("make the file of 0.6.0");
         let mut t = shown_again_by_060();
+        step("break a step");
         t.wb.conn
             .execute_batch(
                 "ALTER TABLE _rf_steps ALTER COLUMN parts DROP NOT NULL;
                  INSERT INTO _rf_steps BY NAME SELECT * REPLACE (1000 AS step, NULL AS parts) FROM _rf_steps WHERE step = 9;",
             )
             .unwrap();
+        step("open it");
         t.reopen();
         assert!(t.wb.unmended.is_some(), "the check failed");
         let told = |wb: &Workbook, when: &str| {
             let (text, waits) = seen(wb, OLD_REPORT, 3, 1);
             assert!(waits || text == "16" || text == "#REF!", "{when}: B4 shows {text} without a mark; right is 16");
         };
+        step("read the cell");
         told(&t.wb, "opened");
+        step("change something");
         match case {
             "worked out" => {}
             "the Table changed" => change_record(&mut t.wb, "sales", "amount", "7"),
             _ => type_in(&mut t.wb, OLD_REPORT, 9, 5, "1"),
         }
         if case == "changed twice" {
+            step("change it again");
             type_in(&mut t.wb, OLD_REPORT, 9, 5, "2");
         }
+        step("read the cell after that");
         told(&t.wb, "after that");
+        step("work out what waits");
         work_out_or_leave(&mut t.wb);
+        step("read the cell, worked out");
         told(&t.wb, "worked out");
+        step("take the broken step away");
         // Once the steps can be read the address is found.
         t.wb.conn.execute("DELETE FROM _rf_steps WHERE parts IS NULL", []).unwrap();
+        step("open it again");
         t.reopen();
+        step("work out what waits, checked");
         work_out(&mut t.wb);
+        step("read the cell, checked");
         let (text, waits) = seen(&t.wb, OLD_REPORT, 3, 1);
         assert!(!waits && (text == "16" || text == "#REF!"), "checked, B4 shows {text}, waiting {waits}; right is 16");
     });

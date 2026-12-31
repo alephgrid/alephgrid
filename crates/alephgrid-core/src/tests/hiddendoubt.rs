@@ -140,6 +140,128 @@ fn a_waiting_total_still_marks_what_reads_it_in_a_large_workbook() {
     });
 }
 
+/// The row of the result of data table `i` of [`chain`].
+fn result_row(i: u32) -> u32 {
+    3 * i + 1
+}
+
+/// `n` data tables on `Plan`, in columns A and B below each other, each with one result. It is 1 more than
+/// the result of the next one in the list; the last goes by `H1`, which holds 5. Every result is right.
+fn chain(n: u32) -> TempWb {
+    let mut t = TempWb::new();
+    assert_eq!(t.wb.with_sheets(|s| s.create("Plan").map(|i| i.index)).unwrap(), PLAN);
+    put(&mut t.wb, PLAN, 0, 7, "5");
+    for i in 0..n {
+        let next = if i + 1 < n { format!("$B${}", result_row(i + 1) + 1) } else { "$H$1".into() };
+        put(&mut t.wb, PLAN, 3 * i, 1, &format!("=$J$1+{next}"));
+        put(&mut t.wb, PLAN, result_row(i), 0, "1");
+        let area = CellArea { row: 3 * i, column: 0, rows: 2, columns: 2 };
+        t.wb.set_data_table(PLAN, DataTable::new(area, None, Some(CellSpot { row: 0, column: 9 }))).unwrap();
+    }
+    // Each change brings them some way.
+    for _ in 0..n {
+        put(&mut t.wb, PLAN, 19, 8, "x");
+        t.wb.recalculate_data_tables(PLAN).unwrap();
+    }
+    assert_eq!(chained(&t.wb, n), (0..n).map(|i| is(&(5 + n - i).to_string())).collect::<Vec<_>>());
+    t
+}
+
+fn chained(wb: &Workbook, n: u32) -> Vec<(String, bool)> {
+    (0..n).map(|i| seen(wb, PLAN, result_row(i), 1)).collect()
+}
+
+/// `H1` is 50 now: each result is right, or marked.
+#[track_caller]
+fn right_or_marked(wb: &Workbook, n: u32, when: &str) {
+    let now = chained(wb, n);
+    let ok = (0..n).zip(&now).all(|(i, (text, marked))| *marked || *text == (50 + n - i).to_string());
+    assert!(ok, "{when}: the results, and whether each is marked, are {now:?}; right is {:?}", (0..n).map(|i| 50 + n - i).collect::<Vec<_>>());
+}
+
+/// Data tables that read each other, each the next one in the list, so that one time through the list
+/// brings a new value on by one table only.
+#[test]
+fn a_chain_of_data_tables_is_right_or_marked() {
+    let sizes = [2, 3, 4, 6];
+    let cases: Vec<(u32, &str)> = ["recalculated in a large workbook", "one change", "changed and recalculated"].into_iter().flat_map(|how| sizes.map(|n| (n, how))).collect();
+    each(&cases, |(n, how)| {
+        let mut t = chain(n);
+        if how.contains("large") {
+            MOST_FORMULAS.set(1);
+        }
+        put(&mut t.wb, PLAN, 0, 7, "50");
+        right_or_marked(&t.wb, n, "after the change");
+        if how.contains("recalculated") {
+            t.wb.recalculate_data_tables(PLAN).unwrap();
+            right_or_marked(&t.wb, n, "recalculated");
+        }
+        t.reopen();
+        right_or_marked(&t.wb, n, "opened again");
+    });
+}
+
+/// The last data table reads the first: no results fit all of them. Working them out ends all the same,
+/// and a result that does not fit what its table reads now is marked.
+#[test]
+fn data_tables_in_a_circle_end_and_are_marked() {
+    let cases: Vec<(u32, &str)> = ["recalculated in a large workbook", "one change", "changed and recalculated"].into_iter().flat_map(|how| [2, 4].map(|n| (n, how))).collect();
+    each(&cases, |(n, how)| {
+        let mut t = chain(n);
+        if how.contains("large") {
+            MOST_FORMULAS.set(1);
+        }
+        let fits_or_marked = |wb: &Workbook, when: &str| {
+            let now = chained(wb, n);
+            let value = |i: u32| now[(i % n) as usize].0.parse::<f64>().unwrap();
+            assert!((0..n).all(|i| now[i as usize].1 || value(i) == value(i + 1) + 1.0), "{when}: each should be 1 more than the next, and the last than the first, or marked: {now:?}");
+        };
+        put(&mut t.wb, PLAN, 3 * (n - 1), 1, "=$J$1+$B$2");
+        fits_or_marked(&t.wb, "after the change");
+        if how.contains("recalculated") {
+            t.wb.recalculate_data_tables(PLAN).unwrap();
+            fits_or_marked(&t.wb, "recalculated");
+        }
+        t.reopen();
+        fits_or_marked(&t.wb, "opened again");
+    });
+}
+
+/// Recalculate is for one sheet. The data table there reads one of another sheet that is still behind, so
+/// its new result goes by an old one. That is marked where the program knows what a data table reads. In a
+/// workbook with too many formulas it does not know, and only the table that is behind is marked: `docs/MCP.md`
+/// has to say so.
+#[test]
+fn a_data_table_recalculated_from_one_that_is_behind() {
+    each(&[false, true], |large| {
+        let mut t = chain(1);
+        const OTHER: u32 = 1;
+        assert_eq!(t.wb.with_sheets(|s| s.create("Other").map(|i| i.index)).unwrap(), OTHER);
+        for (row, column, value) in [(0, 7, "5"), (0, 1, "=$J$1+$H$1"), (1, 0, "1")] {
+            put(&mut t.wb, OTHER, row, column, value);
+        }
+        let area = CellArea { row: 0, column: 0, rows: 2, columns: 2 };
+        t.wb.set_data_table(OTHER, DataTable::new(area, None, Some(CellSpot { row: 0, column: 9 }))).unwrap();
+        put(&mut t.wb, PLAN, 0, 1, "=$J$1+Other!$B$2");
+        let both = |wb: &Workbook| [seen(wb, OTHER, 1, 1), seen(wb, PLAN, 1, 1)];
+        assert_eq!(both(&t.wb), [is("6"), is("7")]);
+        if large {
+            MOST_FORMULAS.set(1);
+        } else {
+            // The one on `Other` alone is too slow to follow.
+            let changed = t.wb.conn.execute("UPDATE _rf_meta SET value = replace(value, '\"stale\":false', '\"stale\":true') WHERE key = (SELECT max(key) FROM _rf_meta WHERE starts_with(key, ?))", [TABLES]).unwrap();
+            assert_eq!(changed, 1);
+        }
+        put(&mut t.wb, OTHER, 0, 7, "50");
+        assert_eq!(both(&t.wb), [("6".into(), true), ("7".into(), true)], "changed");
+        t.wb.recalculate_data_tables(PLAN).unwrap();
+        assert_eq!(both(&t.wb), [("6".into(), true), ("7".into(), !large)], "recalculated on Plan; right is 51 and 52");
+        t.wb.recalculate_data_tables(OTHER).unwrap();
+        t.wb.recalculate_data_tables(PLAN).unwrap();
+        assert_eq!(both(&t.wb)[1], is("52"), "recalculated on Other and then on Plan");
+    });
+}
+
 /// `offers[price]` is `id` plus `Plan!D1`, which adds up the results of the data table.
 fn prices(wb: &Workbook) -> Vec<f64> {
     let view = wb.shared.table_view("offers").id;
