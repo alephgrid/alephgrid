@@ -23,6 +23,20 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Fixed
 
+- **A sheet that formulas over Tables need can no longer be hidden, for now** (#393). While a sheet is
+  hidden, a formula over a Table on it does not follow the Table: a cell elsewhere that shows the total keeps
+  an old number, with no mark. Hiding could also damage such formulas. So Alephgrid now refuses to hide a
+  sheet that has a formula over a Table, a pivot table over a Table, or a data table that depends on one, and
+  a sheet whose cells such a formula or a column of a Table reads. All other sheets are hidden as before.
+  Undo of showing such a sheet is refused too, and the steps before it cannot be undone then. The next
+  version calculates hidden sheets, and hiding will work for all of them.
+  - **If a workbook already has such a hidden sheet, show it.** Its totals then follow their Tables again.
+    Until you do, they are old, and so is every cell that reads them. Nothing marks them.
+  - **If the sheet cannot be shown,** the message says that an earlier version damaged its formulas. Leave the
+    sheet as it is: the next version repairs what it can, and this one keeps what the repair needs. Do not
+    use numbers that come from that sheet. Before, showing some of these sheets ended in an internal error.
+  - An imported `.xlsx` or `.ods` file can have a hidden sheet with formulas over a Table. The import now
+    says so and names the sheet.
 - **A copy made while a change was running could be incomplete or empty** (#166). This could happen to a
   duplicated workbook, a named version and a backup, scheduled backups too, in 0.6.0 and earlier.
   The change could also report "commit failed" although it was saved. A copy is now complete before

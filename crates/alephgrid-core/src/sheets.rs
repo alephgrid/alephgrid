@@ -26,7 +26,7 @@ pub(crate) mod series;
 pub use layout::{Axis, ColorFilter, ColorOf, RangeColors, LineSize, MergeMode, SheetLayout, GRID_COLUMN_WIDTH, GRID_ROW_HEIGHT, MAX_LAYOUT_ROWS};
 pub use find::{SheetMatches, SheetReplacePreview, SheetReplaced, SheetSearch, SortBy, SortOn};
 pub(crate) use find::MAX_LIST;
-mod links;
+pub(crate) mod links;
 mod pivots;
 mod r1c1;
 mod linebreaks;

@@ -517,11 +517,20 @@ impl Sheets {
     /// transitively. `Err` when more than [`MAX_PRECEDENT_CELLS`] cells would be visited.
     /// References computed while evaluating (`INDIRECT`, `OFFSET`) are not followed.
     pub(crate) fn slots_feeding(&self, cells: &[CellRef], ranges: &[crate::table_formula::RangeRef]) -> std::result::Result<BTreeSet<u32>, String> {
+        self.slots_feeding_from(cells, ranges, |name| self.visible_sheet(name).map(|(i, _)| i))
+    }
+
+    /// The same through hidden sheets too.
+    pub(crate) fn slots_feeding_any(&self, cells: &[CellRef], ranges: &[crate::table_formula::RangeRef]) -> std::result::Result<BTreeSet<u32>, String> {
+        let sheets: HashMap<String, u32> = self.every_sheet().into_iter().enumerate().map(|(i, (_, name))| (name.to_lowercase(), i as u32)).collect();
+        self.slots_feeding_from(cells, ranges, |name| sheets.get(&name.to_lowercase()).copied())
+    }
+
+    fn slots_feeding_from(&self, cells: &[CellRef], ranges: &[crate::table_formula::RangeRef], sheet_index: impl Fn(&str) -> Option<u32>) -> std::result::Result<BTreeSet<u32>, String> {
         let Some(m) = self.model.as_ref() else { return Ok(BTreeSet::new()) };
         let model = m.get_model();
         let wb = &model.workbook;
         let names = wb.get_defined_names_with_scope();
-        let sheet_index = |name: &str| -> Option<u32> { self.visible_sheet(name).map(|(i, _)| i) };
         let mut found = BTreeSet::new();
         let mut seen: HashSet<(u32, i32, i32)> = HashSet::new();
         let mut queue: VecDeque<(u32, i32, i32)> = VecDeque::new();

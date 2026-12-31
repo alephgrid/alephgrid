@@ -18,6 +18,7 @@ pub mod comments;
 mod cellshift;
 mod cleanup;
 mod goalseek;
+mod hiddenguard;
 mod advancedfilter;
 mod consolidate;
 mod datatables;

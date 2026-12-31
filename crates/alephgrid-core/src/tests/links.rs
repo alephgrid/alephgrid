@@ -216,13 +216,15 @@ fn moved_cells_take_their_readers_along() {
 /// changed must still find every sheet after them.
 #[test]
 fn places_are_found_past_hidden_sheets() {
-    let (mut t, s) = settings();
+    let (mut t, _) = settings();
+    // Nothing over a Table reads this one: such a sheet is not hidden (#393).
+    let aside = t.wb.with_sheets(|sh| sh.create("Aside")).unwrap().index;
     let last = t.wb.with_sheets(|sh| sh.create("Notes")).unwrap().index;
     t.wb.with_sheets(|sh| sh.set(last, &[sheet_input(0, 0, "hello")])).unwrap();
-    t.wb.with_sheets(|sh| sh.hide_sheet(s)).unwrap();
+    t.wb.with_sheets(|sh| sh.hide_sheet(aside)).unwrap();
     let id = t.wb.sheets().sheet_ids()[last as usize];
     let place = |sheet: &str, sheet_id| crate::changeset::EffectPlace { sheet: sheet.into(), range: Some("A1".into()), sheet_id, table: None, columns: vec![], records: vec![] };
-    let now = t.wb.reader().unwrap().places_now(None, &[place("Notes", Some(id)), place("Notes", None), place("Settings", None)]).unwrap();
-    assert_eq!(now.iter().map(|p| p.sheet.as_str()).collect::<Vec<_>>(), ["Notes", "Notes", "Settings"]);
+    let now = t.wb.reader().unwrap().places_now(None, &[place("Notes", Some(id)), place("Notes", None), place("Aside", None)]).unwrap();
+    assert_eq!(now.iter().map(|p| p.sheet.as_str()).collect::<Vec<_>>(), ["Notes", "Notes", "Aside"]);
     assert!(now.iter().all(|p| p.range.as_deref() == Some("A1")));
 }

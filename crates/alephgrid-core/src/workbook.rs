@@ -2067,6 +2067,7 @@ impl Workbook {
         }
         if Self::is_xlsx(path) {
             options.check(path)?;
+            let hidden = self.sheets().hidden_sheets();
             let (sheets, mut warnings) = self.with_sheets(|s| s.import_xlsx_sheets(path, options.sheets.as_deref()))?;
             // A file exported here with its tables: those sheets become tables again, with
             // their calculated columns' formulas (xlsx.rs).
@@ -2089,6 +2090,7 @@ impl Workbook {
                 now.into_iter().filter(|n| sheets.iter().any(|s| s.name == n.name)).collect()
             };
             warnings.extend(finished);
+            warnings.extend(self.hidden_totals(&hidden)?);
             Ok(Imported::Sheets { sheets, warnings })
         } else {
             Ok(Imported::Table { table: self.import_file_as(path, table_name, types, options)? })
@@ -2108,11 +2110,12 @@ impl Workbook {
     /// What it did becomes part of the change's undo step (`steps.rs`).
     pub fn with_sheets<T>(&mut self, f: impl FnOnce(&mut Sheets) -> Result<T>) -> Result<T> {
         self.mutating("sheets", None, |wb| {
-            let (result, change, copied, names, carried) = {
+            let (result, change, copied, names, carried, hidden) = {
                 let mut sheets = wb.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
                 sheets.veil = Default::default();
                 let before = sheets.changes();
                 let names = sheets.every_sheet();
+                let hidden = sheets.hidden_by_id();
                 sheets.begin(wb.txn_revision);
                 let result = f(&mut sheets);
                 sheets.finish();
@@ -2120,7 +2123,7 @@ impl Workbook {
                 // this change, under the slots their references already name.
                 let copied = sheets.take_copied_table_cells();
                 let change = (sheets.changes() != before).then(|| sheets.take_step());
-                (result, change, copied, names, sheets.take_carried())
+                (result, change, copied, names, sheets.take_carried(), hidden)
             };
             let changed = change.is_some();
             if changed {
@@ -2130,6 +2133,7 @@ impl Workbook {
             if let Some(change) = change {
                 let lines = change.diffs.lines();
                 if !change.replaced {
+                    wb.check_hidden_sheets(&hidden)?;
                     if !wb.deriving {
                         wb.check_locks(&change.diffs, &lines)?;
                         wb.check_data_tables(&change.diffs, &lines)?;
