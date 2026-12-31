@@ -107,9 +107,10 @@ every column of the Tables it reads. The answer does not wait for the cell, nor 
 saved (only `read_sheet` and `read_range` do, for the cells of the sheet). `details.outdated` names a cell that waits.
 When it cannot tell which, because the sheets are being changed at that moment, it says so.
 
-Read again later for the new values. But a cell that changes at every calculation, for example because it
-goes by `RAND()` and by a total over the same rows, may never settle. If a second read says the same, an agent
-should stop, and report the values as not final.
+Read again in a few seconds for the new values: in a large workbook a calculation takes some seconds. If the
+rows are still marked after about a minute, they may never settle, because a cell they depend on changes at
+every calculation (for example, it goes by `RAND()` and by a total over the same rows). An agent should stop then,
+and report the values as not final.
 
 `exact` is true when no cell waited, the result was not cut short (`truncated`), no Table in it was
 sorted or filtered by formula results that are out of date, and no column in it reads a cell that waits. In

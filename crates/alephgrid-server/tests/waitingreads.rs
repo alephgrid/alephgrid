@@ -819,7 +819,7 @@ async fn table_rows_in_the_order_of_earlier_results_are_not_exact() {
         let v = mcp.read(&mut None, tool, args.clone()).await;
         assert_eq!((&v["truncated"], &v["exact"]), (&json!(false), &json!(false)), "{tool}: {}", v["rows"][1]);
         let why = v["details"]["outdated"].as_str().expect("a reason");
-        assert!(why.contains("\"orders\"") && why.contains("Read again in a moment"), "{tool}: {why}");
+        assert!(why.contains("\"orders\"") && why.contains("Read again in a few seconds"), "{tool}: {why}");
         // What is read later without this answer says it too. No sheet cell waited.
         let page = mcp.tool("fetch_result", json!({ "handle": v["handle"] })).await;
         let checked = mcp.read(&mut None, "verify_result", json!({ "handle": v["handle"] })).await;

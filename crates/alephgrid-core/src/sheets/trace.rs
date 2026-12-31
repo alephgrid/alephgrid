@@ -168,8 +168,9 @@ impl Sheets {
         self.waiting_cells.get_or_init(|| self.cells_behind(&self.waiting))
     }
 
-    /// [`Self::waiting_cells`] when the file says that `slots` wait. A change that stores results
-    /// takes the marks off the sheets before it commits: until then both count.
+    /// [`Self::waiting_cells`] when the file said that `slots` wait. The file is read first, and a change
+    /// may store results and take their marks off the sheets before these are looked at: so both count.
+    /// While such a change is open, the sheets are not looked at (`Shared::try_committed_sheets`).
     pub(crate) fn waiting_cells_with(&self, slots: &HashSet<u32>) -> Cow<'_, HashSet<(u32, i32, i32)>> {
         if slots.is_subset(&self.waiting) {
             return Cow::Borrowed(self.waiting_cells());

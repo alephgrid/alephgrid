@@ -205,9 +205,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   waits for a new result. `preview_table`, `read_range`, `run_query`, `run_saved_query` and `run_analysis` say
   `"exact": false`, and `details.outdated` says why; so do the pages, the receipt, the ledger entry and
   `verify_result`, without the reason. Before, the answer gave the earlier values and called itself exact. A
-  read of columns that go by no waiting cell is answered as before. The reason names the cell, and says that
-  a cell that changes at every calculation may never settle, so that an agent does not read again without
-  end. Such a read does not wait for a change that is being saved. A read can be marked although nothing it
+  read of columns that go by no waiting cell is answered as before. The reason names the cell, and says to
+  read again in a few seconds, and to stop when the rows are still marked after about a minute: a cell that
+  changes at every calculation may never settle. Rows of Tables do not wait for a change that is being saved;
+  the sheet cells of a `read_range` still do. A read can be marked although nothing it
   shows waited, when the workbook changes during it. The reviewer of a change is told when rows in its evidence
   go by results that still wait. Some earlier values are not marked yet, such as totals over such a Table
   (#361): docs/MCP.md lists them. (#321)

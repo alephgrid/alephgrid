@@ -752,6 +752,10 @@ fn settled_rows(r: &alephgrid_core::Reader, req: &Request, read: impl Fn() -> Re
     }
 }
 
+/// What an agent does about rows that are marked. It goes by time, not by the number of reads: in a
+/// large workbook a calculation takes some seconds, and a second read at once says the same.
+const WHEN_TO_READ_AGAIN: &str = "Read again in a few seconds. If the rows are still marked after about a minute, they may never settle, because a cell they depend on changes at every calculation: stop then, and report the values as not final.";
+
 /// Why rows may go by an earlier result of a sheet cell, and what an agent can do. Some cells change
 /// at every calculation, and nothing here tells them from one that is done in a moment: so an agent
 /// is never only told to read again.
@@ -771,7 +775,7 @@ fn why_not_settled(behind: &alephgrid_core::RowsBehind) -> String {
         (alephgrid_core::CellsBehind::Waiting, None) => "The rows may go by earlier results: a formula column reads a sheet cell, and the sheets are being calculated or changed at this moment.".to_string(),
         _ => "The rows may go by earlier results: a formula column reads a sheet cell, and the workbook changed while the rows were read.".to_string(),
     };
-    format!("{what} A later read can give the new values. But a cell that changes at every calculation may never settle: if a second read says the same, stop, and report the values as not final.")
+    format!("{what} {WHEN_TO_READ_AGAIN}")
 }
 
 /// The Tables a read goes by, each with the columns it shows, sorts by or filters by. `None` is
@@ -964,7 +968,7 @@ fn why_outdated(table: &str, why: &str) -> String {
     if why.starts_with("recalculation failed") {
         format!("{what} Working out the new results failed or was stopped. Reading again does not help until a person recalculates the table or its data changes.")
     } else {
-        format!("{what} Read again in a moment for the new results. A formula that changes at every calculation may never settle: if a second read says the same, stop, and report the rows as not final.")
+        format!("{what} {WHEN_TO_READ_AGAIN}")
     }
 }
 
