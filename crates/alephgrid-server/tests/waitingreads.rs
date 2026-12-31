@@ -868,3 +868,47 @@ async fn a_preview_with_waiting_cells_left_out_is_not_kept() {
     assert_ne!(std::fs::read(&file).unwrap(), kept, "a whole picture is kept again");
     server.stop().await;
 }
+
+// ------------------------------------------------------------------ #393: a total on a hidden sheet
+
+/// Rows of numbers of an answer; `None` where a value is none.
+fn numbers(answer: &Value) -> Vec<Vec<Option<f64>>> {
+    answer["rows"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|v| text_of(v).parse().ok()).collect()).collect()
+}
+
+/// A new sheet `Calc` with one formula in A1; gives its index. The caller hides it.
+async fn hidden_later(ws: &mut Ws, formula: &str) -> u64 {
+    ws.ok("sheet_create", json!({ "name": "Calc" })).await;
+    let sheets = ws.ok("sheets", json!({})).await;
+    let calc = sheets.as_array().unwrap().iter().find(|s| s["name"] == "Calc").unwrap()["index"].as_u64().unwrap();
+    ws.ok("sheet_set", json!({ "sheet": calc, "inputs": [{ "row": 0, "column": 0, "value": formula }] })).await;
+    settled(ws, calc).await;
+    calc
+}
+
+/// What a person sees: a total over a Table stands on a hidden sheet, and a visible cell shows it. An
+/// amount changes in the grid from 0 to 500, and the total from 46995 to 47495.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_a_total_on_a_hidden_sheet_follows_its_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let calc = hidden_later(&mut ws, "=SUM(sales[amount])").await;
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": [{ "row": 6, "column": 5, "value": "=Calc!A1" }] })).await;
+    settled(&mut ws, p.report).await;
+    ws.ok("sheet_hide", json!({ "sheet": calc })).await;
+    let args = json!({ "workbook": wb, "sheet": "Report", "range": "F7:F7" });
+    let before = mcp.tool("read_sheet", args.clone()).await;
+    assert_eq!(numbers(&before), [[Some(46995.0)]], "{before}");
+    ws.ok("edit", json!({ "view_id": p.view, "view_rev": 0, "edits": [{ "row": 0, "column": "amount", "value": "500" }] })).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let v = mcp.tool("read_sheet", args.clone()).await;
+        if numbers(&v) == [[Some(47495.0)]] {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "10 seconds after the change F7 shows {}, exact {}, waiting {:?}", v["rows"], v["exact"], stale(&mut ws, p.report, 10, 10).await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server.stop().await;
+}
