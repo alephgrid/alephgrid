@@ -574,6 +574,53 @@ for (const on of ["an ordinary sheet", "a table"]) for (const [what, act] of [
   await expect(errors(page)).toContainText("omeone else changed");
 });
 
+// Nobody saw what these cells have either.
+for (const on of ["an ordinary sheet", "a table"]) for (const [what, act] of [
+  ["Delete", (page) => page.keyboard.press("Delete")],
+  ["a paste", (page) => page.evaluate(() => {
+    const data = new DataTransfer();
+    data.setData("text/plain", "1\n2");
+    document.activeElement!.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  })],
+] as [string, (page: Page) => Promise<void>][]) test(`${what} over two cells of ${on} that are not read yet does not replace them without a word`, async ({ page }) => {
+  const { ws, line } = await start(page, "Plan"), table = on === "a table";
+  let now = async () => (await ws.call("sheet_fetch", { sheet: 0, row_start: 900, row_count: 2, column_start: 1, column_count: 1 })).rows.map((r) => r[0]?.[0] ?? null);
+  if (table) {
+    await ws.call("create_table_from_query", { name: "big", sql: "SELECT i AS id, 'theirs ' || (i + 1) AS city FROM range(1, 3001) r(i) ORDER BY i" });
+    const { view_id } = await ws.call("open_view", { spec: { table: "big", sort: [], filters: [] } });
+    now = async () => (await ws.call("fetch", { view_id, row_start: 899, row_count: 2, column_start: 1, column_count: 1 })).rows.map((r) => r[0] as string | null);
+    await tab(page, "big").click();
+    await expect(bar(page)).toHaveValue("1");
+  } else await ws.call("sheet_set", { sheet: 0, inputs: [[0, "1"], [900, "theirs 901"], [901, "theirs 902"], [2999, "last"]].map(([row, value]) => ({ row, column: 1, value })) });
+  line.hold = table ? ["sheet_table_fetch", "fetch"] : "sheet_fetch";
+  await goToCell(page, "B901");
+  await expect(selected(page)).toHaveAttribute("aria-label", /^B901(, city)?: loading$/);
+  await page.keyboard.press("Shift+ArrowDown");
+  await act(page);
+  const sent = table ? "edit" : what === "Delete" ? "sheet_set" : "sheet_paste_cells";
+  await answered(page, line, sent);
+  expect(await now()).toEqual(["theirs 901", "theirs 902"]);
+  line.release();
+  await expect(errors(page)).not.toHaveCount(0);
+});
+
+test("a value typed over a cell that was on the screen before asks nothing when nobody changed it, also away from the cell that was selected", async ({ page }) => {
+  const { ws, line } = await start(page, "Plan", "Other");
+  await ws.call("sheet_set", { sheet: 0, inputs: Array.from({ length: 40 }, (_, row) => ({ row, column: 1, value: `v${row + 1}` })) });
+  for (const [cell, value] of [["B24", "v24"], ["B2", "v2"]]) { await goToCell(page, cell); await expect(bar(page)).toHaveValue(value); }
+  await tab(page, "Other").click();
+  await expect(open(page)).toHaveText("Other");
+  line.hold = "sheet_fetch";
+  await tab(page, "Plan").click();
+  await goToCell(page, "B24");
+  await expect(selected(page)).toHaveAttribute("aria-label", "B24: loading");
+  await page.keyboard.type("5");
+  await page.keyboard.press("Enter");
+  await answered(page, line, "sheet_set");
+  await expect(errors(page)).toHaveCount(0);
+  expect((await ws.call("sheet_fetch", { sheet: 0, row_start: 23, row_count: 1, column_start: 1, column_count: 1 })).rows[0][0]![0]).toBe("5");
+});
+
 test("an entry still being saved is edited before the rows of its table are there", async ({ page }) => {
   const { line, cities } = await trips(page);
   // Late answers: neither the entry nor the rows are answered when F2 is pressed, and both are at Enter.
@@ -836,6 +883,66 @@ test("Delete row in the menu of a record deletes that one, also when somebody el
   await remove.first().press("Enter");
   await expect.poll(async () => (await now()).length).toBe(3);
   expect(await now()).toEqual(["Rent 10", "Tax 99", "Food 20"]);
+});
+
+test("Clear contents in the menu of a record empties that one, also when somebody else puts one in above while the menu is open", async ({ page }) => {
+  const { now, tax } = await costs(page);
+  await goToCell(page, "B4");
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 30");
+  await page.keyboard.press("Shift+F10");
+  const clear = await menuItem(page, /^Clear contents/);
+  await tax();
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 20");
+  await clear.first().press("Enter");
+  await expect.poll(now).toEqual(["Rent 10", "Tax 99", "Food 20", "Gas "]);
+});
+
+test("Delete table rows in the Edit menu deletes the record that was selected when the menu was opened", async ({ page }) => {
+  const { now, tax } = await costs(page);
+  await goToCell(page, "B4");
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 30");
+  await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "Edit", exact: true }).click();
+  const remove = page.getByRole("menu", { name: "Edit" }).getByRole("menuitem", { name: /^Delete table rows/ });
+  await expect(remove).toBeVisible();
+  await tax();
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 20");
+  await remove.click();
+  await expect.poll(async () => (await now()).length).toBe(3);
+  expect(await now()).toEqual(["Rent 10", "Tax 99", "Food 20"]);
+});
+
+// It acts on the row of Gas, or changes nothing and says so. Never on another row.
+for (const item of ["Delete row", "Clear contents"]) test(`${item} in the menu of a row of an ordinary sheet does not take another row when somebody else puts one in above while the menu is open`, async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  for (const [r, name] of ["Rent", "Food", "Gas"].entries()) await put(ws, 0, r, 0, name);
+  await goToCell(page, "A3");
+  await expect(selected(page)).toHaveAttribute("aria-label", "A3: Gas");
+  await page.keyboard.press("Shift+F10");
+  const act = await menuItem(page, new RegExp(`^${item}`));
+  await ws.call("sheet_insert_rows", { sheet: 0, at: 1, count: 1 });
+  await expect(selected(page)).toHaveAttribute("aria-label", "A3: Food");
+  await act.first().press("Enter");
+  await answered(page, line, item === "Delete row" ? "sheet_delete_rows" : "sheet_set");
+  const left = (await column(ws, "Calc")).filter(Boolean);
+  expect(left.slice(0, 2)).toEqual(["Rent", "Food"]);
+  if (left.includes("Gas")) await expect(errors(page)).not.toHaveCount(0);
+});
+
+test("Delete column in the menu of a column does not take another column when somebody else puts one in to the left while the menu is open", async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  for (const [c, name] of ["Rent", "Food", "Gas"].entries()) await put(ws, 0, 0, c, name);
+  await goToCell(page, "C1");
+  await expect(selected(page)).toHaveAttribute("aria-label", "C1: Gas");
+  await page.locator(".grid-scroller").click({ button: "right", position: { x: 300, y: 12 } });
+  await expect(selected(page).first()).toHaveAttribute("aria-label", "C1: Gas");
+  const remove = await menuItem(page, /^Delete column/);
+  await ws.call("sheet_insert_columns", { sheet: 0, at: 1, count: 1 });
+  await expect(selected(page).first()).toHaveAttribute("aria-label", "C1: Food");
+  await remove.first().press("Enter");
+  await answered(page, line, "sheet_delete_columns");
+  const left = (await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 1, column_count: 6 })).rows[0].map((x) => x?.[0]).filter(Boolean);
+  expect(left.slice(0, 2)).toEqual(["Rent", "Food"]);
+  if (left.includes("Gas")) await expect(errors(page)).not.toHaveCount(0);
 });
 
 for (const [what, press, after] of [
