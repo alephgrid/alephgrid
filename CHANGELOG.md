@@ -16,6 +16,15 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   wrong number again. A change made there can also cost a formula over a Table on a hidden sheet the address of
   a cell it reads. Back in this version it shows `#REF!`, and you have to enter that address again.
 
+### What behaves differently
+
+- **The terminal is quieter on your own computer.** It no longer prints lines such as `allocation ready` for
+  every workbook. Warnings stay. To see all lines again, set `RUST_LOG=alephgrid=info`. Nothing changes on a
+  server with accounts.
+- **`docker-compose.yml` in the repository now opens port 7878 to the same computer only.** Before, every
+  computer on the network could reach it, without HTTPS. If yours is used from other computers, put HTTPS in
+  front of it, as [deploy/team](deploy/team/compose.yaml) does.
+
 ### Security
 
 - **Release files and the Docker image are signed.** With one `cosign` command you can check that this

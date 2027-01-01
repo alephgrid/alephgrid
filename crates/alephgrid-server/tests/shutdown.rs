@@ -2,11 +2,13 @@
 //! and exits 0. Acknowledged changes survive; unacknowledged ones are complete or absent;
 //! an import cut short leaves no table. A second signal exits at once. This is process
 //! termination only (the OS keeps its page cache); it says nothing about power loss.
+//! Also here, because these tests read what the program prints: which log lines a person sees.
 
 mod common;
 
 use std::process::{Child, Command, Stdio};
 use std::io::{BufRead, BufReader};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -18,6 +20,8 @@ struct Proc {
     /// One keep-alive client for every request of the test (a fresh client per request
     /// leaves a socket in TIME_WAIT each time, and a full run exhausts local ports).
     http: reqwest::Client,
+    /// What the program printed so far.
+    printed: Arc<Mutex<String>>,
 }
 
 /// Teardown always ends the server, even when the test failed half way.
@@ -29,6 +33,10 @@ impl Drop for Proc {
 }
 
 async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
+    spawn_logging(data_dir, extra, None).await
+}
+
+async fn spawn_logging(data_dir: &std::path::Path, extra: &[&str], rust_log: Option<&str>) -> Proc {
     // These tests are about shutdown, not sign-in: every client on this machine may change data.
     let mut args = vec!["--data-dir", data_dir.to_str().unwrap(), "--threads", "2", "--unsafe-trust-loopback"];
     // Let the child reserve its own port. Releasing a probe listener first races
@@ -39,12 +47,17 @@ async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
     // A process group of its own, so that `signal` reaches the server and not this test.
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x200);
+    cmd.env_remove("RUST_LOG");
+    cmd.envs(rust_log.map(|levels| ("RUST_LOG", levels)));
     let mut child = cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let printed = Arc::new(Mutex::new(String::new()));
+    let keep = printed.clone();
     std::thread::spawn(move || {
         let mut tx = Some(tx);
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            keep.lock().unwrap().push_str(&format!("{line}\n"));
             if let Some(url) = line.split("Alephgrid is running → http://").nth(1) {
                 if let Ok(addr) = url.split('/').next().unwrap_or("").parse::<std::net::SocketAddr>() {
                     if let Some(tx) = tx.take() { let _ = tx.send(addr); }
@@ -60,7 +73,7 @@ async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
             panic!("server did not report its bound address: {other:?}");
         }
     };
-    Proc { child, addr, http: reqwest::Client::new() }
+    Proc { child, addr, http: reqwest::Client::new(), printed }
 }
 
 impl Proc {
@@ -311,5 +324,50 @@ async fn local_mode_follows_the_zone_set_in_windows() {
         tzutil(&["/s", zone]);
         let got = clock_of(&[]).await;
         assert!((got - hours).abs() < 0.05, "{zone}: {got} hours from UTC");
+    }
+}
+
+/// The information lines of the server's own parts, as printed.
+fn server_lines(printed: &str) -> Vec<&str> {
+    printed.lines().filter(|l| l.contains("INFO") && l.contains("alephgrid_server::")).collect()
+}
+
+/// Waits until the program printed this.
+async fn until_printed(p: &Proc, text: &str) -> String {
+    for _ in 0..500 {
+        let printed = p.printed.lock().unwrap().clone();
+        if printed.contains(text) {
+            return printed;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{text:?} was not printed: {}", p.printed.lock().unwrap());
+}
+
+/// "allocation ready" and its like tell a person at their own computer nothing. They stay in the
+/// diagnostics bundle, where somebody who helps that person finds them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_at_their_own_computer_sees_no_server_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = spawn(dir.path(), &[]).await;
+    create(&p, "mine").await;
+    let bundle = p.http.get(format!("http://{}/api/admin/diagnostics", p.addr)).send().await.unwrap().text().await.unwrap();
+    assert!(bundle.contains("allocation ready"), "the bundle keeps the line: {bundle}");
+    p.signal("-TERM");
+    let printed = until_printed(&p, "stopped cleanly").await;
+    assert_eq!(server_lines(&printed), Vec::<&str>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_for_others_a_log_collector_and_rust_log_get_every_line() {
+    for (how, extra, rust_log) in [
+        ("accounts", &["--auth", "accounts"][..], None),
+        ("json", &["--log-format", "json"][..], None),
+        ("RUST_LOG", &[][..], Some("alephgrid=info")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = spawn_logging(dir.path(), extra, rust_log).await;
+        let printed = until_printed(&p, "of disk in reserve").await;
+        assert!(!server_lines(&printed).is_empty(), "{how}: {printed}");
     }
 }

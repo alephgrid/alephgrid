@@ -57,7 +57,7 @@ Files can be CSV, TSV, Parquet, JSON, JSONL or XLSX. They are imported into one 
 | `--features LIST` | none | More groups of screens to show, with commas between: `review`, `governance`, `warehouses`, `teams` or `all`. This only shows and hides; rights are checked either way |
 | `--disable-sql` | off | Refuse everything that runs SQL a person wrote: the SQL console, saved queries, tables from queries, SQL columns and SQL functions. Formulas, analysis and Python functions still work |
 | `--web-dir DIR` | built in | Serve the web client from this folder |
-| `--log-format text\|json` | `text` | `json` writes one object per line, for log collectors. `RUST_LOG` sets the levels |
+| `--log-format text\|json` | `text` | `json` writes one object per line, for log collectors. `RUST_LOG` sets the levels. On your own computer the text shows warnings and few other lines ([more](OPERATIONS.md#logs)) |
 | `--metrics-token TOKEN` | none | At least 16 characters. Lets a scraper read `GET /metrics`. Without it, only instance administrators can |
 
 ### Sign-in

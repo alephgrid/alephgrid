@@ -53,6 +53,10 @@ JSON object per line for a log collector; the default `text` is for people. Leve
 `RUST_LOG` (default `alephgrid=info,tower_http=warn`; `tower_http=debug` adds one line per
 request with its status and latency).
 
+- On a person's own computer (`--auth local`, reached from that computer only) the text log leaves out
+  most information lines, such as `allocation ready`. Warnings stay, and so do files opened at the
+  start, backups and updates of stored files. The diagnostics bundle keeps every line. To see them in the
+  terminal, set `RUST_LOG=alephgrid=info`.
 - Every response carries an `x-request-id` header. A proxy's own id is kept when it is short
   and plain (letters, digits, `-`, `_`, `.`, at most 64); otherwise the server makes one.
 - Lines written while handling a request carry a `request` span with `request_id`, `method`
@@ -387,7 +391,7 @@ Ready-made Compose files:
 | --- | --- |
 | [deploy/localhost/compose.yaml](../deploy/localhost/compose.yaml) | one person: no sign-in, published on `127.0.0.1:7878` only, other host names refused, a daily backup into a volume |
 | [deploy/team/compose.yaml](../deploy/team/compose.yaml) | a team: accounts, HTTPS through Caddy with `ALEPHGRID_PUBLIC_URL`, health checks on `/readyz`, memory and CPU limits, settings from `.env` ([.env.example](../deploy/team/.env.example)), backups every 6 hours into a backups volume |
-| [docker-compose.yml](../docker-compose.yml) | building the image from a checkout, with backups every 6 hours |
+| [docker-compose.yml](../docker-compose.yml) | building the image from a checkout: accounts, published on `127.0.0.1:7878` only, backups every 6 hours |
 
 Both images set `HEALTHCHECK` to `alephgrid health`. In the team setup Caddy starts once
 Alephgrid is healthy; JSON logs go to `docker compose logs alephgrid`. The server's DuckDB

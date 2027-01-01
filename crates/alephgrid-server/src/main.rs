@@ -646,9 +646,18 @@ enum LogFormat {
     Json,
 }
 
+/// One person at this computer, and nobody reaches the server from elsewhere.
+fn person_here(cli: &Cli) -> bool {
+    cli.auth == AuthMode::Local && on_loopback(cli) && cli.public_url.is_none() && cli.cluster_node.is_none()
+}
+
+fn on_loopback(cli: &Cli) -> bool {
+    matches!(cli.host.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
 /// Logs go to standard output (alephgrid_server::diagnostics::init_logging).
 fn init_logging(format: LogFormat) {
-    alephgrid_server::diagnostics::init_logging(format == LogFormat::Json);
+    alephgrid_server::diagnostics::init_logging(format == LogFormat::Json, false);
 }
 
 #[tokio::main]
@@ -706,7 +715,7 @@ async fn main() -> Result<()> {
         _ => {}
     }
     let cli = Cli::parse();
-    init_logging(cli.log_format);
+    alephgrid_server::diagnostics::init_logging(cli.log_format == LogFormat::Json, person_here(&cli));
     let master_key = master_key_source(&cli)?;
 
     if let Some(dest) = &cli.backup_to {
@@ -886,7 +895,7 @@ async fn main() -> Result<()> {
 
 /// The server's configuration from its flags and environment, checked.
 fn build_config(cli: &Cli) -> Result<Config> {
-    let loopback = matches!(cli.host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    let loopback = on_loopback(cli);
     if !loopback && cli.auth == AuthMode::Local {
         if !cli.unsafe_no_auth {
             anyhow::bail!(
@@ -986,8 +995,7 @@ fn build_config(cli: &Cli) -> Result<Config> {
     // trusted, a connection could reach what its maker cannot, so the operator decides.
     let own_computer = cli.auth == AuthMode::Local && loopback && !cli.unsafe_trust_loopback && public_url.is_none() && cli.cluster_node.is_none();
     alephgrid_server::governance::lake::ALLOW_OWN_POSTGRES.store(own_computer, std::sync::atomic::Ordering::Relaxed);
-    let person_here = cli.auth == AuthMode::Local && loopback && public_url.is_none() && cli.cluster_node.is_none();
-    set_time_zone(cli.time_zone.as_deref(), person_here)?;
+    set_time_zone(cli.time_zone.as_deref(), person_here(cli))?;
     {
         use alephgrid_server::governance::outbound::{OAuthClient, SaasOAuth};
         let client = |id: &Option<String>, secret: &Option<String>| match (id, secret) {
