@@ -1130,6 +1130,9 @@ jobs:
             cat dist/*.sha256 > dist/SHA256SUMS
             cmp dist/SHA256SUMS signatures/SHA256SUMS
             (cd dist && sha256sum --strict -c SHA256SUMS)
+            # Everything in dist/ is published, so a file that no checksum covers stops the release.
+            diff <(cd dist && find . -mindepth 1 ! -name '*.sha256' ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort) \
+                 <(awk '{print $2}' dist/SHA256SUMS | LC_ALL=C sort) || { echo "dist/ and SHA256SUMS name different files" >&2; exit 1; }
             for f in dist/SHA256SUMS dist/*.tar.gz dist/*.zip; do
               s="signatures/$(basename "$f").sigstore.json"
               [ -s "$s" ] || { echo "$f has no signature: not making a draft" >&2; exit 1; }
@@ -1144,7 +1147,12 @@ jobs:
     executor: node
     steps:
       - checkout
-      - run: tools/release/github.sh publish "<< pipeline.parameters.release_version >>"
+      # For signatures/, the list that the draft is compared with.
+      - attach_workspace:
+          at: .
+      - run:
+          name: Publish the draft, if it still holds exactly the signed files
+          command: tools/release/github.sh publish "<< pipeline.parameters.release_version >>" signatures
 
   release-docker:
     executor: vm
@@ -1162,6 +1170,7 @@ jobs:
             # (docs/CI.md, "Release safety").
             docker run --privileged --rm tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
             docker buildx create --use --name release --driver-opt image=moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+            (cd dist && sha256sum --strict -c ../signatures/SHA256SUMS)   # the signed files, nothing else
             # The build context (Dockerfile.release): each architecture's tested binary, taken from
             # its release archive, and the notices.
             ctx=dist/docker
@@ -1224,6 +1233,7 @@ jobs:
           no_output_timeout: 20m
           command: |
             v="<< pipeline.parameters.release_version >>"
+            (cd dist && sha256sum --strict -c ../signatures/SHA256SUMS)   # the signed files, nothing else
             node tools/release/npm.mjs "$v" dist npm-out
             # Never print a token here, or a part of one.
             oidc_token() {
@@ -1293,6 +1303,7 @@ jobs:
           command: |
             v="<< pipeline.parameters.release_version >>"
             export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)   # same commit, same wheel bytes
+            (cd dist && sha256sum --strict -c ../signatures/SHA256SUMS)   # the signed files, nothing else
             python3 tools/release/pypi.py "$v" dist pypi-out
             # twine and all it depends on, by hash; update in its own pull request (docs/CI.md, "Release safety").
             python3 -m pip install -q --require-hashes --only-binary :all: -r tools/release/pypi-requirements.txt
@@ -1359,6 +1370,20 @@ jobs:
             docker buildx create --use --name check --driver-opt network=host --driver-opt image=moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
             printf 'FROM scratch\nCOPY not-a-release.txt /\n' > throwaway/Dockerfile
             tools/release/image.sh localhost:5000/not-a-release throwaway/Dockerfile throwaway check latest -- --label check=1
+      - run:
+          name: When a tag gets another digest, the tags after it are not set
+          command: |
+            # A docker that reports another digest for every tag, and is the real one otherwise.
+            mkdir other-digest
+            printf '%s\n' '#!/bin/bash' "if [[ \"\$*\" == *'imagetools inspect'* ]]; then echo sha256:another; else exec $(command -v docker) \"\$@\"; fi" > other-digest/docker
+            chmod +x other-digest/docker
+            if PATH="$PWD/other-digest:$PATH" tools/release/image.sh localhost:5000/not-a-release throwaway/Dockerfile throwaway first second 2> refused.txt; then
+              echo "another digest was accepted" >&2; exit 1
+            fi
+            cat refused.txt
+            grep -q 'not-a-release:first is sha256:another, not the signed' refused.txt
+            curl -fsS http://localhost:5000/v2/not-a-release/tags/list | tee tags.json
+            jq -e '.tags | contains(["first"]) and (index("second") == null)' tags.json
       - run:
           name: Do the documents name this signer?
           command: |

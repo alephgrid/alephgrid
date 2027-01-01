@@ -66,10 +66,12 @@ mode=${1:-}
 case "$mode" in
   identity)
     filled_in || fail "the issuer and the identity in tools/release/sign.sh are not filled in (docs/RELEASING.md, \"Signatures\")"
+    signer="--certificate-identity $identity --certificate-oidc-issuer $issuer "
     for d in $documents; do
-      for value in "$issuer" "$identity"; do
-        grep -qF -- "$value" "$d" || fail "$d does not name $value, which tools/release/sign.sh signs as"
-      done
+      commands=$(grep -F 'cosign verify' "$d") || fail "$d has no command to verify a signature"
+      while IFS= read -r line; do
+        [[ $line == *"$signer"* ]] || fail "this command in $d does not name the signer of tools/release/sign.sh: $line"
+      done <<<"$commands"
     done
     echo "the signer is filled in, and the documents name the same one"
     ;;

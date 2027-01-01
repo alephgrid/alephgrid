@@ -57,9 +57,24 @@ npm packages and PyPI wheels are not signed.
 
 **What stops a release.** `release-sign` runs after every test and check, and the draft waits for it.
 Each signature is verified as soon as it is made, with the values that people use. If anything fails,
-there is no draft. The job hands on only the signatures. `release-draft` compares the checksums again
-and stops if a file is not the one that was signed. `release-docker` pushes the image without a tag,
-signs it, and only then sets the tags. If signing fails there, `latest` stays where it was.
+there is no draft. The job hands on only the signatures. `release-draft` compares the checksums again. It
+stops if a file is not the one that was signed, or if there is a file that no checksum covers.
+
+After the approval, `release-publish-github` fetches every file of the draft and compares it with the
+signed list of the same run, because people with write access can edit a draft. It stops on any
+difference and on any extra file. It does not compare the notes. If it stops, the other channels still go
+on, with the files of the build. Find out who changed the draft, put the signed files back, and re-run the
+job. The image, npm and PyPI jobs compare the
+archives with the signed list before they use them. `release-docker` pushes the image without a tag,
+signs it, and only then sets the tags, one at a time and `latest` last. If signing fails there, `latest`
+stays where it was.
+
+**What a signature does not show.** The identity names the project on CircleCI, not a release. Anyone who
+may start a build of this project, and any code that runs in one, can sign with it. The certificate also
+names the branch or tag, and says `ssh-rerun` for a job that was re-run with SSH. That finds a signature
+made from a branch in the ordinary way. It does not stop a person with access who wants to deceive: a job
+of a tag can be re-run, and CircleCI can take the configuration from another place than the code. cosign
+has no option to check these two fields. So [who can start builds](#once-who-can-release) matters.
 
 ### Who signs
 
@@ -77,7 +92,8 @@ The values change if the project is set up again on CircleCI. Then:
 3. Put the three ids into the three files, and run it again. The last step must say that the
    documents name the same signer.
 
-Keep the old values in OPERATIONS.md for the older releases. Run `sign-check` also after an update of
+Name the old values in OPERATIONS.md for the older releases, but as values, not as a command:
+`release-check` wants the present signer in every `cosign verify` command there. Run `sign-check` also after an update of
 cosign.
 
 ### When Sigstore is down
@@ -267,14 +283,19 @@ file cannot protect the tokens. These settings do, and only the owner can make t
 3. **GitHub → Settings → Rules → Rulesets → New tag ruleset**, target `refs/tags/v*`: restrict
    creations, updates and deletions, with only the maintainers in the bypass list.
 4. **GitHub → Settings → Rules → a branch ruleset on `main`:** require a pull request with a
-   review, and no force pushes. Require a code owner's review for `.circleci/`,
-   `.config/`, `tools/release/`, `tools/ci.sh`, `tools/test_gate.py`, `tools/test_shares.py` and
-   `tools/e2e_shares.py`.
+   review, and no force pushes. A code owner's review cannot be required yet: that needs a file
+   `.github/CODEOWNERS`, and the repository has none. Until then, look closely at every change to
+   `.circleci/`, `.config/`, `tools/release/`, `tools/ci.sh`, `tools/test_gate.py`,
+   `tools/test_shares.py` and `tools/e2e_shares.py`.
 5. **CircleCI → Project settings → Advanced:** *Pass secrets to builds from forked pull requests*
-   off.
+   off. This also keeps identity tokens from forks. With it on, a fork could change the configuration
+   and sign as this project.
 6. **Who can start pipelines:** everyone with write access to the GitHub repository, and every
    holder of a CircleCI token of such a person or of the project. Keep both lists to people who
-   need them, and delete project API tokens nobody uses.
+   need them, and delete project API tokens nobody uses. **All of them can also sign as this project.**
+   `release-sign` has no context, so that the publishing tokens stay away from the signing tool, and a
+   job needs none to get an identity token. So the restrictions of the `release` context (1 and 2) do
+   not limit who can sign.
 
 Check it once: start a pipeline on a branch as somebody outside the group, with a job that names
 the `release` context. The workflow must end as "Unauthorized". Check again when a maintainer leaves.
@@ -323,8 +344,12 @@ mistakes; it is read from the tag, so it does not replace the settings.
    * creates a **draft** GitHub release with the archives, the SBOMs, `SHA256SUMS` and the signatures
      (drafts are visible only to maintainers);
    * stops at **`approve-publish`**.
-5. Check the draft on GitHub → Releases: notes, files, sizes. Download one archive and run it.
-6. In CircleCI, approve `approve-publish`. Then, in parallel: the release is published, the
+5. Check the draft on GitHub → Releases: notes, files, sizes. Download one archive, `SHA256SUMS` and
+   their `.sigstore.json` files, and type the `cosign verify-blob` commands from
+   [OPERATIONS.md](OPERATIONS.md#check-who-built-a-download). Read the tag in the certificate, as it says
+   there. Run the archive's program.
+6. In CircleCI, approve `approve-publish`. Then, in parallel: the release is published, if the
+   draft still holds exactly the signed files; the
    image `ghcr.io/alephgrid/alephgrid:X.Y.Z` and `:latest` is pushed for amd64 and arm64 and signed (a
    [pre-release](#pre-releases) leaves `:latest` alone), the npm packages are published (see
    [npm: trusted publishing](#npm-trusted-publishing); the platform packages first, Windows before
@@ -334,8 +359,8 @@ mistakes; it is read from the tag, so it does not replace the settings.
    wheel already there with the same bytes is skipped; any other file under that name stops the
    job). PyPI versions follow PEP 440: `X.Y.Z` stays `X.Y.Z`, `X.Y.Z-rc.N` becomes `X.Y.ZrcN`.
 7. Check: `npx alephgrid@X.Y.Z --version`, `uvx alephgrid@X.Y.Z --version`,
-   `docker run --rm ghcr.io/alephgrid/alephgrid:X.Y.Z --version`, and the `cosign` commands from
-   [OPERATIONS.md](OPERATIONS.md#check-who-built-a-download). On Windows, also the
+   `docker run --rm ghcr.io/alephgrid/alephgrid:X.Y.Z --version`, and the `cosign verify` command for the
+   image from [OPERATIONS.md](OPERATIONS.md#check-who-built-a-download). On Windows, also the
    `tools/install.ps1` line from [OPERATIONS.md](OPERATIONS.md#windows).
 
 If a build fails before approval, fix it on `main`, move the tag only if nothing was published

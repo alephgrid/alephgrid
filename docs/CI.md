@@ -16,7 +16,7 @@ tier) refuses unlisted skips, forgiving test commands, retries, and options that
 | **release** | `run_release = true`, `release_version`, on a tag (`tools/ci.sh release vX.Y.Z`) | every nightly job on the tagged commit, then binaries, SBOMs and the artifact check (`tools/release/verify.sh`); the draft release waits for all of them, then (after approval) GitHub release, Docker image, npm and PyPI; see [RELEASING.md](RELEASING.md) |
 | **windows** | `run_windows = true` (`tools/ci.sh windows`) | the native Windows port alone, on a Windows VM: client type check and bundle, build, smoke test (`tools/windows_smoke.py`), every Rust suite (`tools/windows_tests.sh`), on three machines: two share the library tests, the third has the smoke test and the server's suites; the job stops at the first failing stage and after about an hour |
 | **windows-release** | `run_windows_release = true` (`tools/ci.sh windows-release`) | the Windows part of a release, on a branch: release build with the C++ runtime linked in, smoke tests, zip, SBOM, artifact check, then the npm package, the wheel and `tools/install.ps1` installed from the built files on another machine (`tools/release/windows_install.sh`); the job `release-windows` keeps the zip as an artifact. Beside it, the Windows tests in the form of a release: `windows-build` builds the program without a cache, `windows-compile` the tests, then `windows` runs them. Publishes nothing |
-| **sign-check** | `run_sign_check = true` (`tools/ci.sh sign-check`) | signs a throwaway file, and an image in a registry inside the job, with the scripts of a release; verifies both, checks that a changed file is refused, and prints who the certificate names ([RELEASING.md](RELEASING.md#signatures)). Publishes nothing, but Sigstore's public log keeps its entries |
+| **sign-check** | `run_sign_check = true` (`tools/ci.sh sign-check`) | signs a throwaway file, and an image in a registry inside the job, with the scripts of a release; verifies both, checks that a changed file is refused and that a tag is not set after a digest changed, and prints who the certificate names ([RELEASING.md](RELEASING.md#signatures)). Publishes nothing, but Sigstore's public log keeps its entries |
 | **tap-check** | `run_tap_check = true` (`tools/ci.sh tap-check`) | installs the public Homebrew formula on a Mac, runs its test, checks the version, and shows what `brew audit --strict` finds ([RELEASING.md](RELEASING.md#homebrew)). Publishes nothing |
 
 The nightly long runs are three jobs side by side, each well inside the job time limit:
@@ -301,7 +301,7 @@ tier:
 | windows-release | yes (25 Dec) | yes, on 25 December 2026 (pipeline 172, without a cache), and on 30 December 2026 with the scoped npm name. The Windows tests in the form of a release ran twice that day. The first run passed (pipeline 437). In the second, one job that built the program and the tests ran out of time (pipeline 441), so it is now two jobs. They passed without a cache on 31 December 2026 (pipeline 452): `windows-build` 32.8 minutes, `windows-compile` 18.6, the tests on three machines 31.5, and the three machines compiled nothing again |
 | sign-check | yes (31 Dec) | yes, on the branch that added it: the file and the image were signed and verified, and the documents name the same signer. A release has not signed anything yet |
 | tap-check | yes (31 Dec) | yes, on the same branch, with the formula of 0.6.0: installed, tested, no audit findings |
-| release | yes (test jobs and artifact check added 7 Nov) | never (needs the `release` context and a tag) |
+| release | yes (test jobs and artifact check added 7 Nov) | yes: `v0.7.0-rc.1` (pipeline 538) and `v0.7.0` (pipeline 554), both before the signing jobs were added |
 
 Run locally on 7 Nov: the test gate, `tools/mutants.py` (9 killed, 1 known survivor), the fuzz targets (64 cases each; then up to 5,000 cases
 or 2 minutes each), `tools/release/verify.sh` against packaged stand-in archives (and its
@@ -378,7 +378,7 @@ Once, by the owner (not visible in the repository; step by step in
 * CircleCI → Organization settings → Contexts → `release` → restrict it to a security group
   holding only the maintainers.
 * CircleCI → Project settings → Advanced: *Pass secrets to builds from forked pull requests*
-  off.
+  off. This also keeps identity tokens, and so signatures, from forks.
 * GitHub → Settings → Rules: a tag ruleset on `refs/tags/v*` so only maintainers can create,
   move or delete release tags.
 * Prefer a token that can only push packages (`write:packages`) for the image, and a

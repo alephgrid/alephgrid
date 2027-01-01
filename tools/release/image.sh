@@ -26,11 +26,11 @@ echo "pushed $name@$digest, without a tag yet"
 
 "$(dirname "$0")/sign.sh" image "$name@$digest"
 
-# From one image index this makes an exact copy, so the digest, and with it the signature, stays.
-create=()
-for t in "${tags[@]}"; do create+=(-t "$name:$t"); done
-docker buildx imagetools create "${create[@]}" "$name@$digest"
+# From one image index this makes an exact copy, so the digest, and with it the signature, stays. One
+# tag at a time, in the order given: if a digest does change, the tags after it are not touched. So
+# name the version first and "latest" last.
 for t in "${tags[@]}"; do
+  docker buildx imagetools create -t "$name:$t" "$name@$digest"
   got=$(docker buildx imagetools inspect "$name:$t" --format '{{.Manifest.Digest}}')
   [ "$got" = "$digest" ] || { echo "$name:$t is $got, not the signed $digest" >&2; exit 1; }
   echo "$name:$t is the signed $digest"

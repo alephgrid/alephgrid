@@ -331,8 +331,7 @@ cosign verify-blob --bundle alephgrid-X.Y.Z-TARGET.tar.gz.sigstore.json --certif
 
 It must print `Verified OK`. For Windows the file is `alephgrid-X.Y.Z-x86_64-pc-windows-msvc.zip`.
 
-Every other file is covered by the signed list of checksums. That includes the SBOMs. Check the list,
-then the files that you have:
+Every archive and SBOM is in the signed list of checksums. Check the list, then the files that you have:
 
 ```sh
 cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/c4504935-cf49-492d-b833-4af3ee0f2dde/pipeline-definitions/266aeef3-3829-5fe0-adeb-65a667c49bf3 --certificate-oidc-issuer https://oidc.circleci.com/org/88c3dc48-7d14-428d-9f5d-0e4a1c7c2a39 SHA256SUMS
@@ -345,13 +344,18 @@ The Docker image:
 cosign verify --certificate-identity https://circleci.com/api/v2/projects/c4504935-cf49-492d-b833-4af3ee0f2dde/pipeline-definitions/266aeef3-3829-5fe0-adeb-65a667c49bf3 --certificate-oidc-issuer https://oidc.circleci.com/org/88c3dc48-7d14-428d-9f5d-0e4a1c7c2a39 ghcr.io/alephgrid/alephgrid:X.Y.Z
 ```
 
-**What it does not show.** The two long values name the project on CircleCI, not a release. A person
-who may push to the repository could sign something else from a branch. To rule that out, read the tag
-in the certificate. It must be `refs/tags/vX.Y.Z`:
+**What it does not show.** The two long values name the project on CircleCI, not a release. Anyone who
+may start a build of this project, and any code that runs in one, can get a signature with the same
+values. You can read more in the certificate. For a release, the line after `.1.14` must end in
+`refs/tags/vX.Y.Z`, and the line after `.1.11` must end in `""`, not in `ssh-rerun`:
 
 ```sh
-jq -r .verificationMaterial.certificate.rawBytes SHA256SUMS.sigstore.json | base64 -d | openssl x509 -inform DER -noout -text | grep -A1 57264.1.14:
+jq -r .verificationMaterial.certificate.rawBytes SHA256SUMS.sigstore.json | base64 -d | openssl x509 -inform DER -noout -text | grep -E -A1 '57264\.1\.(11|14):'
 ```
+
+Do this after `cosign` printed `Verified OK` for the same file. It finds a signature made from a branch in
+the ordinary way. It does not stop a person who has access to our builds and wants to deceive you. For
+the Docker image we have no such command yet.
 
 The npm packages and the PyPI wheels have no such signature.
 

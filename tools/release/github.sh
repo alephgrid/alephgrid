@@ -3,7 +3,10 @@
 #
 #   tools/release/github.sh draft VERSION DIST   create (or replace) the draft release vVERSION
 #                                                with every file in DIST; drafts are private
-#   tools/release/github.sh publish VERSION      make the draft public (after approval)
+#   tools/release/github.sh publish VERSION SIGNATURES
+#                                                make the draft public (after approval), if it still
+#                                                holds exactly the signed files. SIGNATURES is the
+#                                                folder that the job release-sign handed on
 #
 # The notes are CHANGELOG.md's "## VERSION" section.
 # A version with a hyphen (X.Y.Z-rc.N) is marked as a pre-release and never made the latest one.
@@ -15,6 +18,34 @@ api=https://api.github.com/repos/$repo
 gh() { curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "$@"; }
 
 mode=$1 version=$2 tag="v$2"
+# A draft can be edited by everyone with write access to the repository. So before it is public, every
+# file is fetched and compared with the signed list of this run, never with the list in the draft.
+check_files() { # release id, folder with SHA256SUMS and the *.sigstore.json
+  local id=$1 signed=$2 work assets f
+  [ -s "$signed/SHA256SUMS" ] || { echo "no signed list at $signed/SHA256SUMS: not publishing" >&2; exit 1; }
+  work=$(mktemp -d); mkdir "$work/files"
+  awk '{ print $2; print $2 ".sha256" } END { print "SHA256SUMS" }' "$signed/SHA256SUMS" > "$work/expected"
+  for f in "$signed"/*.sigstore.json; do basename "$f"; done >> "$work/expected"
+  assets=$(gh "$api/releases/$id/assets?per_page=100")
+  # The names first: only names we expect become files here.
+  diff <(LC_ALL=C sort "$work/expected") <(jq -r '.[].name' <<<"$assets" | LC_ALL=C sort) ||
+    { echo "the release on GitHub (>) does not hold the files that were signed (<): not publishing" >&2; exit 1; }
+  while read -r id f; do
+    curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/octet-stream" \
+      -H "X-GitHub-Api-Version: 2022-11-28" -o "$work/files/$f" "$api/releases/assets/$id"
+  done < <(jq -r '.[] | "\(.id) \(.name)"' <<<"$assets")
+  (cd "$work/files" && sha256sum --strict -c -) < "$signed/SHA256SUMS" || { echo "a file on GitHub is not the signed one: not publishing" >&2; exit 1; }
+  for f in "$signed/SHA256SUMS" "$signed"/*.sigstore.json; do
+    cmp "$f" "$work/files/$(basename "$f")" || { echo "$(basename "$f") on GitHub is not the one of this run: not publishing" >&2; exit 1; }
+  done
+  # The install scripts read these.
+  while read -r _ f; do
+    awk -v f="$f" '$2 == f' "$signed/SHA256SUMS" | cmp - "$work/files/$f.sha256" || { echo "$f.sha256 on GitHub is not the signed checksum: not publishing" >&2; exit 1; }
+  done < "$signed/SHA256SUMS"
+  rm -rf "$work"
+  echo "the release on GitHub holds exactly the signed files"
+}
+
 release_id() { gh "$api/releases?per_page=100" | jq -r --arg t "$tag" '[.[] | select(.tag_name == $t)][0].id // empty'; }
 
 case "$mode" in
@@ -39,8 +70,10 @@ case "$mode" in
     echo "draft release $tag ready: https://github.com/$repo/releases (drafts are visible only to maintainers)"
     ;;
   publish)
+    signatures=${3:?usage: tools/release/github.sh publish VERSION SIGNATURES}
     id=$(release_id)
     [ -n "$id" ] || { echo "no release $tag" >&2; exit 1; }
+    check_files "$id" "$signatures"
     change='{"draft": false, "make_latest": "true"}'
     case "$version" in *-*)
       change='{"draft": false, "prerelease": true, "make_latest": "false"}'
@@ -49,7 +82,7 @@ case "$mode" in
     gh -X PATCH "$api/releases/$id" -d "$change" | jq -r '"published " + .html_url'
     ;;
   *)
-    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
