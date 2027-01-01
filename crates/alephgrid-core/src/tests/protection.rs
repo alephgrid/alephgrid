@@ -232,3 +232,18 @@ fn asking_for_hidden_formulas_does_not_wait_for_itself() {
     });
     assert_eq!(wait.recv_timeout(std::time::Duration::from_secs(60)).expect("it hangs or failed"), (false, true));
 }
+
+/// It stays so when the locked sheet is hidden as well.
+#[test]
+fn a_hidden_sheet_still_hides_its_formulas() {
+    let mut t = sheet();
+    t.wb.with_sheets(|s| s.create("Other")).unwrap();
+    let hides = |wb: &Workbook| (wb.has_hidden_formulas().unwrap(), wb.reader().unwrap().has_hidden_formulas());
+    assert_eq!(hides(&t.wb), (false, false));
+    t.wb.set_sheet_locks(0, locks(json!({ "sheet": true, "hidden": [one(1, 0)] }))).unwrap();
+    assert_eq!(hides(&t.wb), (true, true));
+    t.wb.with_sheets(|s| s.hide_sheet(0)).unwrap();
+    assert_eq!(hides(&t.wb), (true, true), "the sheet is hidden");
+    t.wb.with_sheets(|s| s.unhide_sheet("S")).unwrap();
+    assert_eq!(hides(&t.wb), (true, true), "the sheet is shown again");
+}

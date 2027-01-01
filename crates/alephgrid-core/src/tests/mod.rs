@@ -176,3 +176,7 @@ mod hiddenundo;
 mod sheetcomesback;
 
 mod keptformulas;
+
+mod undo070;
+
+mod renamedback;

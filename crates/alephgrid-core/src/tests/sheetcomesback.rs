@@ -71,7 +71,7 @@ pub(super) fn sound(places: Places) -> Places {
     places
 }
 
-fn index_of(wb: &Workbook, name: &str) -> u32 {
+pub(super) fn index_of(wb: &Workbook, name: &str) -> u32 {
     let list = wb.sheets().list();
     list.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("the sheet {name} is not there")).index
 }
@@ -529,10 +529,12 @@ fn what_changed_between_undo_and_redo_is_not_forgotten() {
 
 /// Another sheet has the name of the deleted one by now. Undo says so and what to do, and once the name is free the
 /// sheet comes back. Its formulas read its own cells then, and the other sheet stays as it is. (What reads the
-/// sheet from elsewhere may have gone over to the other one, as it goes by the name.)
+/// sheet from elsewhere goes with the other one when that is renamed by hand, as the words say. When the step that gave
+/// it the name is undone, all is as it was: `renamedback.rs`.)
 #[test]
 fn a_deleted_sheet_whose_name_is_taken_comes_back_once_the_name_is_free() {
-    const WORDS: &str = "“delete sheet” cannot be undone: there is a new sheet called “Calc”. Rename it, and try again.";
+    const TAKEN: &str = "“delete sheet” cannot be undone: there is a new sheet called “Calc”.";
+    const BY_HAND: &str = "If you rename the sheet by hand instead, formulas that read “Calc” now go on reading it.";
     const RENAME: Change = Change("sheet_rename", |wb| {
         let index = index_of(wb, "Calc");
         wb.with_sheets(|s| s.rename(index, "Plan"))
@@ -541,15 +543,17 @@ fn a_deleted_sheet_whose_name_is_taken_comes_back_once_the_name_is_free() {
         ("a new sheet", Change("sheet_create", |wb| {
             let new = wb.with_sheets(|s| s.create("Calc"))?;
             put(wb, new.index, &[("C1", "r2"), ("C2", "40"), ("C3", "50"), ("A1", "=COUNTIFS(sales[region],C1)+SUM(sales[amount],C2:C3)")])
-        }), RENAME),
+        }), RENAME, format!("{TAKEN} Undo “add sheet” first. {BY_HAND}")),
         ("a sheet that was renamed", Change("sheet_rename", |wb| {
             let index = index_of(wb, "Notes");
             wb.with_sheets(|s| s.rename(index, "Calc"))
-        }), RENAME),
-        ("the sheet of a new Table", Change("", |wb| wb.create_table_from_query("Calc", "SELECT 1 AS n").map(|_| ())), Change("", |wb| wb.rename_table_and_sheet("Calc", "Plan").map(|_| ()))),
+        }), RENAME, format!("{TAKEN} Undo “rename sheet” first. {BY_HAND}")),
+        ("the sheet of a new Table", Change("", |wb| wb.create_table_from_query("Calc", "SELECT 1 AS n").map(|_| ())), Change("", |wb| wb.rename_table_and_sheet("Calc", "Plan").map(|_| ())),
+            // That step cannot be undone.
+            format!("{TAKEN} Rename it, and try again. Formulas that read “Calc” now go on reading it.")),
     ];
     let mut wrong = Vec::new();
-    for (way, take, free) in ways {
+    for (way, take, free, words) in ways {
         let mut t = book();
         let before = sound(all(&mut t.wb));
         DELETE_CALC.run(&mut t.wb, "ana").unwrap();
@@ -562,7 +566,7 @@ fn a_deleted_sheet_whose_name_is_taken_comes_back_once_the_name_is_free() {
             settle(&mut t.wb);
             let was = fingerprint(&t.wb);
             let said = flip(&mut t.wb, "ana", step, false).map_or_else(|e| format!("{e:#}"), |done| format!("it is done: {done:?}"));
-            if said != WORDS {
+            if said != words {
                 wrong.push(format!("{way}, {how}: {said}"));
             }
             assert!(fingerprint(&t.wb) == was, "{way}, {how}: something changed: {said}");
