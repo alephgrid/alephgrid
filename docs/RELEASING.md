@@ -11,6 +11,7 @@ release is 0.7.0.
 | npm (also pnpm, yarn, bun) | `npx alephgrid` · `npm i -g alephgrid` | `release-npm` (`tools/release/npm.mjs`) |
 | PyPI (also pipx, uv) | `uvx alephgrid` · `pipx install alephgrid` · `pip install alephgrid` | `release-pypi` (`tools/release/pypi.py`) |
 | Homebrew | `brew install alephgrid/tap/alephgrid` | by hand after the release (`tools/release/homebrew.sh`, see "Homebrew") |
+| winget, Scoop | nothing yet: the files are ready, not published | by hand after the release (`tools/release/windows_packages.sh`, see [winget and Scoop](#winget-and-scoop)) |
 
 Every archive, image, npm package and wheel holding the binary carries `LICENSE`, `NOTICE` and
 `THIRD-PARTY-NOTICES.md` (written by `tools/licenses.py`; the image keeps them in
@@ -394,6 +395,7 @@ version is public and cannot be replaced, but nobody gets it without asking for 
 | npm | all six packages under the dist-tag `next` | the dist-tag `latest` |
 | PyPI | the wheels as `X.Y.ZrcN` | what pip, pipx and uv install by default: the newest stable version |
 | Homebrew | nothing: `tools/release/homebrew.sh` refuses it | the formula and the tap |
+| winget, Scoop | nothing: `tools/release/windows_packages.sh` refuses it | the files in `packaging/` |
 
 The website and the MCP registry listing are updated by hand. Leave both alone for a pre-release,
 and the version numbers in `deploy/` and the documents too.
@@ -442,6 +444,62 @@ formula's text in the script, not in the written file. Homebrew treats a formula
 a build from source, so it stops on a Mac with outdated Apple command line tools, although nothing
 is compiled. Bottles in the tap would remove that limit (open item).
 
+## winget and Scoop
+
+Both packages install the release's own Windows zip, for 64-bit Intel and AMD processors. They do not
+sign the program, so Smart App Control can still block it. **Neither is published yet.** Do not tell
+people to use them before the steps below are done.
+
+After a stable release is public, on a branch from `main` (the same one as for Homebrew is fine):
+
+```bash
+v=X.Y.Z
+curl -fsSL -o /tmp/SHA256SUMS "https://github.com/alephgrid/alephgrid/releases/download/v$v/SHA256SUMS"
+tools/release/windows_packages.sh "$v" /tmp/SHA256SUMS
+tools/ci.sh windows-packages-check my-branch    # after the push
+```
+
+The script refuses pre-releases, and a checksum file that does not list the zip exactly once. Edit the
+texts in the script, not in the written files. The check has two jobs, `scoop-check` and `winget-check`.
+Each must end with a line that starts with `PROVEN`. Then merge the branch.
+
+| Package | Where it goes | Who does it |
+|---|---|---|
+| winget | a pull request to Microsoft's public repository `microsoft/winget-pkgs`, one for each version | the owner, step by step in [packaging/winget/README.md](../packaging/winget/README.md). The first time, Microsoft asks for a contributor agreement |
+| Scoop | a public repository `alephgrid/scoop-bucket`, which does not exist yet | the owner decides whether to create it. Then a maintainer copies the file |
+
+**The Scoop bucket.** The repository needs the file in a folder `bucket`, and a short README. With a clone
+next to this repository:
+
+```bash
+git -C ../scoop-bucket pull
+mkdir -p ../scoop-bucket/bucket && cp packaging/scoop/alephgrid.json ../scoop-bucket/bucket/
+git -C ../scoop-bucket add bucket/alephgrid.json
+git -C ../scoop-bucket commit -m "alephgrid $v"
+git -C ../scoop-bucket push
+```
+
+The file also says how to find a new release and its checksum (`checkver`, `autoupdate`). So the bucket
+could follow releases by itself, with the scheduled job that Scoop offers for buckets
+([ScoopInstaller/GithubActions](https://github.com/ScoopInstaller/GithubActions)). That job is not set up.
+Without it, copy the file after each release.
+
+**Lines for the README and OPERATIONS.md, for later.** Add each one only after somebody typed it on a
+Windows computer and it worked:
+
+```powershell
+winget install --id Alephgrid.Alephgrid -e
+```
+
+```powershell
+scoop bucket add alephgrid https://github.com/alephgrid/scoop-bucket
+scoop install alephgrid/alephgrid
+```
+
+To remove it: `winget uninstall --id Alephgrid.Alephgrid -e`, or `scoop uninstall alephgrid`. Scoop keeps
+the downloaded zip until `scoop cache rm alephgrid`. Workbooks stay in the folder where they are. On
+Windows, stop Alephgrid before an upgrade.
+
 ## Locally
 
 The packaging scripts run anywhere, with a binary standing in for a release build:
@@ -452,5 +510,6 @@ tools/release/package.sh 0.7.0 aarch64-apple-darwin target/debug/alephgrid dist
 node tools/release/npm.mjs 0.7.0 dist npm-out      # needs all five archives in dist, or name targets after npm-out
 python3 tools/release/pypi.py 0.7.0 dist wheels --target aarch64-apple-darwin   # default: all five
 tools/release/homebrew.sh 0.7.0 dist/SHA256SUMS /tmp/alephgrid.rb   # needs the four checksums
+tools/release/windows_packages.sh 0.7.0 dist/SHA256SUMS /tmp/windows-packages   # needs the Windows zip's checksum
 python3 -m venv /tmp/ag && /tmp/ag/bin/pip install wheels/*.whl && /tmp/ag/bin/alephgrid --version
 ```

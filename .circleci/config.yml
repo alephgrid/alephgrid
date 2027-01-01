@@ -24,6 +24,9 @@
 #            image the way a release does. Publishes nothing, needs no context.
 #   tap-check  run_tap_check = true (tools/ci.sh tap-check): install the public Homebrew formula on a
 #            Mac and test it. Publishes nothing, needs no context.
+#   windows-packages-check  run_windows_packages_check = true (tools/ci.sh windows-packages-check):
+#            install the public Windows release with the Scoop and winget files of the branch, use it
+#            and remove it. Publishes nothing, needs no context.
 #
 # A failing test fails its job in every tier: no retries, no "|| true" (tools/test_gate.py checks).
 
@@ -61,6 +64,9 @@ parameters:
     type: boolean
     default: false
   run_tap_check:
+    type: boolean
+    default: false
+  run_windows_packages_check:
     type: boolean
     default: false
 
@@ -1435,7 +1441,44 @@ jobs:
               echo "brew audit did not finish (exit $status)" >&2; exit 1
             fi
 
+  # The Scoop and winget files of this branch on a Windows machine that is thrown away afterwards
+  # (tools/ci.sh windows-packages-check; docs/RELEASING.md, "winget and Scoop"). One job for each, so
+  # that a failure of one does not hide the other. Scoop or winget itself is added in the job.
+  windows-package-check:
+    parameters:
+      manager:
+        type: enum
+        enum: [scoop, winget]
+    machine:
+      image: windows-server-2022-gui:current
+    resource_class: windows.medium
+    shell: bash.exe --login -eo pipefail
+    environment:
+      PYTHONUTF8: "1"
+    steps:
+      - checkout
+      - run:
+          name: The files match the official schemas and the released zip (installs nothing)
+          command: |
+            python -m venv ~/schema
+            ~/schema/Scripts/python -m pip install --quiet --only-binary :all: PyYAML==6.0.3 jsonschema==4.23.0
+            ~/schema/Scripts/python tools/release/windows_packages_schema.py
+      - run:
+          name: Install, use and remove it with << parameters.manager >>
+          command: powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/release/windows_packages_test.ps1 << parameters.manager >>
+          no_output_timeout: 15m
+
 workflows:
+  windows-packages-check:
+    when: << pipeline.parameters.run_windows_packages_check >>
+    jobs:
+      - windows-package-check:
+          name: scoop-check
+          manager: scoop
+      - windows-package-check:
+          name: winget-check
+          manager: winget
+
   sign-check:
     when: << pipeline.parameters.run_sign_check >>
     jobs:

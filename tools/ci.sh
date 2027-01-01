@@ -22,6 +22,9 @@
 #                                  and print who the certificate names. Publishes nothing
 #   tools/ci.sh tap-check [branch] install the public Homebrew formula on a Mac, and test and audit
 #                                  it. Publishes nothing
+#   tools/ci.sh windows-packages-check [branch]
+#                                  install the public Windows release with the branch's Scoop and
+#                                  winget files, use it and remove it. Publishes nothing
 #   tools/ci.sh status [number]    the workflows of a pipeline (default: the latest)
 #   tools/ci.sh release vX.Y.Z     build, test and package a release from tag vX.Y.Z (pushed);
 #                                  publishes only after approval in CircleCI (docs/RELEASING.md).
@@ -121,7 +124,7 @@ case "${1:-}" in
     echo "This commit needs the scope ${found%% *} (${found#* }); this run has $given"
     [ "$(rank "${found%% *}")" -le "$(rank "$given")" ] || { echo "too little would run: use tools/ci.sh check --all" >&2; exit 1; }
     ;;
-  check|pr|nightly|full|windows|windows-release|sign-check|tap-check)
+  check|pr|nightly|full|windows|windows-release|sign-check|tap-check|windows-packages-check)
     need
     command=$1; shift
     everything="" branch=""
@@ -145,6 +148,7 @@ case "${1:-}" in
       windows-release) params='{"run_windows_release":true}' ;;
       sign-check) params='{"run_sign_check":true}' ;;
       tap-check) params='{"run_tap_check":true}' ;;
+      windows-packages-check) params='{"run_windows_packages_check":true}' ;;
       *) params='{"run_nightly":true}' ;;
     esac
     if [ -n "${CIRCLECI_DEFINITION_ID:-}" ]; then
@@ -199,7 +203,7 @@ case "${1:-}" in
     app_url "$number"
     ;;
   *)
-    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
