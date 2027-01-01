@@ -77,6 +77,12 @@ pub(super) fn computes(formula: &str) -> bool {
     upper.contains("OFFSET(") || upper.contains("INDIRECT(")
 }
 
+/// Whether a formula gives another number each time it is worked out, whatever it reads.
+pub(super) fn moves(formula: &str) -> bool {
+    let upper = formula.to_uppercase();
+    ["RAND(", "RANDBETWEEN(", "RANDARRAY("].iter().any(|f| upper.contains(f))
+}
+
 /// The references in a parsed formula, and the text behind the names it uses.
 pub(super) fn collect(node: &Node, refs: &mut Vec<Ref>, names: &mut Vec<String>) {
     let both = |a: &Node, b: &Node, refs: &mut Vec<Ref>, names: &mut Vec<String>| {

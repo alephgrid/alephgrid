@@ -96,6 +96,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **A data table follows every cell that its formula goes by.** It kept old numbers, with no mark, when the cell stood
   beside a total over a Table, as `D2` in `=SUM(big[amount])*D2`, or was reached with `INDIRECT` or `OFFSET`. A data
   table with one of these two functions on the way is now worked out again with every change.
+- **A pivot table over a Table follows when the Table changes twice in one step.** A calculated column can read a cell
+  that goes by another pivot table or a data table. Then the pivot table kept an old total, with no mark. This was
+  wrong in 0.7.0 and before as well.
 - **A data table or pivot table that reads its own numbers is marked as out of date.** Its numbers grew
   with every change, with no mark. It follows again when the formulas allow it.
 - **A SQL function or query that needs something Alephgrid does not have says so.** It told you to install an

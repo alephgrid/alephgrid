@@ -19,7 +19,7 @@ use std::rc::Rc;
 use anyhow::Result;
 use ironcalc::base::types::Cell;
 
-use super::trace::{computes, Block, DataTableCells, Formulas, Once};
+use super::trace::{computes, moves, Block, DataTableCells, Formulas, Once};
 use super::walk::{Fixed, Ground, Marks, Parts, Place, Walk, MOST, REACHES};
 use super::{column_name, Sheets, LINK_SHEET, SPILL_PREFIX};
 use crate::formula_route::Places;
@@ -240,7 +240,30 @@ impl Judge {
     /// Whether what is worked out from the cells `from` goes by the cells `own`, also through Tables, data tables
     /// and pivots. `None` when that cannot be told: a reference on the way is worked out as the formula runs, or
     /// there are too many formulas.
-    pub(crate) fn comes_back(&self, s: &Sheets, from: &[Block], own: &[Block]) -> Option<bool> {
+    fn comes_back(&self, s: &Sheets, from: &[Block], own: &[Block]) -> Option<bool> {
+        self.way_back(s, from, own, &mut Vec::new())
+    }
+
+    /// Whether what stands in the cells `own` goes by itself: it is worked out from the cells `from`. Random
+    /// numbers on the way never come to rest. So where they are, and nobody can tell whether there is a circle
+    /// too, nothing speaks for one.
+    pub(crate) fn circle(&self, s: &Sheets, from: &[Block], own: &Block) -> Option<bool> {
+        let mut met = Vec::new();
+        let found = self.way_back(s, from, &[*own], &mut met);
+        if found.is_some() {
+            return found;
+        }
+        let (f, slots) = (self.formulas.get()?.as_ref()?, self.places.get()?);
+        let random = met.iter().any(|i| {
+            let (sheet, row, column) = f.reads[*i].0;
+            let text = s.model().ok().and_then(|m| m.get_cell_content(sheet, row, column).ok()).unwrap_or_default();
+            moves(&text) || slots.by.get(i).is_some_and(|slot| moves(&s.held_content(*slot)))
+        });
+        random.then_some(false)
+    }
+
+    /// [`Self::comes_back`], with the formulas `met` on the way, by their place among all.
+    fn way_back(&self, s: &Sheets, from: &[Block], own: &[Block], met: &mut Vec<usize>) -> Option<bool> {
         let f = self.formulas.get_or_init(|| Formulas::of(s).map(Rc::new)).as_ref()?;
         let slots = self.places.get_or_init(|| self.slots(s, f));
         let mut queue = from.to_vec();
@@ -251,6 +274,7 @@ impl Judge {
             }
             for i in once.within(f, &b) {
                 computed |= slots.computed.contains(&i);
+                met.push(i);
                 match slots.by.get(&i).map(|slot| &self.parts[slot]) {
                     Some(p) => queue.extend(p.left.iter().chain(&p.fixed)),
                     None => queue.extend(&f.reads[i].1),
@@ -271,9 +295,9 @@ impl Judge {
         self.through.pivots.iter().find(|p| p.sheet == sheet && p.area == here)?.fixed(s)
     }
 
-    /// Whether the pivot in this area goes by its own numbers (see [`Self::comes_back`]).
+    /// Whether the pivot in this area goes by its own numbers (see [`Self::circle`]).
     pub(crate) fn pivot_comes_back(&self, s: &Sheets, sheet: u32, area: &crate::CellArea) -> Option<bool> {
-        self.pivot_at(s, sheet, area).map_or(Some(false), |p| self.comes_back(s, &p.reads, &[p.area]))
+        self.pivot_at(s, sheet, area).map_or(Some(false), |p| self.circle(s, &p.reads, &p.area))
     }
 
     /// Whether any pivot that is still worked out may go by the numbers of the pivots in these areas.
@@ -293,7 +317,7 @@ impl Judge {
         let pivots: Vec<(Block, Vec<Block>)> = self.through.pivots.iter().filter(|p| !p.restless).filter_map(|p| p.fixed(s)).map(|p| (p.area, p.reads)).collect();
         let areas: Vec<Block> = pivots.iter().map(|(area, _)| *area).collect();
         let over = tables.iter().filter(|(_, reads)| self.comes_back(s, reads, &areas) != Some(false)).count();
-        (over, tables.iter().chain(&pivots).any(|(area, reads)| self.comes_back(s, reads, &[*area]) != Some(false)))
+        (over, tables.iter().chain(&pivots).any(|(area, reads)| self.circle(s, reads, area) != Some(false)))
     }
 
     /// Whether the workbook has no fixed value at all that could go by another cell than its own inputs.

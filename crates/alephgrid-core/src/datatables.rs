@@ -173,7 +173,7 @@ impl DataTable {
         let here = |a: &CellArea| Block { sheet, ..Block::of(0, a) };
         let cells = self.formulas().into_iter().map(|c| CellArea { row: c.row, column: c.column, rows: 1, columns: 1 });
         let from: Vec<Block> = cells.chain(self.values()).map(|a| here(&a)).collect();
-        judge.comes_back(s, &from, &[here(&self.results())])
+        judge.circle(s, &from, &here(&self.results()))
     }
 
     /// Keep the results and say that they may be wrong.
@@ -349,8 +349,8 @@ impl Marker {
 /// How much longer to work out tables whose results do not come to rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Patience {
-    /// Mark also those where nobody can tell whether they go by themselves, and leave the others as they are:
-    /// what those read changes by itself.
+    /// Where nobody can tell whether they go by themselves, work them out once more, and mark those that get other
+    /// results again. Leave the others as they are: what they read changes by itself.
     None,
     /// Mark those that go by themselves. The others may come to rest then.
     Little,
@@ -760,16 +760,18 @@ impl Workbook {
                 let mut due: Vec<usize> = (0..all.tables.len()).filter(|i| !all.tables[*i].stale && marks[*i].as_ref().unwrap_or(&now) != &all.tables[*i].mark).collect();
                 // Still not at rest after so many rounds: those that go by themselves never will be.
                 let patience = patience.min(if rounds > 2 * tables_before + 1 { Patience::None } else if rounds > tables_before { Patience::Little } else { Patience::Full });
-                let mut given_up = false;
+                let (mut given_up, mut unsure) = (false, HashSet::new());
                 if patience < Patience::Full && formulas.is_some() {
                     let s = self.sheets();
                     due.retain(|i| {
                         let t = &mut all.tables[*i];
                         let (circle, last) = (t.comes_back(judge, &s, info.index), patience == Patience::None);
-                        if circle == Some(true) || last && circle.is_none() {
+                        if circle == Some(true) {
                             (t.stale, t.mark, given_up) = (true, RESTLESS.into(), true);
+                        } else if last && circle.is_none() {
+                            unsure.insert(*i);
                         }
-                        !last && !t.stale
+                        !t.stale && (!last || unsure.contains(i))
                     });
                 }
                 if due.is_empty() {
@@ -791,7 +793,9 @@ impl Workbook {
                         Some(values) => {
                             t.mark = marks[i].clone().unwrap_or_default();
                             let inputs = { let s = self.sheets(); changed_inputs(&s, info.index, t, &values)? };
-                            if !inputs.is_empty() {
+                            if !inputs.is_empty() && unsure.contains(&i) {
+                                (t.stale, t.mark) = (true, RESTLESS.into());
+                            } else if !inputs.is_empty() {
                                 (changed, wrote) = (true, true);
                                 self.derive(|wb| wb.with_sheets(|s| s.set(info.index, &inputs)))?;
                             }
