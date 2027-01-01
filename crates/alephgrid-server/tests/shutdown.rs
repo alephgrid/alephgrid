@@ -468,9 +468,12 @@ async fn said(p: Proc) -> (String, String) {
     (dir, lines.take_while(|l| !l.is_empty()).map(str::trim).collect::<Vec<_>>().join("\n"))
 }
 
+/// The ids in alphabetical order. The server gives them by the time of the last use.
 async fn workbooks(p: &Proc) -> Vec<String> {
     let list: Value = p.http.get(format!("http://{}/api/workbooks", p.addr)).send().await.unwrap().json().await.unwrap();
-    list.as_array().unwrap().iter().map(|w| w["id"].as_str().unwrap_or_else(|| panic!("{list}")).to_string()).collect()
+    let mut ids: Vec<_> = list.as_array().unwrap().iter().map(|w| w["id"].as_str().unwrap_or_else(|| panic!("{list}")).to_string()).collect();
+    ids.sort();
+    ids
 }
 
 /// A double-click on the program starts it in the program's own folder. Scoop deletes that folder when it
@@ -512,6 +515,7 @@ async fn scoop_winget_and_python_environments_are_known_in_any_folder() {
         let wb = create(&p, who).await;
         assert!(data.join(&wb).join("workbook.json").is_file(), "{who}: the workbook is not in the home folder");
         made.push(wb);
+        made.sort();
         let (used, told) = said(p).await;
         assert_eq!(used, data.display().to_string(), "{who}");
         assert!(told.contains(&format!("belongs to {who}, which can delete it")), "{told}");
