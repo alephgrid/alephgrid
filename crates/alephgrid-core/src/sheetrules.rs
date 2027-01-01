@@ -768,6 +768,8 @@ macro_rules! list_reads {
             fn rule_values(&self, v: &SheetValidation) -> Result<Vec<String>> {
                 let Some(from) = v.from.as_ref().filter(|_| v.is() == RuleKind::List) else { return Ok(v.list.clone()) };
                 // The sheet with that id may be gone: nothing is allowed then, and the rule says so.
+                // One on a hidden sheet offers its values like any other.
+                let _hidden = crate::sheets::HiddenToo::new();
                 let found = self.sheets().index_of(from.sheet_id);
                 let Some(index) = found else { return Ok(vec![]) };
                 if let Some(values) = self.table_list(index, &from.area)? {

@@ -12,13 +12,25 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use ironcalc::base::expressions::parser::Node;
 use ironcalc::base::expressions::token::TokenType;
-use ironcalc::base::types::Cell;
+use ironcalc::base::types::{Cell, SheetState};
 
 use super::links::{slot_of, tokens};
 use super::Sheets;
 
-/// Formulas looked at, at most, for one answer.
+/// Formulas looked at, at most, for one answer, on the visible sheets. As many again on hidden ones:
+/// those take nothing from what a workbook could do before they were looked at.
 const MAX_FORMULAS: usize = 300_000;
+#[cfg(test)]
+thread_local! {
+    /// A lower [`MAX_FORMULAS`] on this thread, for tests that go past it.
+    pub(crate) static MOST_FORMULAS: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_FORMULAS) };
+}
+fn max_formulas() -> usize {
+    #[cfg(test)]
+    return MOST_FORMULAS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    MAX_FORMULAS
+}
 /// Times the formulas are gone through while waiting spreads. A chain that runs down or to the
 /// right needs one.
 const MAX_ROUNDS: usize = 40;
@@ -94,6 +106,9 @@ impl Waiting {
     fn has(&self, sheet: u32, row: i32, column: i32) -> bool {
         self.0.get(&(sheet, column)).is_some_and(|rows| rows.contains(&row))
     }
+    fn cells(&self) -> impl Iterator<Item = (u32, i32, i32)> + '_ {
+        self.0.iter().flat_map(|((sheet, column), rows)| rows.iter().map(|row| (*sheet, *row, *column)))
+    }
     fn any_in(&self, b: &Block) -> bool {
         let within = |rows: &BTreeSet<i32>| rows.range(b.r0..=b.r1).next().is_some();
         if ((b.c1 - b.c0) as usize) < self.0.len() {
@@ -104,37 +119,54 @@ impl Waiting {
     }
 }
 
+/// The cells of a data table, from 1, as far as marks go by them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DataTableCells {
+    /// The id of its sheet. The blocks do not name the sheet: its place can change.
+    pub sheet: u32,
+    /// Its results, which are plain values.
+    pub results: Block,
+    /// Its values and formulas, from which the results come.
+    pub edge: [Block; 2],
+    /// The results may be from an earlier state: the table takes too long to follow every change
+    /// (`datatables.rs`), or the check of what an earlier version left failed (`mend.rs`).
+    pub behind: bool,
+}
+
 impl Sheets {
-    /// Every cell of the visible sheets that has a formula or is filled by one, with the cells
+    /// Every cell of the sheets, hidden ones included, that has a formula or is filled by one, with the cells
     /// it reads. `None` when there are too many.
     #[allow(clippy::type_complexity)]
     pub(crate) fn formula_reads(&self) -> Option<Vec<((u32, i32, i32), Vec<Block>)>> {
         let model = self.model.as_ref()?.get_model();
         let mut out = Vec::new();
         let mut parsed: HashMap<(u32, i32), (Vec<Ref>, Vec<Block>)> = HashMap::new();
-        for info in self.list() {
-            let Ok(ws) = model.workbook.worksheet(info.index) else { continue };
+        let (mut looked, most) = ([0usize; 2], max_formulas());
+        for (index, _) in self.calculated_sheets() {
+            let Ok(ws) = model.workbook.worksheet(index) else { continue };
+            let looked = &mut looked[usize::from(ws.state != SheetState::Visible)];
             for (row, column, cell) in ws.sheet_data.cells() {
                 let reads = match &*cell {
                     Cell::CellFormula { f, .. } | Cell::ArrayFormula { f, .. } => {
-                        let (refs, fixed) = parsed.entry((info.index, *f)).or_insert_with(|| {
+                        let (refs, fixed) = parsed.entry((index, *f)).or_insert_with(|| {
                             let (mut refs, mut names) = (Vec::new(), Vec::new());
-                            if let Some((node, _)) = model.parsed_formulas.get(info.index as usize).and_then(|s| s.get(*f as usize)) {
+                            if let Some((node, _)) = model.parsed_formulas.get(index as usize).and_then(|s| s.get(*f as usize)) {
                                 collect(node, &mut refs, &mut names);
                                 model.spans_read(node).iter().for_each(|n| collect(n, &mut refs, &mut names));
                             }
-                            let fixed = names.iter().flat_map(|t| self.blocks_of(info.index, t)).collect();
+                            let fixed = names.iter().flat_map(|t| self.blocks_of(index, t)).collect();
                             (refs, fixed)
                         });
                         refs.iter().map(|r| r.from(row, column)).chain(fixed.iter().copied()).collect()
                     }
-                    Cell::SpillCell { a, .. } => vec![Block { sheet: info.index, r0: a.0, c0: a.1, r1: a.0, c1: a.1 }],
+                    Cell::SpillCell { a, .. } => vec![Block { sheet: index, r0: a.0, c0: a.1, r1: a.0, c1: a.1 }],
                     _ => continue,
                 };
-                if out.len() >= MAX_FORMULAS {
+                *looked += 1;
+                if *looked > most {
                     return None;
                 }
-                out.push(((info.index, row, column), reads));
+                out.push(((index, row, column), reads));
             }
         }
         Some(out)
@@ -145,7 +177,7 @@ impl Sheets {
         // A reference to the same cells of several sheets is one block on each.
         let at = |sheet: &Option<String>| match sheet {
             Some(n) if n.contains(':') => self.model.as_ref().map(|m| m.get_model().sheets_meant(n)).unwrap_or_default(),
-            Some(n) => self.visible_sheet(n).map(|(i, _)| i).into_iter().collect(),
+            Some(n) => self.calculated_sheet(n).map(|(i, _)| i).into_iter().collect(),
             None => vec![on],
         };
         tokens(formula)
@@ -181,17 +213,42 @@ impl Sheets {
     /// The cells (from 1) that show the results `slots`, and those that read one of them.
     fn cells_behind(&self, slots: &HashSet<u32>) -> HashSet<(u32, i32, i32)> {
         let mut out = HashSet::new();
-        if slots.is_empty() {
+        if slots.is_empty() && !self.data_tables.iter().any(|t| t.behind) {
             return out;
         }
         let Some(m) = self.model.as_ref() else { return out };
         let mut waiting = Waiting::default();
-        for c in self.slot_cells().iter().filter(|c| slots.contains(&c.slot)) {
-            if let Some((sheet, _)) = self.visible_sheet(&c.cell.sheet) {
+        // Finding them walks every cell.
+        let placed = if slots.is_empty() { Vec::new() } else { self.slot_cells() };
+        for c in placed.iter().filter(|c| slots.contains(&c.slot)) {
+            if let Some((sheet, _)) = self.calculated_sheet(&c.cell.sheet) {
                 waiting.add(sheet, c.cell.row as i32, c.cell.column as i32);
             }
         }
-        let formulas = self.formula_reads().unwrap_or_default();
+        let add = |waiting: &mut Waiting, b: &Block| (b.r0..=b.r1).for_each(|r| (b.c0..=b.c1).for_each(|c| { waiting.add(b.sheet, r, c); }));
+        // By place in the workbook: hidden sheets count as well.
+        let ids: Vec<u32> = if self.data_tables.is_empty() { Vec::new() } else { self.every_sheet().into_iter().map(|(id, _)| id).collect() };
+        let (behind, mut others): (Vec<_>, Vec<_>) = self.data_tables.iter().filter_map(|t| {
+            let sheet = ids.iter().position(|id| *id == t.sheet)? as u32;
+            Some((t.behind, Block { sheet, ..t.results }, t.edge.map(|b| Block { sheet, ..b })))
+        }).partition(|t| t.0);
+        behind.iter().for_each(|(_, results, _)| add(&mut waiting, results));
+        let Some(formulas) = self.formula_reads() else {
+            // Too many to tell which of them read a cell that waits: any may. A result over a Table waits for
+            // a short time only. A data table is not followed in such a workbook, and would be behind again
+            // with the next change: because of one, no formula is marked, only its own results are.
+            let sheets = if slots.is_empty() { Vec::new() } else { self.calculated_sheets() };
+            if !slots.is_empty() {
+                others.iter().for_each(|(_, results, _)| add(&mut waiting, results));
+            }
+            for (sheet, _) in sheets {
+                let Ok(ws) = m.get_model().workbook.worksheet(sheet) else { continue };
+                let formulas = ws.sheet_data.cells().filter(|(_, _, c)| matches!(**c, Cell::CellFormula { .. } | Cell::ArrayFormula { .. } | Cell::SpillCell { .. }));
+                out.extend(formulas.filter(|(row, column, _)| waiting.has(sheet, *row, *column) || slot_of(&m.get_cell_content(sheet, *row, *column).unwrap_or_default()).is_none()).map(|(row, column, _)| (sheet, row, column)));
+            }
+            out.extend(waiting.cells());
+            return out;
+        };
         for _ in 0..MAX_ROUNDS {
             let mut spread = false;
             for ((sheet, row, column), reads) in &formulas {
@@ -201,13 +258,20 @@ impl Sheets {
                     spread |= slot_of(&content).is_none() && waiting.add(*sheet, *row, *column);
                 }
             }
+            // The results of a data table go by its formulas, though the cells do not say so.
+            others.retain(|(_, results, edge)| {
+                let reads = edge.iter().any(|b| waiting.any_in(b));
+                if reads {
+                    add(&mut waiting, results);
+                    spread = true;
+                }
+                !reads
+            });
             if !spread {
                 break;
             }
         }
-        for ((sheet, column), rows) in waiting.0 {
-            out.extend(rows.into_iter().map(|row| (sheet, row, column)));
-        }
+        out.extend(waiting.cells());
         out
     }
 
@@ -240,7 +304,7 @@ impl Sheets {
         Ok(out)
     }
 
-    /// The formulas that read any of these cells (from 1), up to `limit`, and whether there are
+    /// The formulas on the visible sheets that read any of these cells (from 1), up to `limit`, and whether there are
     /// more or too many to look through.
     pub(crate) fn dependents(&self, of: Block, limit: usize) -> (Vec<(u32, i32, i32)>, bool) {
         let Some(formulas) = self.formula_reads() else { return (vec![], true) };
@@ -252,6 +316,8 @@ impl Sheets {
                 out.push((sheet, c.cell.row as i32, c.cell.column as i32));
             }
         }
+        // A hidden sheet cannot be gone to.
+        out.retain(|(sheet, ..)| self.name_of(*sheet).is_ok());
         out.sort_unstable();
         out.dedup();
         let more = out.len() > limit;

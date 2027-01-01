@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::comments::AnchorStep;
+use crate::datatables::SheetDataTables;
 use crate::sheetlabels::{Held, LabelMove};
 use crate::limits;
 use crate::model::{Conflict, FormulaLanguage, ViewSpec};
@@ -284,6 +285,8 @@ pub(crate) struct StepDraft {
     /// Cells of the step being undone or redone move after its other parts: until then, what
     /// is beside a table is not where it will be, and the sheet change checks it.
     cells_follow: bool,
+    /// The step being undone or redone has cells.
+    has_cells: bool,
     /// A block of cells is moving: the locks were checked, and go along.
     shifting: bool,
     /// The agent whose proposal is being applied (see `Workbook::txn_writer`).
@@ -1131,6 +1134,7 @@ impl Workbook {
         let labels = self.labels_held()?;
         self.step.flipping = Some(step);
         self.step.cells_follow = foot.is_some();
+        self.step.has_cells = foot.is_some();
         let mut out = StepOutcome {
             step,
             label: info.label.clone(),
@@ -1156,13 +1160,15 @@ impl Workbook {
             Part::Setting { sheet, .. } | Part::Table(crate::tablekeep::TableKept { sheet, away: true, .. }) => foot.is_some() && !there.contains(sheet),
             _ => false,
         });
+        // Before the settings are put back: which cells hold results that no step wrote.
+        let results = self.results_since(others.iter().map(|i| &parts[*i]), undo)?;
         for i in others {
             self.flip_part(step, &mut parts[i], undo, &what, &mut out)?;
         }
         let mut marks = None;
         if let Some(foot) = &foot {
             self.step.cells_follow = false;
-            marks = self.flip_cells(step, foot, undo, &what)?;
+            marks = self.flip_cells(step, foot, undo, &results, &what)?;
             // Locks the step moved were put back above; those set since go along with their cells.
             let own: Vec<&String> = parts.iter().filter_map(|p| match p { Part::Setting { key, .. } => Some(key), _ => None }).collect();
             followed.retain(|(sheet, _)| !own.contains(&&crate::SheetLocks::key(*sheet)));
@@ -1210,8 +1216,25 @@ impl Workbook {
         Ok(())
     }
 
-    /// Replay a step's diffs in the sheet engine; returns the marks of its cells after it.
-    fn flip_cells(&mut self, step: u64, foot: &Footprint, undo: bool, what: &str) -> Result<Option<Vec<u8>>> {
+    /// The data tables, by the id of their sheet, whose results were worked out again since the step
+    /// with these parts (in the order they are flipped).
+    fn results_since<'p>(&self, parts: impl Iterator<Item = &'p Part>, undo: bool) -> Result<Vec<(u32, SheetDataTables)>> {
+        let (mut seen, mut out) = (BTreeSet::new(), Vec::new());
+        for part in parts {
+            let Part::Setting { sheet, key, before, after, .. } = part else { continue };
+            // A step can store a setting twice: the first one flipped is what it left.
+            if seen.insert(key) {
+                let now = storage::meta_get(&self.conn, key)?;
+                let left = if undo { after } else { before };
+                out.extend(crate::datatables::worked_out_since(key, now.as_deref(), left.as_deref()).map(|t| (*sheet, t)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replay a step's diffs in the sheet engine; returns the marks of its cells after it. `results`:
+    /// data tables that were worked out since. Nobody typed over their results, which come anew.
+    fn flip_cells(&mut self, step: u64, foot: &Footprint, undo: bool, results: &[(u32, SheetDataTables)], what: &str) -> Result<Option<Vec<u8>>> {
         let (cells, marks): (Option<Vec<u8>>, Option<Vec<u8>>) =
             self.conn.query_row("SELECT cells, marks FROM _rf_steps WHERE step = ?", [step as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let diffs = unpack(&cells.ok_or_else(|| anyhow!("{what}: its cells were not kept"))?)?;
@@ -1223,6 +1246,7 @@ impl Workbook {
             .zip(&now)
             .zip(then.chunks_exact(8))
             .filter(|((_, now), then)| now.to_le_bytes() != **then)
+            .filter(|(((cell, content), _), _)| !(*content && results.iter().any(|(on, t)| *on == cell.sheet && t.fills(cell.row as u32 - 1, cell.column as u32 - 1))))
             .map(|(((cell, _), _), _)| format!("{}{}", crate::sheets::column_name(cell.column as u32 - 1), cell.row))
             .collect();
         if !changed.is_empty() {
@@ -1416,7 +1440,7 @@ impl Workbook {
                 out.sheets = true;
             }
             Part::Contents {} => {
-                self.flip_contents(step, what)?;
+                self.flip_contents(step, undo, what)?;
                 out.sheets = true;
                 out.tabs = true;
                 out.columns = true;
@@ -1458,11 +1482,15 @@ impl Workbook {
                     self.expect_unlocked(at)?;
                 }
                 let (from, to) = if undo { (&*after, &*before) } else { (&*before, &*after) };
-                if storage::meta_get(&self.conn, key)? != *from {
+                let now = storage::meta_get(&self.conn, key)?;
+                if now != *from && crate::datatables::worked_out_since(key, now.as_deref(), from.as_deref()).is_none() {
                     bail!(Conflict::values(format!("{what}: the {thing} changed since; nothing was changed")));
                 }
                 match to {
-                    Some(value) => storage::meta_set(&self.conn, key, value)?,
+                    Some(value) => {
+                        let value = crate::datatables::put_back(key, now.as_deref(), from.as_deref(), value, self.step.has_cells)?;
+                        storage::meta_set(&self.conn, key, &value)?
+                    }
                     None => {
                         self.conn.execute("DELETE FROM _rf_meta WHERE key = ?", [&*key])?;
                     }

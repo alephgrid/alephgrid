@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use duckdb::Connection;
 
 use crate::formula_route::{gather, Carried, CellsSet, Inputs, Places, Reads, Router};
@@ -37,6 +37,46 @@ const WAITING: &str = "waiting_cells";
 /// `_rf_meta` key of the Tables, in lower case, whose grid may show rows that its filters and
 /// sort would not give, while formulas read them (see [`Workbook::note_shown_rows`]).
 const SHOWN_ROWS: &str = "shown_rows";
+/// The same note once more. 0.7.0 writes a list of its own in the place of the first, and leaves this one.
+const SHOWN_ROWS_KEPT: &str = "shown_rows_kept";
+/// What is noted under them. `at` is the revision of the workbook: versions up to 0.6.0 leave the note as
+/// it is when they change something, and so it tells that one of them wrote after this one.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShownRows {
+    at: u64,
+    tables: BTreeSet<String>,
+}
+
+fn shown_note(conn: &Connection) -> Option<ShownRows> {
+    storage::meta_get(conn, SHOWN_ROWS).ok().flatten().and_then(|v| serde_json::from_str(&v).ok())
+}
+
+/// The last revision that a version which calculates hidden sheets is known to have made, or 0.
+pub(crate) fn checked_until(conn: &Connection) -> u64 {
+    let note = |key: &str| storage::meta_get(conn, key).ok().flatten();
+    let Some(first) = note(SHOWN_ROWS) else { return 0 };
+    let at = |v: &str| serde_json::from_str::<ShownRows>(v).ok().map(|n| n.at);
+    at(&first).or_else(|| at(&note(SHOWN_ROWS_KEPT)?)).unwrap_or(0)
+}
+
+fn note_shown(conn: &Connection, note: &ShownRows) -> Result<()> {
+    let note = serde_json::to_string(note)?;
+    let sql = format!("UPDATE _rf_meta SET value = ? WHERE key IN ('{SHOWN_ROWS}', '{SHOWN_ROWS_KEPT}')");
+    if conn.prepare_cached(&sql)?.execute([&note])? < 2 {
+        storage::meta_set(conn, SHOWN_ROWS, &note)?;
+        storage::meta_set(conn, SHOWN_ROWS_KEPT, &note)?;
+    }
+    Ok(())
+}
+
+/// The note holds for the change that makes `revision` as well.
+pub(crate) fn keep_shown_note(conn: &Connection, revision: u64) -> Result<()> {
+    match shown_note(conn).filter(|n| n.at + 1 == revision) {
+        Some(n) => note_shown(conn, &ShownRows { at: revision, ..n }),
+        None => Ok(()),
+    }
+}
+
 /// The operation storing results is recorded as, when it changed what a Table shows. Only
 /// [`Workbook::calculated`] marks a change as one that stores results.
 pub(crate) const OP: &str = "calculate";
@@ -55,7 +95,12 @@ pub(crate) fn waiting(conn: &Connection) -> Result<Waiting> {
 /// The Tables noted under [`SHOWN_ROWS`]. `None` in a file last changed by a version that did
 /// not note them: any sorted or filtered Table may be one.
 pub(crate) fn shown_rows(conn: &Connection) -> Option<BTreeSet<String>> {
-    storage::meta_get(conn, SHOWN_ROWS).ok().flatten().and_then(|v| serde_json::from_str(&v).ok())
+    shown_rows_at(conn, storage::revision(conn).ok()?)
+}
+
+/// [`shown_rows`] of contents that were noted at another revision.
+pub(crate) fn shown_rows_at(conn: &Connection, revision: u64) -> Option<BTreeSet<String>> {
+    shown_note(conn).filter(|n| n.at == revision).map(|n| n.tables)
 }
 
 /// Results worked out beside the writer, with the tickets they were asked with.
@@ -135,6 +180,12 @@ pub(crate) fn block_columns_used(cells: &[TableCell], in_use: &BTreeSet<u32>) ->
 }
 
 impl Reader {
+    /// Whether something is marked beside the results over Tables that `waiting` names: by the file,
+    /// which says of a data table that it is behind, or in memory only. Asked in the snapshot of the rows.
+    fn marked_otherwise(&self, db: &crate::reads::Db) -> Result<bool> {
+        Ok(db.shared.marks_unsaved.load(Ordering::SeqCst) || crate::datatables::any_behind(db.conn)?)
+    }
+
     /// How many cells wait for a result.
     pub fn waiting_cells(&self) -> Result<usize> {
         Ok(waiting(self.connection())?.len())
@@ -144,7 +195,7 @@ impl Reader {
     /// none did, whatever has changed since.
     pub fn nothing_waits(&self) -> Result<(u64, bool)> {
         let db = self.db();
-        db.snapshot(|| Ok((storage::revision(db.conn)?, waiting(db.conn)?.is_empty() && !db.shared.marks_unsaved.load(Ordering::SeqCst))))
+        db.snapshot(|| Ok((storage::revision(db.conn)?, waiting(db.conn)?.is_empty() && !self.marked_otherwise(&db)?)))
     }
 
     /// [`Self::rows_behind`] without the cells.
@@ -175,7 +226,7 @@ impl Reader {
                 return Ok(None);
             }
             let slots: HashSet<u32> = waiting(db.conn)?.into_keys().collect();
-            let any = !slots.is_empty() || db.shared.marks_unsaved.load(Ordering::SeqCst);
+            let any = !slots.is_empty() || self.marked_otherwise(&db)?;
             if !any && storage::revision(db.conn)? == since {
                 return Ok(None);
             }
@@ -204,7 +255,7 @@ impl Reader {
             let waiting = sheets.waiting_cells_with(&slots);
             let mut behind: Vec<WaitingCell> = Vec::new();
             for (c, table) in cells {
-                if sheets.visible_sheet(&c.sheet).is_some_and(|(sheet, _)| waiting.contains(&(sheet, c.row as i32, c.column as i32))) {
+                if sheets.calculated_sheet(&c.sheet).is_some_and(|(sheet, _)| waiting.contains(&(sheet, c.row as i32, c.column as i32))) {
                     let cell = c.text((false, false));
                     if !behind.iter().any(|b| b.cell.eq_ignore_ascii_case(&cell)) {
                         behind.push(WaitingCell { cell, table });
@@ -331,12 +382,15 @@ impl Workbook {
         let (mut new, mut needs) = (Vec::new(), BTreeSet::new());
         for (slot, value) in values {
             left.remove(&slot);
+            if self.unmended.as_ref().is_some_and(|held| held.contains(&slot)) {
+                continue;
+            }
             if had.get(&slot) != Some(&&value) {
-                storage::set_table_cell_value(&self.conn, slot, &value)?;
                 needs.insert(slot);
                 new.push((slot, value));
             }
         }
+        storage::set_table_cell_values(&self.conn, &new)?;
         let kept: Vec<(u32, Inputs)> = inputs.into_iter().filter(|(slot, _)| needs.contains(slot)).collect();
         if !new.is_empty() {
             let cells = storage::table_cells(&self.conn)?;
@@ -380,10 +434,19 @@ impl Workbook {
     /// wrong totals (#285, #286): it gets the note, and every formula over a Table waits. When
     /// this fails those cells are shown as out of date all the same, and the next change writes the
     /// marks: it must not keep the file from opening.
-    pub(crate) fn doubt_shown_rows(&mut self) {
+    ///
+    /// A cell in use without any result waits too. Versions up to 0.6.0 dropped the results of
+    /// formulas on hidden sheets, and the sheets kept showing the earlier ones (#393).
+    /// Nor are they marked in the file when it could not be `mended` ([`crate::mend`]): the next
+    /// opening goes by what is missing there.
+    pub(crate) fn doubt_shown_rows(&mut self, mended: bool) {
         let noted = shown_rows(&self.conn);
         self.shown_rows = noted.clone();
-        if noted.as_ref().is_some_and(BTreeSet::is_empty) {
+        let lost = self.without_result().unwrap_or_else(|e| {
+            eprintln!("alephgrid-core: could not tell which formulas have no result: {e:#}");
+            BTreeSet::new()
+        });
+        if mended && noted.as_ref().is_some_and(BTreeSet::is_empty) && lost.is_empty() {
             return;
         }
         self.doubted = match &noted {
@@ -391,11 +454,27 @@ impl Workbook {
             // Any Table, when it cannot be told which are sorted or filtered.
             None => self.sorted_or_filtered().or_else(|_| storage::user_tables(&self.conn).map(|all| all.iter().map(|t| t.to_lowercase()).collect())).unwrap_or_default(),
         };
-        let doubted = self.doubted_cells(noted.is_none()).unwrap_or_else(|e| {
+        let mut doubted = self.doubted_cells(noted.is_none()).unwrap_or_else(|e| {
             eprintln!("alephgrid-core: could not tell which formulas read rows that were still shown, so all count: {e:#}");
             self.sheets().slot_cells().into_iter().map(|p| p.slot).collect()
         });
-        match self.mark_doubted(&doubted) {
+        let without = lost.clone();
+        doubted.extend(lost);
+        if !mended {
+            // A number from an address that was out of date as well.
+            let late: Vec<u32> = match self.shown_too_late(u64::MAX) {
+                Ok(late) => late.into_keys().collect(),
+                Err(e) => {
+                    eprintln!("alephgrid-core: could not tell which numbers come from an address that was out of date, so all are held back: {e:#}");
+                    self.sheets().slot_cells().into_iter().map(|p| p.slot).collect()
+                }
+            };
+            let held: BTreeSet<u32> = without.into_iter().chain(late).collect();
+            doubted.extend(&held);
+            self.unmended = Some(held);
+        }
+        let marked = if mended { self.mark_doubted(&doubted) } else { Err(anyhow!("the formulas on hidden sheets were not checked")) };
+        match marked {
             Ok(()) => self.doubted.clear(),
             Err(e) => {
                 eprintln!("alephgrid-core: could not mark the formulas over rows that were still shown: {e:#}");
@@ -404,6 +483,17 @@ impl Workbook {
                 self.load_waiting();
             }
         }
+    }
+
+    /// The cells in use that have no result and do not wait for one.
+    pub(crate) fn without_result(&self) -> Result<BTreeSet<u32>> {
+        let mut lost: BTreeSet<u32> = storage::table_cells(&self.conn)?.into_iter().filter(|c| c.value.is_none() && !self.waiting.contains_key(&c.slot)).map(|c| c.slot).collect();
+        // Those of deleted formulas are kept for undo and are on no sheet.
+        if !lost.is_empty() {
+            let in_use: BTreeSet<u32> = self.sheets().slot_cells().into_iter().map(|p| p.slot).collect();
+            lost.retain(|slot| in_use.contains(slot));
+        }
+        Ok(lost)
     }
 
     /// The Tables, in lower case, whose grid need not show every record in the stored order.
@@ -420,7 +510,8 @@ impl Workbook {
         let in_use: BTreeSet<u32> = self.sheets().slot_cells().into_iter().map(|p| p.slot).collect();
         let cells = storage::table_cells(&self.conn)?;
         let counts = |r: Reads| self.doubts(&r) || all && (r.always || !r.tables.is_empty());
-        Ok(cells.iter().filter(|c| c.value.is_some() && in_use.contains(&c.slot) && counts(places.reads(&c.formula, None))).map(|c| c.slot).collect())
+        // One in a circle has no other result to wait for.
+        Ok(cells.iter().filter(|c| c.value.is_some() && !crate::links::is_circle(c) && in_use.contains(&c.slot) && counts(places.reads(&c.formula, None))).map(|c| c.slot).collect())
     }
 
     /// Have `cells` wait and note that no Table shows other rows, in one transaction.
@@ -504,8 +595,10 @@ impl Workbook {
     }
 
     fn set_shown_rows(&mut self, tables: BTreeSet<String>) -> Result<()> {
-        if self.shown_rows.as_ref() != Some(&tables) {
-            storage::meta_set(&self.conn, SHOWN_ROWS, &serde_json::to_string(&tables)?)?;
+        // The note would say that this version saw to everything.
+        if self.unmended.is_none() && self.shown_rows.as_ref() != Some(&tables) {
+            let note = ShownRows { at: storage::revision(&self.conn)?, tables: tables.clone() };
+            note_shown(&self.conn, &note)?;
             self.shown_rows = Some(tables);
         }
         Ok(())
@@ -533,13 +626,18 @@ impl Workbook {
     /// A change was committed: it wrote the marks that could not be written before.
     pub(crate) fn doubts_settled(&mut self) {
         self.doubted.clear();
-        if !std::mem::take(&mut self.unsaved).is_empty() {
+        // What the check did not see is still marked in memory only.
+        let held = self.unmended.clone().unwrap_or_default();
+        // Contents that came in place of others end the check that failed on those.
+        let told = self.shared().marks_unsaved.load(Ordering::SeqCst);
+        if std::mem::replace(&mut self.unsaved, held) != self.unsaved || self.unmended.is_some() || told {
             self.show_waiting(self.waiting.clone());
         }
     }
 
     fn show_waiting(&mut self, waiting: Waiting) {
-        self.shared().marks_unsaved.store(!self.unsaved.is_empty(), Ordering::SeqCst);
+        self.shared().marks_unsaved.store(!self.unsaved.is_empty() || self.unmended.is_some(), Ordering::SeqCst);
+        self.mark_data_tables();
         self.sheets().set_waiting(waiting.keys().chain(&self.unsaved).copied().collect());
         self.waiting = waiting;
     }

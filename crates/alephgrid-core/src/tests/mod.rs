@@ -11,6 +11,7 @@ mod capabilities;
 mod formula_route;
 mod charts;
 mod gridfeatures;
+mod hiddensheets;
 mod pagesetup;
 mod pivots;
 mod formulas;
@@ -163,3 +164,9 @@ mod analysis;
 mod catalog;
 
 mod hiddenguard;
+
+mod hidden070;
+
+mod hiddendoubt;
+
+mod watch;

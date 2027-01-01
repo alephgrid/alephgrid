@@ -26,7 +26,7 @@ pub(crate) mod series;
 pub use layout::{Axis, ColorFilter, ColorOf, RangeColors, LineSize, MergeMode, SheetLayout, GRID_COLUMN_WIDTH, GRID_ROW_HEIGHT, MAX_LAYOUT_ROWS};
 pub use find::{SheetMatches, SheetReplacePreview, SheetReplaced, SheetSearch, SortBy, SortOn};
 pub(crate) use find::MAX_LIST;
-pub(crate) mod links;
+mod links;
 mod pivots;
 mod r1c1;
 mod linebreaks;
@@ -41,7 +41,7 @@ mod cellstyles;
 pub use cellstyles::NamedCellStyle;
 pub(crate) use format::is_hex_color;
 pub use links::{Anchor, SlotCell, LINK_SHEET, MAX_SPILL_CELLS};
-pub(crate) use links::{mentions_link_sheet, slot_input, slot_of, BLANK_CELL, BLOCK_SHEET, POINT_COLUMN};
+pub(crate) use links::{Feeding, SPILL_PREFIX, mentions_link_sheet, slot_input, slot_of, BLANK_CELL, BLOCK_SHEET, POINT_COLUMN};
 pub use editing::{CellArea, CellDetail, CellError, FillDirection, FormulaProblem, NamedRange, PastedBorder, PastedCell, PasteMode, PasteShape};
 
 const LANG: &str = "en";
@@ -168,6 +168,8 @@ pub struct Sheets {
     refusals: std::collections::HashMap<u32, String>,
     /// Table cells whose result is out of date, by slot (see `recalc.rs`).
     waiting: std::collections::HashSet<u32>,
+    /// The data tables: their results count as waiting too when they may be from an earlier state.
+    data_tables: Vec<trace::DataTableCells>,
     /// Them and every cell that reads one, worked out when asked (see `trace.rs`).
     waiting_cells: std::sync::OnceLock<std::collections::HashSet<(u32, i32, i32)>>,
     /// Where the Tables are and the names pointing into them (see `reads_table_area`).
@@ -284,6 +286,7 @@ impl Sheets {
             carried: Vec::new(),
             refusals: Default::default(),
             waiting: Default::default(),
+            data_tables: Default::default(),
             waiting_cells: Default::default(),
             table_areas: Vec::new(),
             table_names: Vec::new(),
@@ -1489,7 +1492,7 @@ impl Sheets {
                 let mut copy = UserModel::from_bytes(&m.to_bytes(), LANG).map_err(|e| anyhow!(e))?;
                 copy.set_hidden_formulas(self.hidden_formulas.clone());
                 for placed in self.slot_cells() {
-                    let Some((index, _)) = self.visible_sheet(&placed.cell.sheet) else { continue };
+                    let Some((index, _)) = self.calculated_sheet(&placed.cell.sheet) else { continue };
                     let (row, column) = (placed.cell.row as i32, placed.cell.column as i32);
                     let shown = m.get_formatted_cell_value(index, row, column).unwrap_or_default();
                     let value = match (m.get_cell_type(index, row, column), m.get_model().get_cell_value_by_index(index, row, column)) {

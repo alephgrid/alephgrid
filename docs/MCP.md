@@ -94,10 +94,10 @@ take some seconds (#322):
 ```
 
 Each entry is `[row, column]` in the sheet, counted from 0: `[0, 1]` is B1. Read the range again to
-get the new values. `waiting_cells` is the number of such cells in the whole result, and `stale` lists
-those among the rows shown. Each page of `fetch_result` lists the cells among its own rows, and says
-`"exact": false` even if it has none. Both are absent when no cell waited. The receipt, the ledger
-entry and `verify_result` give only the number: `"exact": false, "waiting_cells": 1`.
+get the new values, except when they come from a slow data table (see below). `waiting_cells` is the number of such
+cells in the whole result, and `stale` lists those among the rows shown. Each page of `fetch_result` lists the
+cells among its own rows, and says `"exact": false` even if it has none. Both are absent when no cell waited. The
+receipt, the ledger entry and `verify_result` give only the number: `"exact": false, "waiting_cells": 1`.
 
 A Table can have a formula column that reads a sheet cell. While that cell waits, the rows hold values
 worked out from its earlier result. `preview_table`, `read_range`, `run_query`, `run_saved_query` and
@@ -112,6 +112,15 @@ rows are still marked after about a minute, they may never settle, because a cel
 every calculation (for example, it goes by `RAND()` and by a total over the same rows). An agent should stop then,
 and report the values as not final.
 
+**A slow data table does not settle by itself.** When a data table needs too long to follow a change (more than
+1.5 seconds for all tables together, or more than 300,000 formulas in the workbook), its results stay as they
+were. They are marked, and so are the cells and rows that read them. Reading again never helps. A person must
+choose *Recalculate* on the sheet of the data table: in the message shown there, or *Recalculate tables* under
+*Data → What-if analysis → Data table…*. A hidden sheet must be shown first. Data tables that read each other may
+need it more than once, and those that read each other in a circle stay marked. The next change of something that
+the table reads can bring the marks back; with more than 300,000 formulas any change of a sheet does. An agent
+cannot do this. It should tell the person which cells are marked.
+
 `exact` is true when no cell waited, the result was not cut short (`truncated`), no Table in it was
 sorted or filtered by formula results that are out of date, and no column in it reads a cell that waits. In
 the last two cases `details.outdated` says why, and whether reading again helps; the pages, the receipt,
@@ -121,10 +130,12 @@ Some earlier values are not marked yet, and are given as exact:
 
 - totals over a Table whose column reads a waiting cell (#361);
 - formulas over a Table that use a waiting cell, for example as a condition;
-- cells that depend on a waiting cell through a hidden sheet, `INDIRECT` or `OFFSET`;
+- cells that depend on a waiting cell through `INDIRECT` or `OFFSET`;
 - cells at the end of a long chain of formulas that runs up or to the left, over more than 40 cells;
-- in a workbook with more than 300,000 formulas in its sheets, all cells that only depend on a waiting cell;
-- in a workbook that is calculated by hand, cells that were not calculated since a change (#392).
+- in a workbook that is calculated by hand, cells that were not calculated since a change (#392);
+- in a workbook with more than 300,000 formulas on its visible sheets, or as many on hidden ones, cells that
+  read the results of a slow data table, also results of another data table. Only the results of the slow data
+  table itself are marked there.
 
 Rows whose columns read such a cell are not marked either. Samples of values, key figures and checks do not say
 whether they wait.
@@ -132,7 +143,8 @@ whether they wait.
 An answer can also be marked although nothing it shows waited: when some cell of the workbook waits and the sheets
 are being changed at that moment, and when a read takes long and the workbook changes meanwhile. A query or an
 analysis is marked for a later change only if a cell of the workbook waited when it began, or the change came just
-as it began.
+as it began. In a workbook with more than 300,000 formulas on its visible sheets, or as many on hidden ones, every
+formula cell is marked while a result over a Table waits. A slow data table does not cause that.
 
 ## Changing a workbook
 
