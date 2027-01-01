@@ -478,6 +478,10 @@ Regression: alephgrid-core `tests::steps`, with steps as 0.6.0 stored them.
   `UserModel::step_formulas` which formulas and names undoing or redoing it would write. Alephgrid looks with
   both, before it replays a step, whether each formula would read the cells that it read before.
 - `user_model/steps.rs`: `UserModel::set_hidden_by_id` hides or shows a sheet by its stable id.
+- `user_model/common.rs`: `UserModel::new_sheet_called` adds a sheet that has its name from the start. With
+  `new_sheet` and a rename, a formula that named a deleted `Sheet1` went over to the new sheet, which was called
+  that for a moment. Undo then gave the new sheet that name back, and took formulas along that read a deleted
+  sheet with its later name.
 - `new_empty.rs`, `cut_paste.rs`: a name that belongs to a deleted sheet stays in the workbook for undo. Renaming
   another sheet, and cut and paste, leave it as it was.
 

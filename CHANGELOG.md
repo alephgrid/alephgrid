@@ -86,7 +86,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   pasted a cell over one, also in calculated columns. Now each formula comes back as it was, with its result.
   This is so after Redo and another Undo, and when the workbook was closed in between. Web addresses on the
   cells of a deleted sheet come back too.
-  - A sheet that was deleted in 0.7.0 or earlier comes back with the `#REF!` that its formulas have by then.
+  - A sheet that was deleted in an earlier version comes back with the `#REF!` that its formulas have by then.
+  - When you delete the first or last row or column of a range that a formula over a Table reads, the formula
+    shows `#REF!` until you undo that or enter the range again. Before, it kept the old address and could
+    show a wrong number later, with no mark.
   - Undo of the step that added a sheet is refused when formulas over Tables on other sheets read that sheet,
     as deleting it is. The message names them.
 - **Undo no longer brings back a formula that reads other cells than before** (#433). This happened when rows,
@@ -95,7 +98,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   a deleted sheet, with a calculated column that was deleted, changed or made values, and with named ranges.
   Now Undo is refused then and changes nothing. The message names the sheet and the later change, for example:
   "rows, columns or cells of “Report” were moved since (“insert rows”), and formulas on “Calc” read them".
-  Undo that change first. This holds for steps that were made in 0.7.0 as well.
+  Undo that change first. This holds for steps that were made in earlier versions as well.
   - When a new sheet has the name of the deleted one, the message says so: rename the new sheet, and undo again.
   - A deleted sheet comes back also when the tab on its left was deleted since.
 - **Undo and Redo work on hidden sheets** (#435). A change of a Table on a hidden sheet could not be undone:
