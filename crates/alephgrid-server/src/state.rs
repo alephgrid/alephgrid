@@ -2491,10 +2491,10 @@ pub fn migrate_to_spaces(data_dir: &Path, store: &crate::auth::Store) -> Result<
     if legacy_path.exists() {
         std::fs::rename(&legacy_path, data_dir.join(".control").join("workspaces.json.migrated"))?;
         alephgrid_core::storage::sync_dir(data_dir);
-        tracing::info!("migrated {} to spaces", alephgrid_core::words::counted(legacy.len() as u64, "workspace"));
+        tracing::info!(target: "alephgrid", "migrated {} to spaces", alephgrid_core::words::counted(legacy.len() as u64, "workspace"));
     }
     if moved > 0 {
-        tracing::info!("placed {} into spaces", alephgrid_core::words::counted(moved as u64, "workbook"));
+        tracing::info!(target: "alephgrid", "placed {} into spaces", alephgrid_core::words::counted(moved as u64, "workbook"));
     }
     Ok(())
 }
