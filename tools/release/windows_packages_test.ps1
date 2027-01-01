@@ -8,8 +8,8 @@
 # settings of winget and the PATH. Run it from the repository root. It publishes nothing.
 #
 # winget is tested twice: as in a normal terminal, and as in an administrator's terminal. For the first,
-# the script starts itself again without administrator rights, as `winget-try` and `winget-person`.
-param([Parameter(Mandatory = $true)][ValidateSet("scoop", "winget", "winget-try", "winget-person")][string]$With)
+# the script starts itself again without administrator rights, as `winget-person`.
+param([Parameter(Mandatory = $true)][ValidateSet("scoop", "winget", "winget-person")][string]$With)
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"   # the progress bar makes downloads very slow
@@ -44,12 +44,24 @@ function Find-Leftovers {
         ForEach-Object { $_.FullName })
 }
 
+# Windows marks files from the internet (the stream Zone.Identifier), and then asks before it opens them.
+# This is a fact to know, not a failure.
+function Show-Mark($Path) {
+    $target = (Get-Item -LiteralPath $Path).Target | Select-Object -First 1
+    if ($target) { Write-Host "    a link to $target"; $Path = $target }
+    if (Get-Item -LiteralPath $Path -Stream Zone.Identifier -ErrorAction SilentlyContinue) {
+        Write-Host "    mark of the web: YES. It says:"
+        Get-Content -LiteralPath $Path -Stream Zone.Identifier | ForEach-Object { Write-Host "        $_" }
+    } else { Write-Host "    mark of the web: none" }
+}
+
 # The program as a person uses it: from the PATH, in their own folder, without options for the data.
 function Use-Program {
     Update-Path
     $found = Get-Command alephgrid -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     Check $found "alephgrid is on the PATH"
     Write-Host "    $($found.Source)"
+    if ($With -ne "scoop") { Show-Mark $found.Source }
     $reported = & $found.Source --version
     Check ($reported -eq "alephgrid $version") "it reports `"$reported`""
 
@@ -57,22 +69,49 @@ function Use-Program {
     $free = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
     $free.Start(); $port = $free.LocalEndpoint.Port; $free.Stop()
     [void](New-Item -ItemType Directory -Force $person)
-    $started = Start-Process $found.Source "--port $port --no-browser" -WorkingDirectory $person -PassThru -WindowStyle Hidden
+    # As a terminal starts it: without the Windows shell, which can open a window with a question and wait.
+    $how = New-Object Diagnostics.ProcessStartInfo($found.Source, "--port $port --no-browser")
+    $how.WorkingDirectory = $person
+    $how.UseShellExecute = $false
+    $how.CreateNoWindow = $true
+    $how.RedirectStandardOutput = $true
+    $how.RedirectStandardError = $true
+    $outputs = @("out", "err" | ForEach-Object { Join-Path $env:TEMP "server-$With-$_.txt" })
+    $files = @($outputs | ForEach-Object { [IO.File]::Create($_) })
+    $page = $null; $config = ""; $why = "no answer"; $copies = @()
+    $started = [Diagnostics.Process]::Start($how)
     try {
-        $page = $null
-        foreach ($i in 1..60) {
-            try { $page = Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$port/"; break } catch { Start-Sleep 1 }
+        $copies = @($started.StandardOutput.BaseStream.CopyToAsync($files[0]), $started.StandardError.BaseStream.CopyToAsync($files[1]))
+        $until = (Get-Date).AddSeconds(45)
+        while (-not $config -and (Get-Date) -lt $until) {
+            try {
+                $page = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "http://127.0.0.1:$port/"
+                $config = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "http://127.0.0.1:$port/api/config").Content
+            } catch { $why = $_.Exception.Message; Start-Sleep 1 }
         }
-        Check ($page -and $page.StatusCode -eq 200 -and $page.Content -match "<html") "the server starts and serves its page"
-        $config = (Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$port/api/config").Content
-        Check ($config.Contains("`"version`":`"$version`"")) "the server says it is $version"
+        if (-not $config) {
+            Write-Host "    the last request: $why"
+            if ($started.HasExited) { Write-Host "    the program ended by itself, with exit code $($started.ExitCode)" }
+            Write-Host "    open windows:"
+            Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { Write-Host "        $($_.ProcessName): $($_.MainWindowTitle)" }
+        }
     } finally {
         # Scoop starts the program through a small one of its own, so there can be two. None ran before.
         foreach ($p in @(Get-Programs) + $started) {
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
             try { [void]$p.WaitForExit(20000) } catch { Write-Host "    $($_.Exception.Message)" }
         }
+        foreach ($copy in $copies) { try { [void]$copy.Wait(5000) } catch { Write-Host "    $($_.Exception.Message)" } }
+        $files | ForEach-Object { $_.Dispose() }
     }
+    $served = $page -and $page.StatusCode -eq 200 -and $page.Content -match "<html"
+    $right = $config.Contains("`"version`":`"$version`"")
+    if (-not ($served -and $right)) {
+        Write-Host "    what the program printed:"
+        Get-Content $outputs | ForEach-Object { Write-Host "        $_" }
+    }
+    Check $served "the server starts and serves its page"
+    Check $right "the server says it is $version"
     Check ((Get-Programs).Count -eq 0) "it is stopped"
     Check (Test-Path "$person\alephgrid-data") "its data is in the folder where it was started"
 }
@@ -221,46 +260,42 @@ function Test-Package($Winget, $Scope) {
     Show-Data
 }
 
-# Starts this script again without administrator rights, waits for it and shows what it said.
-# Returns its exit code, or nothing if it did not start or did not end in time.
-function Invoke-Normal($Way, $Mode, $Seconds) {
-    $dir = Join-Path $env:TEMP "normal-terminal\$Way-$Mode"
+# Starts this script again as `winget-person`, without administrator rights, waits for it and shows what
+# it said. Returns its exit code, or nothing if it did not start or did not end in time. Only a task in
+# the session of the desktop has the rights of a normal terminal on this machine: a task without a
+# session (S4U) and `runas /trustlevel` keep the high label (pipeline 575).
+function Invoke-Normal($Seconds) {
+    $dir = Join-Path $env:TEMP "normal-terminal"
     [void](New-Item -ItemType Directory -Force $dir)
-    # Neither way waits or gives back the output, so a small command file writes both to files.
+    # A task does not give back the output, so a small command file writes it and the exit code to files.
     @"
 @echo off
 cd /d "$repo"
 set "PACKAGES_TEST_DIR=$dir"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\release\windows_packages_test.ps1 $Mode > "$dir\said.txt" 2>&1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\release\windows_packages_test.ps1 winget-person > "$dir\said.txt" 2>&1
 >"$dir\code.tmp" echo %errorlevel%
 move /y "$dir\code.tmp" "$dir\code.txt" >nul
 "@ -replace "`r?`n", "`r`n" | Set-Content -Encoding Ascii "$dir\run.cmd"
 
-    $task = "packages-test-$Mode"
+    $task = "packages-test"
+    $start = Get-Date
     try {
-        if ($Way -eq "runas") {
-            Run { runas.exe /trustlevel:0x20000 "cmd.exe /c $dir\run.cmd" }
-        } else {
-            $logon = if ($Way -eq "task-S4U") { "S4U" } else { "Interactive" }
-            $who = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType $logon -RunLevel Limited
-            $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c $dir\run.cmd"
-            [void](Register-ScheduledTask -TaskName $task -Action $action -Principal $who -Force)
-            Start-ScheduledTask -TaskName $task
-        }
-        $until = (Get-Date).AddSeconds($Seconds)
-        while (-not (Test-Path "$dir\code.txt") -and (Get-Date) -lt $until) { Start-Sleep 1 }
+        $who = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+        $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c $dir\run.cmd"
+        [void](Register-ScheduledTask -TaskName $task -Action $action -Principal $who -Force)
+        Start-ScheduledTask -TaskName $task
+        while (-not (Test-Path "$dir\code.txt") -and ((Get-Date) - $start).TotalSeconds -lt $Seconds) { Start-Sleep 1 }
     } catch { Write-Host "    $($_.Exception.Message)" }
 
     $ended = Test-Path "$dir\code.txt"
     if (-not $ended -and (Test-Path "$dir\pid.txt")) { Run { taskkill.exe /F /T /PID ([int](Get-Content "$dir\pid.txt")) } }
-    if (Test-Path "$dir\said.txt") { Get-Content "$dir\said.txt" | ForEach-Object { Write-Host "  | $_" } } else { Write-Host "    it did not start" }
-    if ($Way -ne "runas") {
-        $info = Get-ScheduledTaskInfo -TaskName $task -ErrorAction SilentlyContinue
-        if ($info) { Write-Host ("    the task's last result: 0x{0:X8}" -f $info.LastTaskResult) }
-        Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
-    }
+    if (Test-Path "$dir\said.txt") { Get-Content "$dir\said.txt" | ForEach-Object { Write-Host "  | $_" } } else { Write-Host "    it did not start (is the user logged on to the desktop?)" }
+    $info = Get-ScheduledTaskInfo -TaskName $task -ErrorAction SilentlyContinue
+    if ($info) { Write-Host ("    the task's last result: 0x{0:X8}" -f $info.LastTaskResult) }
+    Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+    Write-Host ("    {0:N0} seconds, of at most $Seconds" -f ((Get-Date) - $start).TotalSeconds)
     if ($ended) { return [int](Get-Content "$dir\code.txt" | Select-Object -First 1) }
-    Write-Host "    no result within $Seconds seconds"
+    Write-Host "    it did not end in time"
 }
 
 function Test-Winget {
@@ -288,22 +323,13 @@ function Test-Winget {
     Write-Host "== 1. a normal terminal, without administrator rights"
     Write-Host "this job itself:"
     Show-Rights
-    $way = $null
-    foreach ($w in "task-S4U", "runas", "task-Interactive") {
-        Write-Host "-- does winget start with $w`?"
-        if ((Invoke-Normal $w "winget-try" 120) -eq 0) { $way = $w; break }
-    }
-    if (-not $way) {
-        Write-Host "NOT PROVEN: no way to start winget without administrator rights on this machine. The reasons are above."
-        exit 1
-    }
-    Write-Host "-- used: $way"
-    if ((Invoke-Normal $way "winget-person" 600) -ne 0) {
-        Write-Host "FAILED  the normal terminal, started with $way (the cause is above, in the lines with |)"
+    # The install took five seconds in pipeline 575, and the server has 45 to start.
+    if ((Invoke-Normal 180) -ne 0) {
+        Write-Host "FAILED  the normal terminal (the cause is above, in the lines with |)"
         Show-WingetLog
         exit 1
     }
-    Write-Host "ok  the normal terminal, started with $way"
+    Write-Host "ok  the normal terminal"
 
     Write-Host "== 2. an administrator's terminal, with --scope machine"
     Show-Rights
@@ -316,11 +342,6 @@ if ($env:PACKAGES_TEST_DIR) { Set-Content -Encoding Ascii "$env:PACKAGES_TEST_DI
 switch ($With) {
     "scoop" { Test-Scoop }
     "winget" { Test-Winget }
-    "winget-try" {
-        Assert-Normal
-        Check (Find-Winget) "winget starts"
-        exit 0
-    }
     "winget-person" {
         Assert-Normal
         $winget = Find-Winget
