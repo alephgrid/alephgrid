@@ -520,6 +520,116 @@ fn a_formula_that_is_cut_itself_keeps_its_text_and_value() {
     assert!(bad.is_empty(), "\n{}", bad.join("\n"));
 }
 
+/// D4:F6 with sums over each other and over A1, and a sum over the block in A8, as they read when
+/// the block is `down` and `right` of its place. `home` stands before an address on the sheet of A1,
+/// `away` before one in the block, each as the other side writes it.
+fn block(down: i32, right: i32, home: &str, away: &str) -> (Vec<(i32, i32, String)>, String) {
+    let at = |row: i32, column: i32| {
+        let letter = char::from(b'A' + (column - 1 + right) as u8);
+        (letter, row + down)
+    };
+    let to = |row, column| {
+        let (letter, row) = at(row, column);
+        format!("{letter}{row}")
+    };
+    let fixed = |row, column| {
+        let (letter, row) = at(row, column);
+        format!("${letter}${row}")
+    };
+    let cells = vec![
+        (4, 4, "1".to_string()),
+        (4, 5, "2".to_string()),
+        (4, 6, format!("={}*100", to(4, 4))),
+        (5, 4, "20".to_string()),
+        (5, 5, format!("=SUM({}:{})", to(4, 4), to(4, 5))),
+        (5, 6, format!("={}+{}*{home}A1", to(5, 4), fixed(4, 5))),
+        (6, 4, format!("={}+{}", to(4, 6), fixed(5, 6))),
+        (6, 5, format!("={}*2", fixed(5, 4))),
+        (6, 6, format!("={}-({}-{})", to(6, 5), to(6, 4), to(5, 5))),
+    ];
+    let sum = format!("=SUM({away}{}:{})+{away}{}", to(4, 4), to(6, 6), to(6, 6));
+    (cells, sum)
+}
+
+/// What the cells of `block` hold, in the same order, and the sum in A8.
+const BLOCK_HOLDS: [&str; 9] = ["1", "2", "100", "20", "3", "34", "134", "40", "-91"];
+const BLOCK_SUM: &str = "152";
+
+/// What is not as it must be when the block of `block` is there.
+fn misplaced(wb: &Workbook, when: &str, sheet: u32, (down, right): (i32, i32)) -> Vec<String> {
+    let (home, away) = if sheet == 0 { ("", "") } else { ("Calc!", "Other!") };
+    let (cells, sum) = block(down, right, home, away);
+    let mut want: Vec<(u32, i32, i32, String, &str)> =
+        cells.into_iter().zip(BLOCK_HOLDS).map(|((row, column, text), value)| (sheet, row + down, column + right, text, value)).collect();
+    want.push((0, 8, 1, sum, BLOCK_SUM));
+    // The cells that the block left are empty.
+    for (row, column) in (4..=6).flat_map(|r| (4..=6).map(move |c| (r, c))) {
+        if !want.iter().any(|w| (w.0, w.1, w.2) == (0, row, column)) {
+            want.push((0, row, column, String::new(), ""));
+        }
+    }
+    want.iter()
+        .filter_map(|(sheet, row, column, right, value)| {
+            let (r, c) = (*row as u32 - 1, *column as u32 - 1);
+            let got = (text(wb, *sheet, r, c), holds(wb, *sheet, r, c));
+            (got.0 != *right || got.1 != *value).then(|| format!("{when}: row {row}, column {column} is {got:?}, right is {right} with {value}"))
+        })
+        .collect()
+}
+
+/// A block moved by a row or a column covers a part of its old place. Every address moves once.
+#[test]
+fn a_cut_over_part_of_itself_moves_addresses_once() {
+    let mut bad = Vec::new();
+    for (sheet, down, right) in [(0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0), (0, 2, 0), (0, 0, 2), (0, 1, 1), (0, -2, -1), (0, 1, -2), (1, 0, 0), (1, 1, -1)] {
+        let mut t = TempWb::new();
+        t.wb.with_sheets(|s| s.create("Calc").and_then(|_| s.create("Other")).map(|_| ())).unwrap();
+        let (cells, sum) = block(0, 0, "", "");
+        let mut inputs: Vec<_> = cells.iter().map(|(row, column, f)| sheet_input(*row as u32 - 1, *column as u32 - 1, f)).collect();
+        inputs.extend([sheet_input(0, 0, "7"), sheet_input(7, 0, &sum)]);
+        t.wb.set_sheet_cells(0, &inputs).unwrap();
+        assert_eq!(misplaced(&t.wb, "as typed", 0, (0, 0)), Vec::<String>::new());
+
+        let name = format!("to sheet {sheet}, {down} down, {right} right");
+        let at = ((3 + down) as u32, (3 + right) as u32);
+        t.wb.with_sheets(|s| s.move_cells(0, area(3, 3, 3, 3), sheet, at).map(|_| ())).unwrap();
+        bad.extend(misplaced(&t.wb, &name, sheet, (down, right)));
+        let step = last_step(&t.wb);
+        t.wb.undo_step(Some(step), false).unwrap().unwrap();
+        bad.extend(misplaced(&t.wb, &format!("{name}, undone"), 0, (0, 0)));
+        t.wb.undo_step(Some(step), true).unwrap().unwrap();
+        bad.extend(misplaced(&t.wb, &format!("{name}, redone"), sheet, (down, right)));
+        open_again_and_change(&mut t, 0);
+        bad.extend(misplaced(&t.wb, &format!("{name}, opened again and a change"), sheet, (down, right)));
+    }
+    assert!(bad.is_empty(), "{} wrong\n{}", bad.len(), bad.join("\n"));
+}
+
+/// Two blocks as people have them: one row moved by a column, one column moved by two rows.
+#[test]
+fn a_row_moved_by_one_column_and_a_column_moved_by_two_rows() {
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("Calc").map(|_| ())).unwrap();
+    let typed = [(0, 5, "1"), (0, 6, "2"), (0, 7, "=F1*100"), (0, 0, "10"), (1, 0, "20"), (2, 0, "30"), (3, 0, "=A2*1"), (4, 0, "=SUM(A1:A2)")];
+    t.wb.set_sheet_cells(0, &typed.map(|(r, c, f)| sheet_input(r, c, f))).unwrap();
+    let got = |t: &TempWb, cells: [(u32, u32); 3]| cells.map(|(r, c)| (text(&t.wb, 0, r, c), holds(&t.wb, 0, r, c)));
+    let pair = |f: &str, v: &str| (f.to_string(), v.to_string());
+    let before = [pair("=F1*100", "100"), pair("=A2*1", "20"), pair("=SUM(A1:A2)", "30")];
+    let after = [pair("=G1*100", "100"), pair("=A4*1", "20"), pair("=SUM(A3:A4)", "30")];
+    let (old, new) = ([(0, 7), (3, 0), (4, 0)], [(0, 8), (5, 0), (6, 0)]);
+    t.wb.with_sheets(|s| s.move_cells(0, area(0, 5, 1, 3), 0, (0, 6)).map(|_| ())).unwrap();
+    let first = last_step(&t.wb);
+    t.wb.with_sheets(|s| s.move_cells(0, area(0, 0, 5, 1), 0, (2, 0)).map(|_| ())).unwrap();
+    let second = last_step(&t.wb);
+    assert_eq!(got(&t, new), after, "after the cuts");
+    t.wb.undo_step(Some(second), false).unwrap().unwrap();
+    t.wb.undo_step(Some(first), false).unwrap().unwrap();
+    assert_eq!(got(&t, old), before, "undone");
+    t.wb.undo_step(Some(first), true).unwrap().unwrap();
+    t.wb.undo_step(Some(second), true).unwrap().unwrap();
+    assert_eq!(got(&t, new), after, "redone");
+}
+
 // ------------------------------------------------------------------ files and steps of 0.7.0
 
 /// E1 holds `typed`. The file is then as 0.7.0 left it: the same numbers, and the text without the

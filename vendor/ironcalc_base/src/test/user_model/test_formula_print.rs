@@ -413,3 +413,132 @@ fn a_cut_changes_addresses_only() {
         }
     }
 }
+
+/// D4:F6 with sums over each other and over A1, and a sum over the block in A8, as they read when
+/// the block is `down` and `right` of its place. `home` stands before an address on the sheet of A1,
+/// `away` before one in the block, each as the other side writes it.
+fn block(down: i32, right: i32, home: &str, away: &str) -> (Vec<(i32, i32, String)>, String) {
+    let at = |row: i32, column: i32| {
+        let letter = char::from(b'A' + (column - 1 + right) as u8);
+        (letter, row + down)
+    };
+    let to = |row, column| {
+        let (letter, row) = at(row, column);
+        format!("{letter}{row}")
+    };
+    let fixed = |row, column| {
+        let (letter, row) = at(row, column);
+        format!("${letter}${row}")
+    };
+    let cells = vec![
+        (4, 4, "1".to_string()),
+        (4, 5, "2".to_string()),
+        (4, 6, format!("={}*100", to(4, 4))),
+        (5, 4, "20".to_string()),
+        (5, 5, format!("=SUM({}:{})", to(4, 4), to(4, 5))),
+        (5, 6, format!("={}+{}*{home}A1", to(5, 4), fixed(4, 5))),
+        (6, 4, format!("={}+{}", to(4, 6), fixed(5, 6))),
+        (6, 5, format!("={}*2", fixed(5, 4))),
+        (6, 6, format!("={}-({}-{})", to(6, 5), to(6, 4), to(5, 5))),
+    ];
+    let sum = format!("=SUM({away}{}:{})+{away}{}", to(4, 4), to(6, 6), to(6, 6));
+    (cells, sum)
+}
+
+/// What the cells of `block` hold, in the same order, and the sum in A8.
+const BLOCK_HOLDS: [&str; 9] = ["1", "2", "100", "20", "3", "34", "134", "40", "-91"];
+const BLOCK_SUM: &str = "152";
+
+/// What is not as it must be when the block of `block` is there.
+fn misplaced(
+    model: &UserModel,
+    when: &str,
+    sheet: u32,
+    (down, right): (i32, i32),
+) -> Vec<String> {
+    let (home, away) = if sheet == 0 { ("", "") } else { ("Sheet1!", "Sheet2!") };
+    let (cells, sum) = block(down, right, home, away);
+    let mut want: Vec<(u32, i32, i32, String, &str)> = cells
+        .into_iter()
+        .zip(BLOCK_HOLDS)
+        .map(|((row, column, text), value)| (sheet, row + down, column + right, text, value))
+        .collect();
+    want.push((0, 8, 1, sum, BLOCK_SUM));
+    // The cells that the block left are empty.
+    for row in 4..=6 {
+        for column in 4..=6 {
+            if !want.iter().any(|w| (w.0, w.1, w.2) == (0, row, column)) {
+                want.push((0, row, column, String::new(), ""));
+            }
+        }
+    }
+    want.iter()
+        .filter_map(|(sheet, row, column, text, value)| {
+            let got = (
+                model.get_cell_content(*sheet, *row, *column).unwrap(),
+                holds(model, *sheet, *row, *column),
+            );
+            (got.0 != *text || got.1 != *value).then(|| {
+                format!("{when}: row {row}, column {column} is {got:?}, right is {text} with {value}")
+            })
+        })
+        .collect()
+}
+
+/// The paste comes before the other formulas are looked at, and the target can cover a part of the
+/// source. In each direction and on both axes, and at the same place of another sheet.
+#[test]
+fn a_cut_over_part_of_itself_moves_addresses_once() {
+    let mut ways: Vec<(u32, i32, i32)> = (-2..=2)
+        .flat_map(|down| (-2..=2).map(move |right| (0, down, right)))
+        .filter(|way| *way != (0, 0, 0))
+        .collect();
+    ways.extend([(1, 0, 0), (1, 1, -1)]);
+    let mut bad = Vec::new();
+    for (sheet, down, right) in ways {
+        let mut model = new_empty_user_model();
+        model.new_sheet().unwrap();
+        let (cells, sum) = block(0, 0, "", "");
+        model.set_user_input(0, 1, 1, "7").unwrap();
+        for (row, column, text) in &cells {
+            model.set_user_input(0, *row, *column, text).unwrap();
+        }
+        model.set_user_input(0, 8, 1, &sum).unwrap();
+        assert_eq!(misplaced(&model, "as typed", 0, (0, 0)), Vec::<String>::new());
+
+        let name = format!("to sheet {sheet}, {down} down, {right} right");
+        let at = (4 + down, 4 + right);
+        carry(&mut model, (4, 4, 6, 6), sheet, at, true);
+        bad.extend(misplaced(&model, &name, sheet, (down, right)));
+        model.undo().unwrap();
+        bad.extend(misplaced(&model, &format!("{name}, undone"), 0, (0, 0)));
+        model.redo().unwrap();
+        bad.extend(misplaced(&model, &format!("{name}, redone"), sheet, (down, right)));
+    }
+    assert!(bad.is_empty(), "{} wrong\n{}", bad.len(), bad.join("\n"));
+}
+
+/// Two blocks as people have them: one row moved by a column, one column moved by two rows.
+#[test]
+fn a_row_moved_by_one_column_and_a_column_moved_by_two_rows() {
+    let mut model = new_empty_user_model();
+    for (column, text) in [(6, "1"), (7, "2"), (8, "=F1*100")] {
+        model.set_user_input(0, 1, column, text).unwrap();
+    }
+    for (row, text) in [(1, "10"), (2, "20"), (3, "30"), (4, "=A2*1"), (5, "=SUM(A1:A2)")] {
+        model.set_user_input(0, row, 1, text).unwrap();
+    }
+    carry(&mut model, (1, 6, 1, 8), 0, (1, 7), true);
+    carry(&mut model, (1, 1, 5, 1), 0, (3, 1), true);
+    let got = |row, column| {
+        (
+            model.get_cell_content(0, row, column).unwrap(),
+            holds(&model, 0, row, column),
+        )
+    };
+    let want = |text: &str, value: &str| (text.to_string(), value.to_string());
+    assert_eq!(
+        [got(1, 9), got(6, 1), got(7, 1)],
+        [want("=G1*100", "100"), want("=A4*1", "20"), want("=SUM(A3:A4)", "30")]
+    );
+}
