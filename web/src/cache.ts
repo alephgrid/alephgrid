@@ -1,4 +1,5 @@
 import type { Rpc } from "./api";
+import { Kept, type Was } from "./known";
 import type { CellValue, Params, RowBlock, SheetCell } from "./types";
 import type { CellStyle } from "./protocol";
 
@@ -16,7 +17,8 @@ export const MAX_SHEET_ROWS = 1_048_576;
 
 /** What the cache needs from the connection (an `Rpc`, or a fake in tests). */
 export interface FetchRpc {
-  call(op: "fetch", params: Params<"fetch">): Promise<RowBlock>;
+  /** `place`: names the arrangement of rows and columns in which these were read. */
+  call(op: "fetch", params: Params<"fetch">): Promise<RowBlock & { place?: string }>;
   /** The latest change of the workbook that was announced. */
   revisions?: { readonly last: number };
 }
@@ -186,6 +188,8 @@ abstract class BlockCache<B extends CachedBlock> {
   protected abstract read(k: number, rb: number, cb: number, start: Start, live: () => boolean): Promise<B | null>;
   /** The latest change of the workbook that was announced. */
   protected abstract get heard(): number;
+  /** A block is not in the cache any more, or not shown. What was read stays known (see `Kept`). */
+  protected abstract keepBlock(k: number, b: B): void;
 
   /** This cache as it is now: what is read or dropped later changes nothing in it. Its blocks are the same ones, so an
    *  entry of this client in a Table's row is in both. */
@@ -196,10 +200,16 @@ abstract class BlockCache<B extends CachedBlock> {
       upTo = Math.min(upTo, (this.blocks.get(k) ?? this.stale.get(k))?.rev ?? upTo);
     }
     this.lent = true;
-    return Object.assign(Object.create(Object.getPrototypeOf(this)) as this, this, { upTo });
+    return Object.assign(Object.create(Object.getPrototypeOf(this)) as this, this, { upTo, readTo: this.heard });
   }
   /** Of a picture: what was on the screen had every change of the workbook up to this one. */
   upTo = 0;
+  /** Of a picture: nothing in it was read after this change. */
+  protected readTo = Infinity;
+  /** The person goes to another sheet. */
+  leave(): void { for (const [k, b] of [...this.stale, ...this.blocks].sort((x, y) => x[1].used - y[1].used)) this.keepBlock(k, b); }
+  /** Whether the grid shows the cell, or others of its block; read or not. */
+  shows(r: number, c: number): boolean { return this.isVisible(key(Math.floor(r / ROW_BLOCK), Math.floor(c / COL_BLOCK))); }
   private keep(): void {
     if (!this.lent) return;
     this.blocks = new Map(this.blocks);
@@ -347,6 +357,7 @@ abstract class BlockCache<B extends CachedBlock> {
     candidates.sort((a, b) => Number(b.far) - Number(a.far) || Number(a.fresh) - Number(b.fresh) || a.used - b.used);
     for (const c of candidates) {
       if (this.total <= this.maxBytes) break;
+      this.keepBlock(c.k, (c.fresh ? this.blocks : this.stale).get(c.k)!);
       if (c.fresh) this.dropFresh(c.k);
       else this.dropStale(c.k);
     }
@@ -387,6 +398,9 @@ interface RowsBlock extends CachedBlock {
   ids: number[];
   /** The table generation its positions were read at (NaN when its parts disagree). */
   gen: number;
+  /** See `FetchRpc`. */
+  place?: string;
+  part?: boolean;
 }
 
 /** Block cache for the records of a table's view, by view position and view column. */
@@ -399,11 +413,22 @@ export class RowCache extends BlockCache<RowsBlock> {
   private known = { generation: NaN, ids: new Map<number, number>() };
   private own = new OwnWrites<CellValue>();
 
-  constructor(private rpc: FetchRpc, onLoaded: () => void, onError: (e: Error) => void, options: { maxBytes?: number } = {}) {
+  constructor(private rpc: FetchRpc, onLoaded: () => void, onError: (e: Error) => void, private options: { maxBytes?: number; kept?: KeptRows } = {}) {
     super(onLoaded, onError, options);
   }
 
   protected get heard(): number { return this.rpc.revisions?.last ?? 0; }
+  protected keepBlock(k: number, b: RowsBlock): void { if (b.place !== undefined) this.options.kept?.put(`${b.place}:${k}`, b); }
+  /** What was read last in a cell that is not loaded, when the rows lay as `place` says, with `columns` columns. */
+  was(place: string, r: number, c: number, columns: number): Was | undefined {
+    const rb = Math.floor(r / ROW_BLOCK), i = r % ROW_BLOCK, at = (cb: number) => this.options.kept?.get(`${place}:${key(rb, cb)}`, this.readTo);
+    let record: number | undefined;
+    for (let cb = 0; cb * COL_BLOCK < columns && record === undefined; cb++) record = at(cb)?.block?.ids[i];
+    const got = at(Math.floor(c / COL_BLOCK)), row = got?.block?.rows[i];
+    // There was no such row, or it was still to come.
+    if (!got || (got.block && !row)) return record === undefined ? undefined : { record };
+    return { since: got.since, value: row?.[c % COL_BLOCK], record };
+  }
   override picture(): this {
     const out = super.picture();
     out.own = this.own.picture();
@@ -508,10 +533,11 @@ export class RowCache extends BlockCache<RowsBlock> {
       const delta = cost(v) - cost(row[c % COL_BLOCK] ?? null);
       row[c % COL_BLOCK] = v;
       block.bytes += delta;
-      this.total += delta;
+      if (this.blockAt(r, c) === block) this.total += delta;
     };
     const was = row[c % COL_BLOCK] ?? null;
-    if (!this.replaced.has(key)) this.replaced.set(key, () => { if (this.blockAt(r, c) === block) put(was); });
+    // Also in a block that is only kept by then.
+    if (!this.replaced.has(key)) this.replaced.set(key, () => put(was));
     put(value);
   }
 
@@ -528,6 +554,7 @@ export class RowCache extends BlockCache<RowsBlock> {
       // Error values of spreadsheet-formula columns arrive beside the rows; show their codes.
       for (const e of res.errors ?? []) res.rows[e.row][e.column] = e.code;
       block.gen = block.rows.length === 0 || block.gen === res.generation ? res.generation : NaN;
+      if (!block.rows.length || block.place !== res.place) block.place = block.rows.length ? undefined : res.place;
       const before = block.bytes;
       block.rows.push(...res.rows);
       block.ids.push(...res.ids);
@@ -535,13 +562,16 @@ export class RowCache extends BlockCache<RowsBlock> {
       // Its cost changes while it is shown in part.
       if (this.blocks.get(k) === block) this.total += bytes - before;
       block.bytes = bytes;
-      if (!res.truncated || !res.rows.length || block.rows.length >= ROW_BLOCK) return block;
+      block.part = !!res.truncated && !!res.rows.length && block.rows.length < ROW_BLOCK;
+      if (!block.part) return block;
       if (this.blocks.get(k) !== block) this.putPart(k, block);
       this.onLoaded();
       if (!this.isWanted(k)) { this.dropFresh(k); return null; }
     }
   }
 }
+
+export type KeptRows = Kept<RowsBlock>;
 
 interface CellsBlock extends CachedBlock {
   rows: (SheetCell | null)[][];
@@ -567,6 +597,9 @@ export class SheetCache extends BlockCache<CellsBlock> {
   private owns = new Map<number, OwnWrites<string>>();
   private own = new OwnWrites<string>();
   sheet = 0;
+  /** The id of the sheet. */
+  private id = -1;
+  private kept = new Kept<CellsBlock>();
 
   constructor(private rpc: Rpc, onLoaded: () => void, onError: (e: Error) => void) {
     super(onLoaded, onError);
@@ -574,6 +607,13 @@ export class SheetCache extends BlockCache<CellsBlock> {
   }
 
   protected get heard(): number { return this.rpc.revisions.last; }
+  protected keepBlock(k: number, b: CellsBlock): void { this.kept.put(`${this.id}:${k}`, b); }
+  /** What was read last in a cell that is not loaded. */
+  was(r: number, c: number): Was | undefined {
+    const got = this.kept.get(`${this.id}:${key(Math.floor(r / ROW_BLOCK), Math.floor(c / COL_BLOCK))}`, this.readTo);
+    const cell = got?.block?.rows[r % ROW_BLOCK]?.[c % COL_BLOCK];
+    return got && { since: got.since, value: got.block && (cell ? cell[2] ?? cell[0] : "") };
+  }
   override picture(): this {
     const out = super.picture();
     out.own = this.own.picture();
@@ -641,6 +681,8 @@ export class SheetCache extends BlockCache<CellsBlock> {
   }
 
   reset(id: number, sheet: number, columns: number): void {
+    this.leave();
+    this.id = id;
     this.sheet = sheet;
     this.columns = columns;
     for (const own of this.owns.values()) own.forget();

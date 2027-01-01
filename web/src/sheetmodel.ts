@@ -4,9 +4,10 @@
 // one; `ensure` splits what is on screen between them.
 
 import type { Rpc } from "./api";
-import { MAX_SHEET_ROWS, RowCache, SheetCache, type FetchRpc, type Region, type Write } from "./cache";
+import { MAX_SHEET_ROWS, RowCache, SheetCache, type FetchRpc, type KeptRows, type Region, type Write } from "./cache";
 import { columnLetter, isNumericKind, rawText } from "./format";
 import type { Cell, GridCell, GridTable, Pending } from "./grid";
+import { Kept, type Was } from "./known";
 import { decimalsOf, plainFormat, plainText, type Decimals } from "./plainnumbers";
 import { cellColor, displayValue, emptyPresentation } from "./presentation";
 import type { CellValue, Column, DisplayFormat, DraftCell, Presentation, RowBlock, SheetInfo, SheetTableInfo, SourceDrafts, Validation } from "./protocol";
@@ -57,6 +58,10 @@ export class Drafts {
   }
 }
 
+/** How the rows and columns of a Table lay when some of them were read last. `place` names that in `Kept`. */
+interface Laid { columns: string[]; id: number; place: string; drafts?: Drafts | null }
+let arrangements = 0;
+
 /** One Table of the open sheet. */
 export class TableArea {
   readonly cache: RowCache;
@@ -77,7 +82,9 @@ export class TableArea {
   /** The answer that last disagreed with `info`, so one difference asks for one reload. */
   private noticed = "";
 
-  constructor(public info: SheetTableInfo, sheet: () => number, private rpc: Rpc, private hooks: SheetModelHooks) {
+  /** `laid`: until rows of it are read, what stands where is what the person saw there before, whatever the order is
+   *  now. */
+  constructor(public info: SheetTableInfo, sheet: () => number, private rpc: Rpc, private hooks: SheetModelHooks, kept: KeptRows, public laid?: Laid) {
     const read: FetchRpc = {
       revisions: rpc.revisions,
       call: async (_op, p) => {
@@ -95,10 +102,12 @@ export class TableArea {
         }
         this.generation = this.cache.viewGeneration = b.records.generation;
         if (this.stale !== b.records.stale) { this.stale = b.records.stale; hooks.staleChanged(); }
-        return b.records;
+        const columns = this.info.columns.map((c) => c.name), had = this.laid?.columns.join("\n") === columns.join("\n") ? this.laid : undefined, id = had?.id ?? ++arrangements;
+        this.laid = { id, columns: had?.columns ?? columns, place: `${id}:${rpc.drops}:${b.view_rev}:${b.records.generation}` };
+        return { ...b.records, place: this.laid.place };
       },
     };
-    this.cache = new RowCache(read, hooks.loaded, hooks.error);
+    this.cache = new RowCache(read, hooks.loaded, hooks.error, { kept });
     this.cache.reset(info.view_id, info.columns.length);
     this.cache.rows = info.row_count;
     if (this.writeBack) void this.loadDrafts();
@@ -152,6 +161,13 @@ export class TableArea {
   /** The id of the record at place `i`; a new row that waits to be sent has one below zero. */
   record(i: number): number | undefined { return i < this.info.row_count ? this.cache.record(i) : this.drafts?.all.inserts[i - this.info.row_count]?.record; }
   isRecord(r: number): boolean { return r >= 1 && r <= this.lastRow; }
+  /** What was read last in a cell that is not read now. */
+  was(r: number, c: number): Was | undefined {
+    const { laid } = this, name = this.column(c)?.name ?? "", j = laid ? laid.columns.indexOf(name) : -1;
+    const was = j < 0 ? undefined : this.cache.was(laid!.place, r - 1, j, laid!.columns.length);
+    const draft = was?.record === undefined ? undefined : (this.drafts ?? laid!.drafts)?.cell(was.record, name);
+    return draft ? { ...was, value: draft.value } : was;
+  }
 
   /** Look at the values a frame shows, so that a column writes all its numbers with as many
    *  decimals: as many as they have, at most two, or three where all are below one. */
@@ -179,11 +195,11 @@ export class TableArea {
 
   /** Take over the server's current description, keeping the rows on screen where they may stay. */
   update(next: SheetTableInfo): void {
-    const old = this.info;
+    const old = this.info, columns = JSON.stringify(old.columns) !== JSON.stringify(next.columns);
     this.info = next;
     this.cache.rows = next.row_count;
-    if (JSON.stringify(old.columns) !== JSON.stringify(next.columns)) this.decimals.clear();
-    if (JSON.stringify(old.columns) !== JSON.stringify(next.columns)) this.cache.reset(next.view_id, next.columns.length);
+    if (columns) this.decimals.clear();
+    if (columns) { this.cache.leave(); this.cache.reset(next.view_id, next.columns.length); }
     else if (old.view_rev !== next.view_rev) this.cache.rearranged();
     else if (old.row_count !== next.row_count || old.total_rows !== next.total_rows) this.cache.refresh();
     this.cache.viewId = next.view_id;
@@ -224,6 +240,14 @@ export class SheetModel {
   private cols: Column[] = [];
   /** Rows and columns shown beyond what is used, after going there. */
   private grown = { rows: 0, columns: 0 };
+  /** What was read of Tables and is not shown now, and how each of them lay then, by its name. */
+  private kept: KeptRows = new Kept();
+  private left = new Map<string, Laid>();
+  private leave(area: TableArea): void {
+    area.cache.leave();
+    if (area.laid) this.left.set(area.name, { ...area.laid, drafts: area.drafts });
+  }
+  private newArea(t: SheetTableInfo, laid = this.left.get(t.name)): TableArea { return new TableArea(t, () => this.info?.index ?? 0, this.rpc, this.hooks, this.kept, laid); }
 
   constructor(private rpc: Rpc, private hooks: SheetModelHooks) {
     this.cells = new SheetCache(rpc, hooks.loaded, hooks.error);
@@ -248,7 +272,8 @@ export class SheetModel {
   /** Show `info`'s sheet from scratch, or nothing. */
   open(info: SheetInfo | null): void {
     this.info = info;
-    this.tables = (info?.tables ?? []).map((t) => new TableArea(t, () => this.info?.index ?? 0, this.rpc, this.hooks));
+    for (const a of this.tables) this.leave(a);
+    this.tables = (info?.tables ?? []).map((t) => this.newArea(t));
     this.grown = { rows: 0, columns: 0 };
     this.layout();
     this.cells.reset(info?.id ?? -1, info?.index ?? 0, this.cols.length);
@@ -260,10 +285,12 @@ export class SheetModel {
     this.info = { ...info, tables: next };
     this.cells.sheet = info.index;
     if (info.tables) {
-      const old = new Map(this.tables.map((a) => [a.name, a]));
+      const was = this.tables, old = new Map(was.map((a) => [a.name, a]));
+      for (const a of was) if (!info.tables.some((t) => t.name === a.name)) this.leave(a);
       this.tables = info.tables.map((t) => {
         const area = old.get(t.name);
-        if (!area) return new TableArea(t, () => this.info?.index ?? 0, this.rpc, this.hooks);
+        // It can have another name now.
+        if (!area) return this.newArea(t, was.find((a) => a.info.view_id === t.view_id)?.laid);
         if (area.info.view_id !== t.view_id) this.rpc.aliasView(area.info.view_id, t.view_id);
         area.update(t);
         return area;
@@ -424,6 +451,17 @@ export class SheetModel {
     if (area) return area.isRecord(r) ? area.value(r, c) : undefined;
     const cell = this.cells.cell(r, c);
     return cell === undefined ? undefined : cell === null ? "" : cell[2] ?? cell[0];
+  }
+
+  /** What was read last in a cell that is not read now (see known.ts). */
+  was(r: number, c: number): Was | undefined {
+    const area = this.at(c);
+    return area ? area.was(r, c) : this.cells.was(r, c);
+  }
+  /** Whether the cell is on the screen or close to it, read or not. */
+  inView(r: number, c: number): boolean {
+    const area = this.at(c);
+    return area ? r > 0 && area.cache.shows(r - 1, c - area.c0) : this.cells.shows(r, c);
   }
 
   /** Whether an entry of this client in the cell is still being saved. */

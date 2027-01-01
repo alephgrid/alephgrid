@@ -389,6 +389,9 @@ export type CallOptions = {
   checked?: boolean;
   /** What the change is called when it is lost. Without it that comes from `op`. */
   name?: string;
+  /** Asked when the server says that somebody else changed a cell, of a change that only guessed what its cells have:
+   *  what to send in its place, once, as nobody did. Null when somebody may have, or why it is refused in other words. */
+  mend?: () => Promise<object | string | null>;
 };
 
 type Pending = {
@@ -677,20 +680,22 @@ export class Rpc {
     if (opts.timeoutMs) frame.timeout_ms = opts.timeoutMs;
     if (opts.label) frame.step_label = opts.label;
     return new Promise<Results[O]>((resolve, reject) => {
-      const p: Pending = { frame, mutation, attempt: 0, opts, made: opts.made ?? nextTurn(), resolve, reject };
-      if (this.goesToo(p)) this.lose([p]);
-      else if (this.ws?.readyState === WebSocket.OPEN) this.send(p);
-      else if (waits(p) && this.opened && !this.closed) {
-        this.keep(p);
-        // Nobody tries to connect to a paused workbook, and now there is a reason to.
-        if (this.paused) this.reconnectNow();
-      }
-      // Still connecting (a just-loaded page, or a reconnect in progress): send it once the
-      // socket opens, or fail if this attempt fails.
-      else if (this.ws?.readyState === WebSocket.CONNECTING && !this.closed) this.connecting.push(p);
-      else reject(new RpcError("not connected", "unavailable"));
+      this.go({ frame, mutation, attempt: 0, opts, made: opts.made ?? nextTurn(), resolve, reject });
       this.notifySave();
     });
+  }
+  private go(p: Pending): void {
+    if (this.goesToo(p)) this.lose([p]);
+    else if (this.ws?.readyState === WebSocket.OPEN) this.send(p);
+    else if (waits(p) && this.opened && !this.closed) {
+      this.keep(p);
+      // Nobody tries to connect to a paused workbook, and now there is a reason to.
+      if (this.paused) this.reconnectNow();
+    }
+    // Still connecting (a just-loaded page, or a reconnect in progress): send it once the
+    // socket opens, or fail if this attempt fails.
+    else if (this.ws?.readyState === WebSocket.CONNECTING && !this.closed) this.connecting.push(p);
+    else p.reject(new RpcError("not connected", "unavailable"));
   }
 
   /** Ask the server to stop request `id` (it then fails with code "cancelled"). */
@@ -823,7 +828,24 @@ export class Rpc {
     // The sheet is named by its place, where another one can stand by now (a copy put before it).
     const err = new RpcError(msg.error.replace(/^(rows, columns or cells of )sheet ".*"( were inserted, deleted or moved)/, "$1the sheet$2"), msg.code);
     err.moved = !!msg.moved;
+    if (p.opts.mend && err.code === "conflict" && !err.moved) void this.mend(p, err);
+    else this.fail(p, err);
+  }
+  private fail(p: Pending, err: RpcError): void {
     if (p.mutation) this.turnedDown(err);
     p.reject(err);
+  }
+  /** See `CallOptions.mend`. The change is neither saved nor refused until this is known. */
+  private async mend(p: Pending, err: RpcError): Promise<void> {
+    const { mend, ...opts } = p.opts, known = this.hold();
+    try {
+      const now = await mend!();
+      // Without an answer for want of a connection it is sent again as it was, and asked again.
+      if (now && typeof now === "object") Object.assign(p, { opts, frame: { ...p.frame, ...now, mutation_id: mutationId() } });
+      if (now === null || typeof now === "string") this.fail(p, now ? new RpcError(now, err.code) : err);
+      else this.go(p);
+    } catch (e) {
+      if ((e as RpcError).code === "unavailable") this.go(p); else this.fail(p, err);
+    } finally { known(); }
   }
 }

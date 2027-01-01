@@ -59,6 +59,8 @@ export class Aim {
    *  changes are in their places. */
   get past(): boolean { return this.over ||= this.live.info?.id !== this.was.info?.id || this.live.changedSince(this.was); }
   get model(): SheetModel { return this.past ? this.was : this.live; }
+  /** What was on the screen at the press, whatever was read since. */
+  get then(): SheetModel { return this.was; }
   private get listed(): Page { return this.past ? this.page : this.now(); }
   get sheets(): SheetInfo[] { return this.listed.sheets; }
   get listedAt(): number { return this.listed.at; }

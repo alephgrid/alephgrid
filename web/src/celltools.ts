@@ -41,6 +41,9 @@ export interface CellToolsHost {
   commit(edits: { r: number; c: number; value: string }[], aim?: Aim): Promise<boolean>;
   /** The layout in which the person saw the rows; null when it is out of date (and that was said). */
   layout(sheet: number, r0: number, r1: number): Seen<number> | null;
+  /** Send a change that goes over `area`, whatever is there. `again`: asked first when the person did not see what that is,
+   *  and this sends it then. */
+  enter(sheet: number, area: CellArea, work: (made: number) => Promise<unknown>, again?: () => void): Promise<void>;
   /** The Table with a column among these, or undefined. */
   over(c0: number, c1: number): TableArea | undefined;
   /** Insert rows into a table above the selected ones, as many as they are, or delete those. */
@@ -118,10 +121,9 @@ export class CellTools {
     // A time typed as words would stay words: the part of the day goes in with its format.
     const layout = host.layout(sheet, r, r);
     if (layout === null) return;
-    try {
-      await host.rpc.call("sheet_paste_cells", { sheet, row: r, column: c, layout, cells: [[{ value: String((d.getHours() * 60 + d.getMinutes()) / 1440), style: { num_fmt: "hh:mm" } }]] });
-      await host.refresh();
-    } catch (e) { await host.conflict(e); }
+    const params = { sheet, row: r, column: c, layout, cells: [[{ value: String((d.getHours() * 60 + d.getMinutes()) / 1440), style: { num_fmt: "hh:mm" } }]] };
+    const send = (again?: () => void): Promise<void> => host.enter(sheet, { row: r, column: c, rows: 1, columns: 1 }, (made) => host.rpc.request("sheet_paste_cells", params, { made }), again).catch((e) => host.conflict(e));
+    await send(() => void send());
   }
 
   /** Insert or delete cells: whole rows or columns at once when they are selected, or else ask. */

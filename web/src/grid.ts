@@ -4,6 +4,7 @@
 import type { Chip } from "./chips";
 import { HEADER_ROOM } from "./sheetmodel";
 import { MAX_SHEET_ROWS, type Write } from "./cache";
+import type { Since } from "./known";
 import { isLight, readable } from "./contrast";
 import { EdgeScroll, edgeStep } from "./edgescroll";
 import { placeInk } from "./formulaink";
@@ -142,6 +143,8 @@ export type GridEdit = { r: number; c: number; value: string | null; base?: Cell
   write?: Write;
   /** Where it stood when it began. */
   began?: Began;
+  /** Its cell was not read when it was made: `base` is what the person saw there last, and this is when. */
+  since?: Since;
   /** Its record, which can have another row by the time it is saved, or the new row it is in. */
   record?: number; added?: NewRow };
 /** A row that entries of ours add to a Table: its record, once it was added, and the row it follows. */
@@ -153,6 +156,8 @@ export interface NewRow { record?: number; refused?: boolean; after?: NewRow }
 export interface Began {
   lay?: { layout: number; at: number; own?: boolean };
   table?: string; column?: string; record?: number; generation?: number; order?: string; added?: NewRow;
+  /** See `GridEdit`. */
+  since?: Since;
   /** The entry of ours in an ordinary cell that was saved and not read since, when its text does not tell
    *  what the server has now. */
   over?: Write;
