@@ -1,0 +1,795 @@
+//! What-if tools where a formula over a Table stands between the value that is tried and the result
+//! (#443). The tools try values on a copy of the sheets, in which what such a formula took from its Table
+//! stays as it is. So they refuse, mark the results or write a note; they never show a number that did
+//! not follow the value it stands for. What gives right numbers goes on working.
+//!
+//! The Table `big` has the records `k` 1 to 1,000, each with the `amount` 1. So
+//! `SUMIFS(big[amount],big[k],">"&A1)` is 1,000 less `A1`: 900 for 100, and 100 for 900.
+use super::*;
+use crate::sheets::trace::MOST_FORMULAS;
+use crate::{
+    AdvancedFilter, CellArea, CellPlace, CellSpot, Combine, ConsolidatePlan, DataTable, FormulaLanguage, LimitKind, Scenario, ScenarioCell, SheetLocks, SheetRange, SolveAim, SolveLimit, SolveMethod,
+    SolveModel,
+};
+
+const ABOVE: &str = "=SUMIFS(big[amount],big[k],\">\"&$A$1)";
+/// Where the data table of these tests is: the values 100 and 900 for `A1` in `I2:I3`, the formula in
+/// `J1`, the results in `J2:J3`.
+const AREA: CellArea = CellArea { row: 0, column: 8, rows: 3, columns: 2 };
+const A1: CellSpot = CellSpot { row: 0, column: 0 };
+const J1: CellSpot = CellSpot { row: 0, column: 9 };
+
+struct Book {
+    t: TempWb,
+    calc: u32,
+}
+
+/// `big`, and a sheet `Calc` with 0 in `A1` and 5 in `B1`.
+fn book() -> Book {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("big", "SELECT i AS k, 1.0::DOUBLE AS amount FROM range(1, 1001) r(i)").unwrap();
+    let calc = t.wb.with_sheets(|s| s.create("Calc")).unwrap().index;
+    let mut b = Book { t, calc };
+    b.set("A1", "0");
+    b.set("B1", "5");
+    b
+}
+
+/// `D12` as row and column, from 0. One letter is enough here.
+fn at(cell: &str) -> (u32, u32) {
+    (cell[1..].parse::<u32>().unwrap() - 1, u32::from(cell.as_bytes()[0] - b'A'))
+}
+
+impl Book {
+    fn set(&mut self, cell: &str, value: &str) {
+        self.set_on(self.calc, cell, value);
+    }
+
+    fn set_on(&mut self, sheet: u32, cell: &str, value: &str) {
+        let (row, column) = at(cell);
+        self.t.wb.set_sheet_cells(sheet, &[sheet_input(row, column, value)]).unwrap_or_else(|e| panic!("{cell} {value} was refused: {e:#}"));
+    }
+
+    fn sheet(&mut self, name: &str) -> u32 {
+        self.t.wb.with_sheets(|s| s.create(name)).unwrap().index
+    }
+
+    fn name(&mut self, name: &str, cell: &str) {
+        self.t.wb.with_sheets(|s| s.define_name(name, None, cell)).unwrap();
+    }
+
+    fn column(&mut self, table: &str, name: &str, formula: &str) {
+        self.t.wb.add_formula_column_as(table, name, formula, FormulaLanguage::Sheet).unwrap_or_else(|e| panic!("{table}[{name}] {formula} was refused: {e:#}"));
+    }
+
+    fn shows(&self, cell: &str) -> String {
+        let (row, column) = at(cell);
+        self.t.wb.sheets().shown_text(self.calc, row, column).unwrap()
+    }
+
+    fn marked(&self, cell: &str) -> bool {
+        self.t.wb.sheets().fetch(self.calc, 0, 20, 20).unwrap().stale.contains(&at(cell))
+    }
+
+    fn make(&mut self) -> anyhow::Result<()> {
+        self.t.wb.set_data_table(self.calc, data_table()).map(|_| ())
+    }
+
+    /// The two results, and whether they are marked.
+    fn results(&self) -> [(String, bool); 2] {
+        ["J2", "J3"].map(|c| (self.shows(c), self.marked(c)))
+    }
+
+    /// Everything the list of data tables says of the first one, as it is sent.
+    fn told(&self) -> String {
+        let all = self.t.wb.reader().unwrap().data_tables(self.calc).unwrap();
+        serde_json::to_string(all.iter().find(|t| t.area == AREA).expect("the data table")).unwrap()
+    }
+
+    fn flip(&mut self, redo: bool) {
+        self.t.wb.undo_step(None, redo).unwrap().expect("a step");
+    }
+
+    fn place(&self, cell: &str) -> CellPlace {
+        let (row, column) = at(cell);
+        CellPlace { sheet: self.calc, row, column }
+    }
+
+    fn seek(&self, cell: &str, goal: f64) -> anyhow::Result<crate::GoalSought> {
+        self.t.wb.reader().unwrap().goal_seek(self.place(cell), goal, self.place("A1"))
+    }
+
+    /// The value of `A1` with which `cell` is `goal`.
+    fn solve(&self, cell: &str, goal: f64, limits: Vec<SolveLimit>) -> anyhow::Result<crate::Solved> {
+        let (row, column) = at(cell);
+        let by = vec![CellArea { row: 0, column: 0, rows: 1, columns: 1 }];
+        let model = SolveModel { cell: CellSpot { row, column }, aim: SolveAim::Value, value: Some(goal), by, limits, positive: true, method: SolveMethod::Auto, seconds: Some(20) };
+        self.t.wb.reader().unwrap().solve(self.calc, &model, "run")
+    }
+}
+
+fn data_table() -> DataTable {
+    DataTable::new(AREA, None, Some(A1))
+}
+
+fn plain(values: [&str; 2]) -> [(String, bool); 2] {
+    values.map(|v| (v.to_string(), false))
+}
+
+fn marked(values: [&str; 2]) -> [(String, bool); 2] {
+    values.map(|v| (v.to_string(), true))
+}
+
+fn refusal(cell: &str, who: &str) -> String {
+    format!("{cell} reads a Table, and its result depends on A1. {who} cannot work that out for other values yet.")
+}
+
+/// One way from `A1` through a formula over a Table to `J1`.
+struct Way {
+    what: &'static str,
+    lay: fn(&mut Book),
+    /// The first such formula on the way back from `J1`.
+    first: &'static str,
+}
+
+/// `Other!A1` is `Calc!A1`, and `Other!B1` the total above it.
+fn other(b: &mut Book) -> u32 {
+    let other = b.sheet("Other");
+    b.set_on(other, "A1", "=Calc!$A$1");
+    b.set_on(other, "B1", ABOVE);
+    b.set("J1", "=Other!B1");
+    other
+}
+
+const WAYS: &[Way] = &[
+    Way { what: "directly", lay: |b| b.set("J1", ABOVE), first: "Calc!J1" },
+    Way { what: "in a formula that reads the cell itself too", lay: |b| b.set("J1", "=$A$1*2+SUMIFS(big[amount],big[k],\">\"&$A$1)"), first: "Calc!J1" },
+    Way {
+        what: "through other cells",
+        lay: |b| {
+            b.set("D1", ABOVE);
+            b.set("E1", "=D1*2");
+            b.set("J1", "=E1");
+        },
+        first: "Calc!D1",
+    },
+    Way {
+        what: "through cells before it",
+        lay: |b| {
+            b.set("B2", "=A1+0");
+            b.set("D1", "=SUMIFS(big[amount],big[k],\">\"&$B$2)");
+            b.set("J1", "=D1");
+        },
+        first: "Calc!D1",
+    },
+    Way {
+        what: "through a range",
+        lay: |b| {
+            b.set("D1", ABOVE);
+            b.set("D2", "5");
+            b.set("J1", "=SUM(D1:D9)");
+        },
+        first: "Calc!D1",
+    },
+    Way {
+        what: "through a defined name",
+        lay: |b| {
+            b.set("D1", ABOVE);
+            b.name("total", "=Calc!$D$1");
+            b.set("J1", "=total+1");
+        },
+        first: "Calc!D1",
+    },
+    Way {
+        what: "through a name for the input",
+        lay: |b| {
+            b.name("least", "=Calc!$A$1");
+            b.set("D1", "=SUMIFS(big[amount],big[k],\">\"&least)");
+            b.set("J1", "=D1");
+        },
+        first: "Calc!D1",
+    },
+    Way { what: "through another sheet", lay: |b| _ = other(b), first: "Other!B1" },
+    Way {
+        what: "through a hidden sheet",
+        lay: |b| {
+            let other = other(b);
+            b.t.wb.with_sheets(|s| s.hide_sheet(other).map(|_| ())).unwrap();
+        },
+        first: "Other!B1",
+    },
+    Way {
+        what: "through a column of the Table",
+        lay: |b| {
+            b.column("big", "kept", "=IF([@k]>Calc!$A$1,[@amount],0)");
+            b.set("D1", "=SUM(big[kept])");
+            b.set("J1", "=D1");
+        },
+        first: "Calc!D1",
+    },
+    Way {
+        what: "through a column that is read by address",
+        lay: |b| {
+            b.column("big", "kept", "=IF([@k]>Calc!$A$1,[@amount],0)");
+            b.set("D1", "=SUM(big!C2:C1001)");
+            b.set("J1", "=D1");
+        },
+        first: "Calc!D1",
+    },
+    Way {
+        what: "through a column of a second Table",
+        lay: |b| {
+            b.t.wb.create_table_from_query("small", "SELECT i AS id FROM range(1, 4) r(i)").unwrap();
+            b.column("small", "least", "=[@id]*0+Calc!$A$1");
+            b.column("big", "kept", "=IF([@k]>XLOOKUP(1,small[id],small[least]),[@amount],0)");
+            b.set("D1", "=SUM(big[kept])");
+            b.set("J1", "=D1");
+        },
+        first: "Calc!D1",
+    },
+    Way {
+        what: "through a second formula over a Table",
+        lay: |b| {
+            b.set("D1", ABOVE);
+            b.set("E1", "=COUNTIFS(big[k],\"<=\"&$D$1)");
+            b.set("J1", "=E1");
+        },
+        first: "Calc!E1",
+    },
+    Way {
+        what: "through the cells a formula fills",
+        lay: |b| {
+            b.set("L1", "=FILTER(big[amount],big[k]>$A$1)");
+            b.set("J1", "=SUM(L1:L1000)");
+        },
+        first: "Calc!L1",
+    },
+];
+
+/// Run `check` for every way, each on a thread of its own because lowered limits are kept by thread, and
+/// tell all that went wrong together.
+fn every_way(ways: &'static [Way], check: fn(&mut Book, &Way)) {
+    let mut wrong = Vec::new();
+    for way in ways {
+        let run = move || {
+            let mut b = book();
+            (way.lay)(&mut b);
+            check(&mut b, way);
+        };
+        if let Err(e) = std::thread::spawn(run).join() {
+            let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+            wrong.push(format!("{}: {why}", way.what));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {} went wrong\n{}", wrong.len(), ways.len(), wrong.join("\n"));
+}
+
+/// Making the data table is refused with these words, and the workbook is as it was.
+fn refuses(b: &mut Book, table: DataTable) -> String {
+    let (before, steps) = (fingerprint(&b.t.wb), b.t.wb.steps(1000).unwrap().steps.len());
+    let Err(e) = b.t.wb.set_data_table(b.calc, table) else { panic!("it was made, with the results {:?}", b.results()) };
+    assert_eq!(fingerprint(&b.t.wb), before, "a refused data table leaves nothing behind");
+    assert_eq!(b.t.wb.steps(1000).unwrap().steps.len(), steps, "no step to undo");
+    assert_eq!(b.results(), plain(["", ""]));
+    assert!(b.t.wb.data_tables(b.calc).unwrap().is_empty());
+    e.to_string()
+}
+
+fn with_values(b: &mut Book) {
+    b.set("I2", "100");
+    b.set("I3", "900");
+}
+
+// ---- Data tables that are made ----
+
+#[test]
+fn issue_443_a_data_table_through_a_table_is_refused() {
+    every_way(WAYS, |b, way| {
+        with_values(b);
+        assert_eq!(refuses(b, data_table()), refusal(way.first, "A data table"));
+    });
+}
+
+/// Of two inputs the message names the one the formula depends on, and one such formula among several
+/// is enough.
+#[test]
+fn issue_443_the_refusal_names_the_input_that_matters() {
+    let mut b = book();
+    with_values(&mut b);
+    b.set("D1", "=SUMIFS(big[amount],big[k],\">\"&$B$1)");
+    b.set("I1", "=D1+A1");
+    b.set("J1", "10");
+    let both = DataTable::new(AREA, Some(CellSpot { row: 0, column: 1 }), Some(A1));
+    assert_eq!(refuses(&mut b, both), "Calc!D1 reads a Table, and its result depends on B1. A data table cannot work that out for other values yet.");
+
+    let mut b = book();
+    with_values(&mut b);
+    b.set("J1", "=A1*2");
+    b.set("K1", ABOVE);
+    let wide = DataTable::new(CellArea { columns: 3, ..AREA }, None, Some(A1));
+    assert_eq!(refuses(&mut b, wide), refusal("Calc!K1", "A data table"));
+}
+
+/// Changing the input of a data table that is there is refused in the same way, and the table stays.
+#[test]
+fn issue_443_an_input_is_not_changed_to_one_that_a_table_formula_reads() {
+    let mut b = book();
+    with_values(&mut b);
+    b.set("J1", "=$B$1+SUMIFS(big[amount],big[k],\">\"&$A$1)");
+    let of_b1 = DataTable::new(AREA, None, Some(CellSpot { row: 0, column: 1 }));
+    b.t.wb.set_data_table(b.calc, of_b1).unwrap();
+    assert_eq!(b.results(), plain(["1100", "1900"]));
+    let before = fingerprint(&b.t.wb);
+    let e = b.make().expect_err("it was changed").to_string();
+    assert_eq!(e, refusal("Calc!J1", "A data table"));
+    assert_eq!(fingerprint(&b.t.wb), before);
+    assert_eq!(b.results(), plain(["1100", "1900"]));
+}
+
+const COMPUTED: &[Way] = &[
+    Way { what: "INDIRECT", lay: |b| b.set("J1", "=INDIRECT(\"D1\")"), first: "" },
+    Way { what: "OFFSET", lay: |b| b.set("J1", "=OFFSET(C1,0,1)"), first: "" },
+    Way {
+        what: "INDIRECT in a cell between",
+        lay: |b| {
+            b.set("E1", "=INDIRECT(\"D\"&1)*2");
+            b.set("J1", "=E1");
+        },
+        first: "",
+    },
+];
+
+/// Where the reference is computed it is not known what is read: some formula over a Table depends on
+/// the input, so the answer is no.
+#[test]
+fn issue_443_a_computed_reference_is_refused_beside_such_a_formula() {
+    every_way(COMPUTED, |b, _| {
+        b.set("D1", ABOVE);
+        with_values(b);
+        let e = refuses(b, data_table());
+        assert!(e.contains("A1") && e.ends_with("A data table cannot work that out for other values yet."), "{e}");
+    });
+}
+
+/// Too many formulas to follow, and one over a Table depends on the input: that counts as a yes.
+#[test]
+fn issue_443_a_way_too_long_to_follow_is_refused() {
+    let mut b = book();
+    with_values(&mut b);
+    b.set("D1", ABOVE);
+    b.set("E1", "=D1*2");
+    b.set("J1", "=E1");
+    MOST_FORMULAS.set(1);
+    let e = refuses(&mut b, data_table());
+    assert!(e.ends_with("A data table cannot work that out for other values yet."), "{e}");
+}
+
+// ---- What goes on working ----
+
+/// What `J1` gives for 100 and 900 in `A1`. None of these may be refused.
+#[test]
+fn what_follows_the_input_goes_on_working() {
+    const RIGHT: &[(&str, &[(&str, &str)], [&str; 2])] = &[
+        ("no Table formula", &[("J1", "=A1*2")], ["200", "1800"]),
+        ("a computed reference, no Table formula", &[("J1", "=INDIRECT(\"A1\")*2")], ["200", "1800"]),
+        ("the formula reads the input beside a total", &[("J1", "=A1*2+SUM(big[amount])")], ["1200", "2800"]),
+        ("the input times a total", &[("J1", "=SUM(big[amount])*$A$1")], ["100000", "900000"]),
+        ("a total on the way", &[("D1", "=SUM(big[amount])"), ("J1", "=D1+A1")], ["1100", "1900"]),
+        ("a total with another cell as its condition", &[("D1", "=SUMIFS(big[amount],big[k],\">\"&$B$1)"), ("J1", "=D1+A1")], ["1095", "1895"]),
+        ("such a total in the same formula", &[("J1", "=$A$1+SUMIFS(big[amount],big[k],\">\"&$B$1)")], ["1095", "1895"]),
+        ("a formula that depends on the input beside the way", &[("D1", ABOVE), ("E1", "=D1*2"), ("J1", "=A1*2")], ["200", "1800"]),
+        ("one that reads the result", &[("J1", "=A1*2"), ("D1", "=SUMIFS(big[amount],big[k],\">\"&$J$1)")], ["200", "1800"]),
+        ("a computed reference, and no Table formula that depends", &[("D1", "=SUM(big[amount])"), ("J1", "=INDIRECT(\"D1\")+A1")], ["1100", "1900"]),
+    ];
+    let mut wrong = Vec::new();
+    for (what, cells, right) in RIGHT {
+        let mut b = book();
+        with_values(&mut b);
+        for (cell, formula) in *cells {
+            b.set(cell, formula);
+        }
+        if let Err(e) = b.make() {
+            wrong.push(format!("{what}: refused: {e:#}"));
+        } else if b.results() != plain(*right) {
+            wrong.push(format!("{what}: {:?}, right is {right:?}", b.results()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A column that reads another cell is on the way; the input is not in it.
+#[test]
+fn a_column_that_reads_another_cell_is_no_obstacle() {
+    let mut b = book();
+    with_values(&mut b);
+    b.column("big", "kept", "=IF([@k]>Calc!$B$1,[@amount],0)");
+    b.set("D1", "=SUM(big[kept])");
+    b.set("J1", "=D1+A1");
+    b.make().unwrap();
+    assert_eq!(b.results(), plain(["1095", "1895"]));
+}
+
+/// No formula over a Table depends on the input, so a large workbook is not refused either.
+#[test]
+fn a_large_workbook_is_not_refused_without_such_a_formula() {
+    let mut b = book();
+    with_values(&mut b);
+    b.set("D1", "=SUM(big[amount])");
+    b.set("E1", "=D1*2");
+    b.set("J1", "=E1+A1");
+    MOST_FORMULAS.set(1);
+    b.make().unwrap();
+    assert_eq!(b.results().map(|r| r.0), ["2100", "2900"]);
+    assert_eq!(b.seek("J1", 2500.0).unwrap().value, 500.0);
+}
+
+/// Formulas whose cell part is mixed with the Table part in other ways: worked out rightly or refused.
+#[test]
+fn issue_443_a_mixed_formula_is_right_or_refused() {
+    const MIXED: &[(&str, [&str; 2])] = &[
+        ("=IF($A$1>500,SUM(big[amount]),0)", ["0", "1000"]),
+        ("=IF($A$1<500,SUM(big[amount]),0)", ["1000", "0"]),
+        ("=SUM(big[amount],$A$1)", ["1100", "1900"]),
+        ("=MAX(big[k],$A$1*2)", ["1000", "1800"]),
+        ("=INDEX(big[k],$A$1+1)", ["101", "901"]),
+        ("=SUMPRODUCT((big[k]>$A$1)*big[amount])", ["900", "100"]),
+        ("=XLOOKUP($A$1,big[k],big[k])", ["100", "900"]),
+        ("=SUM(big!B2:B1001)+$A$1", ["1100", "1900"]),
+    ];
+    let mut wrong = Vec::new();
+    for (formula, right) in MIXED {
+        let mut b = book();
+        with_values(&mut b);
+        // One that is not taken is not on trial here.
+        let (row, column) = at("J1");
+        if let Err(e) = b.t.wb.set_sheet_cells(b.calc, &[sheet_input(row, column, formula)]) {
+            eprintln!("{formula} is not taken: {e:#}");
+            continue;
+        }
+        match b.make() {
+            Err(e) if e.to_string() == refusal("Calc!J1", "A data table") => eprintln!("{formula}: refused"),
+            Err(e) => wrong.push(format!("{formula}: {e:#}")),
+            Ok(()) if b.results() == plain(*right) => eprintln!("{formula}: right"),
+            Ok(()) => wrong.push(format!("{formula}: {:?}, right is {right:?}", b.results())),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ---- Data tables that are there ----
+
+/// `J1` is `D1`, which reads the Table without the input, and a second data table in `I6:J8` gives `A1`
+/// plus `B1`.
+fn standing() -> Book {
+    let mut b = book();
+    with_values(&mut b);
+    b.set("D1", "=$A$1*2+SUM(big[amount])");
+    b.set("J1", "=D1");
+    for (cell, value) in [("J6", "=$A$1+$B$1"), ("I7", "1"), ("I8", "2")] {
+        b.set(cell, value);
+    }
+    b.make().unwrap();
+    b.t.wb.set_data_table(b.calc, DataTable::new(CellArea { row: 5, ..AREA }, None, Some(A1))).unwrap();
+    assert_eq!((b.results(), second(&b)), (plain(["1200", "2800"]), plain(["6", "7"])));
+    b
+}
+
+fn second(b: &Book) -> [(String, bool); 2] {
+    ["J7", "J8"].map(|c| (b.shows(c), b.marked(c)))
+}
+
+const WHY: &str = "Calc!D1 reads a Table";
+
+#[test]
+fn issue_443_a_data_table_whose_formula_changes_keeps_its_numbers_and_is_marked() {
+    let mut b = standing();
+    b.set("K1", "=J2+1");
+    b.set("D1", ABOVE);
+    let kept = marked(["1200", "2800"]);
+    assert_eq!((b.results(), b.marked("K1"), second(&b)), (kept.clone(), true, plain(["6", "7"])), "the formula changed");
+    assert!(b.told().contains(WHY), "{}", b.told());
+    b.t.reopen();
+    assert_eq!((b.results(), second(&b)), (kept.clone(), plain(["6", "7"])), "opened again");
+    assert!(b.told().contains(WHY), "{}", b.told());
+    // Changes beside it and of the input bring no wrong number, and the other table follows.
+    b.set("B1", "7");
+    b.set("A1", "50");
+    assert_eq!((b.results(), second(&b)), (kept, plain(["8", "9"])), "other cells changed");
+}
+
+/// *Recalculate* cannot help this table. It says so, and works the others of the sheet out.
+#[test]
+fn issue_443_recalculate_leaves_it_marked_and_works_the_others_out() {
+    let mut b = standing();
+    b.set("D1", ABOVE);
+    // As a version leaves the file that found both too slow to follow.
+    b.t.wb.conn.execute_batch("UPDATE _rf_meta SET value = replace(value, '\"stale\":false', '\"stale\":true') WHERE starts_with(key, 'sheet_data_tables:')").unwrap();
+    b.set("B1", "10");
+    assert_eq!(second(&b), marked(["6", "7"]), "it did not follow");
+    let all = b.t.wb.recalculate_data_tables(b.calc).unwrap();
+    assert_eq!((b.results(), second(&b)), (marked(["1200", "2800"]), plain(["11", "12"])));
+    let of = |area: CellArea| serde_json::to_string(all.iter().find(|t| t.area == area).unwrap()).unwrap();
+    assert!(of(AREA).contains(WHY), "{}", of(AREA));
+    assert!(!of(CellArea { row: 5, ..AREA }).contains("reads a Table"), "{}", of(CellArea { row: 5, ..AREA }));
+}
+
+/// The mark is not for ever: with a formula that can be worked out the table follows again.
+#[test]
+fn issue_443_the_table_follows_again_when_the_formula_is_changed_back() {
+    let mut b = standing();
+    let (right, kept) = (plain(["1200", "2800"]), marked(["1200", "2800"]));
+    b.set("D1", ABOVE);
+    assert_eq!(b.results(), kept);
+    b.flip(false);
+    assert_eq!(b.results(), right, "the change undone");
+    b.flip(true);
+    assert_eq!(b.results(), kept, "and done again");
+    b.set("D1", "=$A$1*3+SUM(big[amount])");
+    let new = plain(["1300", "3700"]);
+    assert_eq!(b.results(), new, "another formula");
+    assert!(!b.told().contains("reads a Table"), "{}", b.told());
+    b.flip(false);
+    assert_eq!(b.results(), kept, "the second change undone");
+    b.t.reopen();
+    b.flip(true);
+    assert_eq!(b.results(), new, "and done again after the workbook was opened");
+    b.set("A1", "1");
+    assert_eq!(b.results(), new, "it follows as before");
+}
+
+/// The same when it was *Recalculate* that left the mark.
+#[test]
+fn issue_443_it_follows_again_after_recalculate_left_it_marked() {
+    let mut b = standing();
+    b.set("D1", ABOVE);
+    b.t.wb.recalculate_data_tables(b.calc).unwrap();
+    assert_eq!(b.results(), marked(["1200", "2800"]));
+    b.set("D1", "=$A$1*3+SUM(big[amount])");
+    assert_eq!(b.results(), plain(["1300", "3700"]));
+}
+
+/// No cell between changes: the column of the Table begins to read the input.
+#[test]
+fn issue_443_a_column_that_begins_to_read_the_input_marks_the_data_table() {
+    let mut b = book();
+    with_values(&mut b);
+    b.column("big", "kept", "=[@amount]");
+    b.set("D1", "=SUM(big[kept])");
+    b.set("J1", "=D1+A1");
+    b.make().unwrap();
+    assert_eq!(b.results(), plain(["1100", "1900"]));
+    b.t.wb.update_formula("big", "kept", "=IF([@k]>Calc!$A$1,[@amount],0)").unwrap();
+    assert_eq!(b.results(), marked(["1100", "1900"]));
+    b.t.wb.update_formula("big", "kept", "=[@amount]*2").unwrap();
+    assert_eq!(b.results(), plain(["2100", "2900"]));
+}
+
+/// Without the data table its results are plain numbers, and a mark on them could never go.
+#[test]
+fn issue_443_removing_the_data_table_takes_the_mark_away() {
+    let mut b = standing();
+    b.set("D1", ABOVE);
+    assert_eq!(b.results(), marked(["1200", "2800"]));
+    b.t.wb.delete_data_table(b.calc, AREA, false).unwrap();
+    assert_eq!(b.results(), plain(["1200", "2800"]));
+}
+
+/// 0.7.0 made such a table without a word: both results are the present one, and nothing in the file says
+/// that they are wrong. The record is laid in by hand, as 0.7.0 stores it.
+#[test]
+fn issue_443_a_data_table_of_070_is_marked_when_the_workbook_is_opened() {
+    let mut b = standing();
+    for (cell, value) in [("L1", ABOVE), ("M1", "=L1*2"), ("N2", "100"), ("N3", "900"), ("O1", "=M1"), ("O2", "2000"), ("O3", "2000")] {
+        b.set(cell, value);
+    }
+    let key = "starts_with(key, 'sheet_data_tables:')";
+    let stored: String = b.t.wb.conn.query_row(&format!("SELECT value FROM _rf_meta WHERE {key}"), [], |r| r.get(0)).unwrap();
+    let mut all: Value = serde_json::from_str(&stored).unwrap();
+    let mut more = all["tables"][0].clone();
+    more["area"] = serde_json::json!({ "row": 0, "column": 13, "rows": 3, "columns": 2 });
+    assert_eq!(more["stale"], false);
+    all["tables"].as_array_mut().unwrap().push(more);
+    b.t.wb.conn.execute(&format!("UPDATE _rf_meta SET value = ? WHERE {key}"), [all.to_string()]).unwrap();
+    b.t.reopen();
+    let wrong = |b: &Book| ["O2", "O3"].map(|c| (b.shows(c), b.marked(c)));
+    assert_eq!(wrong(&b), marked(["2000", "2000"]), "opened, before any change");
+    assert_eq!((b.results(), second(&b)), (plain(["1200", "2800"]), plain(["6", "7"])), "the others are right");
+    let told = serde_json::to_string(&b.t.wb.reader().unwrap().data_tables(b.calc).unwrap()).unwrap();
+    assert!(told.contains("Calc!L1 reads a Table"), "{told}");
+    b.t.wb.recalculate_data_tables(b.calc).unwrap();
+    assert_eq!(wrong(&b), marked(["2000", "2000"]), "recalculated");
+}
+
+// ---- Scenario report ----
+
+#[test]
+fn issue_443_a_scenario_report_writes_a_note_where_it_has_no_number() {
+    let mut b = book();
+    for (cell, formula) in [("D1", ABOVE), ("E1", "=D1*2+B1"), ("G1", "=$A$1*2+1"), ("H1", "=$A$1*2+SUM(big[amount])+B1")] {
+        b.set(cell, formula);
+    }
+    let scenario = |name: &str, row: u32, column: u32, value: &str| Scenario { name: name.into(), note: String::new(), cells: vec![ScenarioCell { row, column, value: value.into() }] };
+    for s in [scenario("s100", 0, 0, "100"), scenario("s900", 0, 0, "900"), scenario("b6", 0, 1, "6")] {
+        b.t.wb.set_scenario(b.calc, None, s).unwrap();
+    }
+    let results = ["D1", "E1", "G1", "H1"].map(|c| CellSpot { row: 0, column: at(c).1 });
+    let report = b.t.wb.report_scenarios(b.calc, &results).unwrap();
+    let s = b.t.wb.sheets();
+    let rows: Vec<Vec<String>> = (3..11).map(|r| (0..5).map(|c| s.shown_text(report.index, r, c).unwrap()).collect()).collect();
+    let note = "not worked out: Calc!D1 reads a Table";
+    assert_eq!(
+        rows,
+        [
+            ["Changing cells", "", "", "", ""],
+            ["A1", "0", "100", "900", "0"],
+            ["B1", "5", "5", "5", "6"],
+            ["Results", "", "", "", ""],
+            ["D1", "1000", note, note, "1000"],
+            ["E1", "2005", note, note, "2006"],
+            ["G1", "1", "201", "1801", "1"],
+            ["H1", "1005", "1205", "2805", "1006"],
+        ]
+    );
+}
+
+// ---- Goal seek and solver ----
+
+#[test]
+fn issue_443_goal_seek_through_a_table_is_refused() {
+    every_way(WAYS, |b, way| {
+        let e = b.seek("J1", 500.0).expect_err("it gave an answer").to_string();
+        assert_eq!(e, refusal(way.first, "Goal seek"));
+    });
+}
+
+#[test]
+fn issue_443_the_solver_through_a_table_is_refused() {
+    every_way(WAYS, |b, way| {
+        let e = b.solve("J1", 500.0, vec![]).expect_err("it gave an answer").to_string();
+        assert_eq!(e, refusal(way.first, "The solver"));
+    });
+}
+
+/// The target is fine; a cell on one side of a limit is not.
+#[test]
+fn issue_443_a_limit_through_a_table_is_refused() {
+    let cell = |c: &str| CellArea { row: at(c).0, column: at(c).1, rows: 1, columns: 1 };
+    let mut b = book();
+    for (c, formula) in [("J1", "=A1*2"), ("D1", ABOVE), ("E1", "=D1*2"), ("F1", "=SUM(big[amount])")] {
+        b.set(c, formula);
+    }
+    for (what, limit) in [
+        ("directly", SolveLimit { cells: cell("D1"), kind: LimitKind::Ge, value: Some(10.0), area: None }),
+        ("through another cell", SolveLimit { cells: cell("E1"), kind: LimitKind::Ge, value: Some(10.0), area: None }),
+        ("on the right side", SolveLimit { cells: cell("J1"), kind: LimitKind::Le, value: None, area: Some(cell("E1")) }),
+    ] {
+        match b.solve("J1", 500.0, vec![limit]) {
+            Ok(s) => panic!("{what}: it gave an answer: {s:?}"),
+            Err(e) => assert_eq!(e.to_string(), refusal("Calc!D1", "The solver"), "{what}"),
+        }
+    }
+    let fixed = SolveLimit { cells: cell("J1"), kind: LimitKind::Le, value: None, area: Some(cell("F1")) };
+    assert_eq!(b.solve("J1", 500.0, vec![fixed]).unwrap().cells[0].value, 250.0, "a total that stays as it is may be a limit");
+}
+
+#[test]
+fn goal_seek_and_solver_go_on_beside_table_formulas() {
+    for cells in [&[("J1", "=$A$1*2+SUM(big[amount])")][..], &[("D1", "=SUM(big[amount])"), ("J1", "=D1+A1*2")], &[("D1", ABOVE), ("J1", "=A1*2+1000")]] {
+        let mut b = book();
+        for (cell, formula) in cells {
+            b.set(cell, formula);
+        }
+        let g = b.seek("J1", 1500.0).unwrap();
+        assert_eq!((g.found, g.value, g.result), (true, 250.0, 1500.0), "{cells:?}");
+        let s = b.solve("J1", 1500.0, vec![]).unwrap();
+        assert_eq!((s.cells[0].value, s.result), (250.0, Some(1500.0)), "{cells:?}");
+    }
+}
+
+// ---- Advanced filter and consolidate ----
+
+/// `Sales` 5, 50 and 70 in `A11:A13`, and a criteria formula in `F2` without a column name over it.
+fn filtered(criterion: &str, more: &[(&str, &str)]) -> anyhow::Result<u32> {
+    let mut b = book();
+    b.name("amounts", "=big!$B$2:$B$1001");
+    for (cell, value) in [("A10", "Sales"), ("A11", "5"), ("A12", "50"), ("A13", "70"), ("F1", "Large")].iter().chain(more) {
+        b.set(cell, value);
+    }
+    b.set("F2", criterion);
+    let criteria = SheetRange { sheet: b.calc, area: CellArea { row: 0, column: 5, rows: 2, columns: 1 }, gone: None };
+    let filter = AdvancedFilter { area: CellArea { row: 9, column: 0, rows: 4, columns: 1 }, criteria: Some(criteria), unique: false, to: None, replace: false };
+    b.t.wb.advanced_filter(b.calc, &filter).map(|d| d.passed)
+}
+
+/// Each asks for the values above 10 with a number that comes from the Table, so 2 of 3 rows are right.
+/// The copy knows no Table: by name the formula is an error there, by address it reads empty cells.
+#[test]
+fn issue_443_a_criteria_formula_that_reads_a_table_is_refused() {
+    let words = "the criteria formula in F2 reads a Table, which the advanced filter cannot work out. Put the formula in a column of the range and name that column in the criteria.";
+    let mut wrong = Vec::new();
+    for criterion in ["=A11>SUM(big[amount])/100", "=A11>SUM(big!B2:B1001)/100", "=A11>big!A11", "=A11>SUM(amounts)/100"] {
+        match filtered(criterion, &[]) {
+            Ok(passed) => wrong.push(format!("{criterion}: not refused, {passed} of 3 rows pass; right is 2")),
+            Err(e) if e.to_string() != words => wrong.push(format!("{criterion}: {e:#}")),
+            Err(_) => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_criteria_formula_may_read_a_cell_that_reads_a_table() {
+    let done = filtered("=A11>$D$1", &[("D1", "=SUM(big[amount])/100")]);
+    assert_eq!(done.unwrap(), 2);
+}
+
+/// A condition under a column name is taken as its cell shows it, also when a Table is behind it.
+#[test]
+fn a_condition_made_from_a_table_is_taken_as_it_shows() {
+    let done = filtered("=\">\"&SUM(big[amount])/100", &[("F1", "Sales")]);
+    assert_eq!(done.unwrap(), 2);
+}
+
+#[test]
+fn consolidate_adds_up_what_cells_over_tables_show() {
+    let mut b = book();
+    b.set("A1", "100");
+    b.set("D1", ABOVE);
+    b.set("D2", "=D1*2");
+    let one = |row: u32| SheetRange { sheet: b.calc, area: CellArea { row, column: 3, rows: 1, columns: 1 }, gone: None };
+    let plan = ConsolidatePlan { sources: vec![one(0), one(1)], combine: Combine::Sum, top: false, left: false, linked: false, to: b.place("F9"), replace: false };
+    b.t.wb.consolidate(&plan).unwrap();
+    assert_eq!(b.shows("F9"), "2700");
+}
+
+// ---- What the messages tell ----
+
+/// The formula on the locked sheet is hidden, so its cell is not named, and never is the Table.
+#[test]
+fn issue_443_a_hidden_formula_is_not_named() {
+    let mut b = book();
+    let other = other(&mut b);
+    b.set_on(other, "C1", "1");
+    let locks: SheetLocks = serde_json::from_value(serde_json::json!({ "sheet": true, "hidden": [{ "row": 0, "column": 1, "rows": 1, "columns": 1 }] })).unwrap();
+    b.t.wb.set_sheet_locks(other, locks).unwrap();
+    with_values(&mut b);
+    b.t.wb.set_scenario(b.calc, None, Scenario { name: "s".into(), note: String::new(), cells: vec![ScenarioCell { row: 0, column: 0, value: "100".into() }] }).unwrap();
+    let said = [
+        ("A data table", refuses(&mut b, data_table())),
+        ("Goal seek", b.seek("J1", 500.0).expect_err("it gave an answer").to_string()),
+        ("The solver", b.solve("J1", 500.0, vec![]).expect_err("it gave an answer").to_string()),
+    ];
+    for (who, said) in said {
+        assert!(said.to_lowercase().starts_with("a formula between a1 and the result reads a table."), "{who}: {said}");
+        assert!(said.ends_with(&format!("{who} cannot work that out for other values yet.")), "{who}: {said}");
+        assert!(!said.contains("Other") && !said.contains("big"), "{who}: {said}");
+    }
+    let report = b.t.wb.report_scenarios(b.calc, &[J1]).unwrap();
+    let note = b.t.wb.sheets().shown_text(report.index, 6, 2).unwrap();
+    assert!(note.starts_with("not worked out") && !note.contains("Other") && !note.contains("big"), "{note}");
+}
+
+// ---- Beyond the spec: no Table, the same fault ----
+
+/// The results of a data table are values, in the copy too. A second one that reads them gets those of
+/// now for every value it tries. Right are 23 and 43: for 10 in `A1` the first table gives
+/// 11 and 12, for 20 it gives 21 and 22. A refusal or a mark is as good.
+#[test]
+fn a_data_table_over_another_data_table_shows_no_wrong_number() {
+    let mut b = book();
+    for (cell, value) in [("D1", "=A1+B1"), ("C2", "1"), ("C3", "2"), ("I2", "10"), ("I3", "20"), ("J1", "=D2+D3")] {
+        b.set(cell, value);
+    }
+    let first = DataTable::new(CellArea { row: 0, column: 2, rows: 3, columns: 2 }, None, Some(CellSpot { row: 0, column: 1 }));
+    b.t.wb.set_data_table(b.calc, first).unwrap();
+    assert_eq!([b.shows("D2"), b.shows("D3"), b.shows("J1")], ["1", "2", "3"]);
+    if b.make().is_ok() {
+        for ((text, marked), right) in b.results().into_iter().zip(["23", "43"]) {
+            assert!(marked || text == right, "{text} without a mark; right is {right}");
+        }
+    }
+    match b.seek("J1", 23.0) {
+        Ok(g) => assert_eq!((g.found, g.value), (true, 10.0), "goal seek"),
+        Err(e) => assert!(!e.to_string().contains("gives no number"), "{e:#}"),
+    }
+}
