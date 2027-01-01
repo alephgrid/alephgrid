@@ -153,6 +153,7 @@ mod tests {
     #[test]
     fn scoop_and_winget_are_known_in_any_folder() {
         for (path, who) in [
+            ("apps/alephgrid", "Scoop"),
             ("apps/alephgrid/0.7.1", "Scoop"),
             ("apps/alephgrid/current", "Scoop"),
             ("apps/alephgrid/0.7.1/alephgrid-data", "Scoop"),
@@ -164,6 +165,44 @@ mod tests {
                 made(tools.path(), "shims");
                 assert_eq!(owner(&made(tools.path(), &path)), Some(who), "{path}");
             }
+        }
+    }
+
+    /// The wheel puts the program into the `bin` of a Python environment, on Windows into its `Scripts`. uv
+    /// and pipx make an environment for each program, and delete it with the program.
+    #[test]
+    fn the_programs_of_a_python_environment_are_known_anywhere() {
+        for path in [
+            "uv/tools/alephgrid/bin",
+            "uv/tools/alephgrid/Scripts",
+            "pipx/venvs/alephgrid/bin",
+            "pipx/venvs/alephgrid/Scripts",
+            "project/.venv/bin",
+            "project/.venv/Scripts",
+        ] {
+            for path in [path.to_string(), path.to_lowercase(), path.to_uppercase()] {
+                let dir = tempfile::tempdir().unwrap();
+                let programs = made(dir.path(), &path);
+                let data = made(&programs, "alephgrid-data");
+                assert_eq!(owner(&data), None, "{path}, not in an environment");
+                std::fs::write(programs.with_file_name("pyvenv.cfg"), "").unwrap();
+                for place in [programs, data] {
+                    assert_eq!(owner(&place), Some("your Python package manager"), "{}", place.display());
+                }
+            }
+        }
+    }
+
+    /// uv and pipx link the program into `~/.local/bin`, and delete only the link there. No package manager
+    /// deletes the folder around an environment, or a folder of notes that somebody made into one.
+    #[test]
+    fn around_its_programs_a_python_environment_belongs_to_nobody() {
+        let home = tempfile::tempdir().unwrap();
+        for environment in ["uv/tools/alephgrid", "pipx/venvs/alephgrid", "project/.venv", "notes"] {
+            std::fs::write(made(home.path(), environment).join("pyvenv.cfg"), "").unwrap();
+        }
+        for path in [".local/bin", "uv/tools", "pipx/venvs", "project", "project/bin", "project/scripts/alephgrid-data", "notes", "notes/2026/bin"] {
+            assert_eq!(owner(&made(home.path(), path)), None, "{path}");
         }
     }
 
@@ -240,6 +279,9 @@ mod tests {
             "tools/shims",
             "tools/persist/alephgrid/alephgrid-data",
             "tools/my-apps/alephgrid/0.7.1",
+            // A repository can have `apps` and `shims` too.
+            "tools/apps/web/src",
+            "tools/apps/alephgrid-notes/2026/alephgrid-data",
             // A zip that somebody unpacked.
             "Downloads/alephgrid-0.7.1-x86_64-pc-windows-msvc",
         ] {
@@ -316,22 +358,40 @@ mod tests {
         }
     }
 
-    /// The home folder can hold workbooks already. Two such folders moved into one would lose some.
+    /// The home folder can hold workbooks already. Two such folders moved into one would lose some, so the
+    /// person hears of both.
     #[test]
     fn the_warning_never_sends_workbooks_into_a_folder_that_holds_others() {
         let dir = tempfile::tempdir().unwrap();
         let here = made(dir.path(), "scoop/apps/alephgrid/0.7.0");
         let there = made(&here, "alephgrid-data");
         let home = made(dir.path(), "home/ann");
-        made(&home, "alephgrid-data");
+        let other = made(&home, "alephgrid-data");
         assert_eq!(choose(&here, Some(home.clone())), Path::new(HERE));
-        assert_eq!(
-            tell(&here, Path::new(HERE), false, Some(home)).unwrap(),
-            format!(
-                "Your workbooks are in a folder that Scoop can delete when it updates or removes Alephgrid. Stop Alephgrid, move {} to another folder, and name its new place with --data-dir.",
-                there.display()
-            )
-        );
+        for (folder, named) in [(Path::new(HERE), false), (there.as_path(), true)] {
+            assert_eq!(
+                tell(&here, folder, named, Some(home.clone())).unwrap(),
+                format!(
+                    "Your workbooks are in a folder that Scoop can delete when it updates or removes Alephgrid. Stop Alephgrid, move {} to another folder, and name its new place with --data-dir. Your home folder has an alephgrid-data too: {}.",
+                    there.display(),
+                    other.display()
+                )
+            );
+        }
+    }
+
+    /// The `alephgrid-data` in the home folder can be a link to the one in use. Nobody should look for a
+    /// second one then.
+    #[test]
+    fn a_link_in_the_home_folder_makes_no_second_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = made(dir.path(), "scoop/apps/alephgrid/0.7.1");
+        let home = made(dir.path(), "home/ann");
+        link(&made(&here, "alephgrid-data"), &home.join("alephgrid-data"));
+        for from in [&here, &home] {
+            let told = tell(from, Path::new(HERE), false, Some(home.clone())).expect("a warning");
+            assert!(told.ends_with(" to another folder, and name its new place with --data-dir."), "{told}");
+        }
     }
 
     /// Somebody made the link to keep their workbooks. There can be nothing in the folder behind it yet.

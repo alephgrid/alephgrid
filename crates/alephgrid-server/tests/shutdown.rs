@@ -370,10 +370,23 @@ async fn a_person_at_their_own_computer_sees_no_server_lines() {
     assert_eq!(server_lines(&printed), Vec::<&str>::new());
 }
 
+/// Warnings stay: they say what does not work, and why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_at_their_own_computer_sees_the_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = spawn(dir.path(), &["--python-runtime", "/nope"]).await;
+    let printed = until_printed(&p, "Python functions cannot run").await;
+    let line = printed.lines().find(|l| l.contains("Python functions cannot run")).unwrap();
+    assert!(line.contains("WARN"), "{line}");
+    assert_eq!(server_lines(&printed), Vec::<&str>::new(), "this terminal is not the quiet one");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_for_others_a_log_collector_and_rust_log_get_every_line() {
     for (how, extra, rust_log) in [
         ("accounts", &["--auth", "accounts"][..], None),
+        // `start` reads an address where the program prints this URL. Nothing asks that address.
+        ("public URL", &["--public-url", "http://127.0.0.1:443"][..], None),
         ("json", &["--log-format", "json"][..], None),
         ("RUST_LOG", &[][..], Some("alephgrid=info")),
     ] {
@@ -480,14 +493,20 @@ async fn new_workbooks_are_not_kept_in_a_folder_that_scoop_deletes() {
     assert!(rights(&data), "other accounts can open it");
 }
 
-/// Scoop and winget can be set to keep programs in any folder. Each finds the same home folder.
+/// Scoop and winget can be set to keep programs in any folder, and uv and pipx keep this one in the `bin` of
+/// a Python environment. Each finds the same home folder.
 #[tokio::test(flavor = "multi_thread")]
-async fn scoop_and_winget_are_known_in_any_folder() {
+async fn scoop_winget_and_python_environments_are_known_in_any_folder() {
     let c = Computer::new();
     let data = c.home.join("alephgrid-data");
     folder(&c.root, "tools/shims");
+    std::fs::write(folder(&c.root, "uv/tools/alephgrid").join("pyvenv.cfg"), "").unwrap();
     let mut made = Vec::new();
-    for (place, who) in [("tools/apps/alephgrid/0.7.1", "Scoop"), ("programs/Alephgrid.Alephgrid_Microsoft.Winget.Source_8wekyb3d8bbwe", "winget")] {
+    for (place, who) in [
+        ("tools/apps/alephgrid/0.7.1", "Scoop"),
+        ("programs/Alephgrid.Alephgrid_Microsoft.Winget.Source_8wekyb3d8bbwe", "winget"),
+        ("uv/tools/alephgrid/bin", "your Python package manager"),
+    ] {
         let p = start(c.server(&folder(&c.root, place))).await;
         assert_eq!(workbooks(&p).await, made, "{who}");
         let wb = create(&p, who).await;
