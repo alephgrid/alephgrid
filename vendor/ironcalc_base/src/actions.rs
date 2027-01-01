@@ -2,9 +2,9 @@ use crate::cf_types::{CfRule, Cfvo};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::cut_paste::cf_sqref_anchor;
 use crate::expressions::parser::stringify::{
-    to_localized_string, to_string_displaced, DisplaceData,
+    to_english_string, to_localized_string, to_string_displaced, DisplaceData,
 };
-use crate::expressions::parser::Parser as ExprParser;
+use crate::expressions::parser::{Node, Parser as ExprParser};
 use crate::expressions::types::CellReferenceRC;
 use crate::expressions::utils;
 use crate::language::get_default_language;
@@ -103,6 +103,12 @@ fn displace_cf_row(row: i32, data: &DisplaceData, sheet: u32) -> Option<i32> {
             sheet: s,
             row: dr,
             delta,
+        }
+        | DisplaceData::RowBesideTables {
+            sheet: s,
+            row: dr,
+            delta,
+            ..
         } if *s == sheet => {
             if row >= *dr {
                 if *delta < 0 && row < *dr - *delta {
@@ -222,10 +228,9 @@ fn displace_cf_sqref(sqref: &str, data: &DisplaceData, sheet: u32) -> String {
         .join(" ")
 }
 
-// NOTE: There is a difference with Excel behaviour when deleting cells/rows/columns
-// In Excel if the whole range is deleted then it will substitute for #REF!
-// In IronCalc, if one of the edges of the range is deleted will replace the edge with #REF!
-// I feel this is unimportant for now.
+// A range in a formula gets shorter when rows or columns at its edge are deleted, and is #REF!
+// when nothing of it is left (Alephgrid patch, in `stringify`). The range that a conditional
+// format applies to still keeps its text when one of its corners is deleted.
 
 /// Displaces a single formula string (with or without leading `=`) using `to_string_displaced`.
 /// CF formulas are stored in English (see [Model::user_formula_to_internal]),
@@ -365,7 +370,100 @@ fn is_plain(cell: &Cell) -> bool {
     )
 }
 
+/// A defined name that refers to other cells now: the name, the sheet it belongs to, and what it
+/// referred to before and refers to now, both in English.
+pub(crate) type DisplacedName = (String, Option<u32>, String, String);
+
 impl<'a> Model<'a> {
+    /// What rows put in (`delta` above 0) or deleted do to references. On a sheet with tables of
+    /// the host (see `guarded_columns`) the rows of those stay (Alephgrid patch).
+    pub(crate) fn rows_displaced(&self, sheet: u32, row: i32, delta: i32) -> DisplaceData {
+        let id = self.workbook.worksheet(sheet).map(|w| w.sheet_id).ok();
+        let on_it = self.guarded_columns.iter().filter(|g| Some(g.0) == id);
+        let tables: Vec<(i32, i32)> = on_it.map(|g| (g.1, g.2)).collect();
+        if tables.is_empty() {
+            DisplaceData::Row { sheet, row, delta }
+        } else {
+            DisplaceData::RowBesideTables {
+                sheet,
+                row,
+                delta,
+                tables,
+            }
+        }
+    }
+
+    /// Lets the defined names follow rows or columns put in or deleted, and tells which changed
+    /// (Alephgrid patch). Nothing is worked out again.
+    pub(crate) fn displace_names(&mut self, data: &DisplaceData) -> Vec<DisplacedName> {
+        let context = self.defined_name_context();
+        let mut changed = Vec::new();
+        for index in 0..self.workbook.defined_names.len() {
+            let name = &self.workbook.defined_names[index];
+            let (sheet_id, old) = (name.sheet_id, name.formula.clone());
+            let scope = match sheet_id.map(|id| self.get_sheet_index_by_sheet_id(id)) {
+                None => None,
+                Some(Some(sheet)) => Some(sheet),
+                // Left over from a sheet that is gone.
+                Some(None) => continue,
+            };
+            let Some(new) = self.displaced_name(&old, &context, data) else {
+                continue;
+            };
+            let name = &mut self.workbook.defined_names[index];
+            name.formula.clone_from(&new);
+            changed.push((name.name.clone(), scope, old, new));
+        }
+        if !changed.is_empty() {
+            let names: Vec<&str> = changed.iter().map(|c| c.0.as_str()).collect();
+            self.reset_names(&names);
+        }
+        changed
+    }
+
+    /// What a name refers to afterwards, when that is not what it refers to now.
+    fn displaced_name(
+        &mut self,
+        formula: &str,
+        context: &CellReferenceRC,
+        data: &DisplaceData,
+    ) -> Option<String> {
+        let trimmed = formula.trim();
+        let (equals, body) = match trimmed.strip_prefix('=') {
+            Some(body) => ("=", body),
+            None => ("", trimmed),
+        };
+        let node = self.parse_internal_formula(body, context);
+        let old = to_english_string(&node, context);
+        match &node {
+            Node::ParseErrorKind { .. } => return None,
+            Node::ReferenceKind { sheet_name, .. } | Node::RangeKind { sheet_name, .. } => {
+                // Without a sheet it is no reference in a name.
+                sheet_name.as_ref()?;
+            }
+            // In a LAMBDA a reference without `$` is counted from the cell that calls it: there
+            // is no place that it could follow.
+            _ => {
+                let beside = CellReferenceRC {
+                    sheet: context.sheet.clone(),
+                    row: context.row + 1,
+                    column: context.column + 1,
+                };
+                if to_english_string(&node, &beside) != old {
+                    return None;
+                }
+            }
+        }
+        let new = to_string_displaced(
+            &node,
+            context,
+            data,
+            get_default_locale(),
+            get_default_language(),
+        );
+        (new != old).then(|| format!("{equals}{new}"))
+    }
+
     fn shift_cell_formula(
         &mut self,
         sheet: u32,
@@ -1115,11 +1213,7 @@ impl<'a> Model<'a> {
         );
 
         // Update all formulas in the workbook
-        let disp = DisplaceData::Row {
-            sheet,
-            row,
-            delta: row_count,
-        };
+        let disp = self.rows_displaced(sheet, row, row_count);
         self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
 
@@ -1224,11 +1318,7 @@ impl<'a> Model<'a> {
             },
         );
 
-        let disp = DisplaceData::Row {
-            sheet,
-            row,
-            delta: -row_count,
-        };
+        let disp = self.rows_displaced(sheet, row, -row_count);
         self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
         Ok(())

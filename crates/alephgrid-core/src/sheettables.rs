@@ -741,7 +741,13 @@ impl Workbook {
         let taken = self.sheet_tables(Some(home.sheet))?.iter().any(|t| t.column == end)
             || self.sheets().first_filled_between(home.sheet, end, end + 1)?.is_some();
         if taken {
+            // What people said about the cells goes along with them.
+            let before = self.comments(home.sheet)?;
             self.change_sheet_columns(home.sheet, end, 1)?;
+            if !before.is_empty() {
+                self.shift_comments(home.sheet, crate::comments::Axis::Columns, end, 1)?;
+                self.note_comment_step(vec![(home.sheet, before)])?;
+            }
         }
         Ok(())
     }

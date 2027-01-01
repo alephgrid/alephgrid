@@ -511,7 +511,7 @@ export class WorkbookScreen {
     const keep = answer.alert !== "stop", at = `${columnLetter(e.c)}${e.r + 1}`;
     // The words of the person who made the rule, or else the rule in ours.
     const broken = this.ruleView.rules.validations.filter((v) => areaContains(v.area, e.r, e.c) && (v.alert ?? (v.warn ? "" : "stop")) === answer.alert);
-    const from = (f: { sheet_id: number; area: CellArea }) => { const s = this.sheets.find((x) => x.id === f.sheet_id); return `${s && s.id !== id ? `${s.name}!` : ""}${areaText(f.area)}`; };
+    const from = (f: { sheet_id: number; area: CellArea }) => { if (!f.area.rows) return "cells that are gone"; const s = this.sheets.find((x) => x.id === f.sheet_id); return `${s && s.id !== id ? `${s.name}!` : ""}${areaText(f.area)}`; };
     const pick = await choiceDialog(answer.title || (keep ? "Keep this value?" : "Value not allowed"), broken.length === 1 && !broken[0].message ? refused(broken[0], e.value, at, dayOf, from) : sentence(answer.why),
       [{ value: "edit", label: "Edit again", primary: true }, ...(keep ? [{ value: "keep", label: "Keep the value" }] : [])]);
     if (pick === "keep") { if (this.active?.id === id) this.grid.select(next); this.grid.focus(); return true; }

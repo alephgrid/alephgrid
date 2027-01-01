@@ -376,7 +376,7 @@ impl<'a> UserModel<'a> {
                     scope,
                     old_value,
                 } => {
-                    self.model.new_defined_name(name, *scope, old_value)?;
+                    self.model.restore_defined_name(name, *scope, old_value)?;
                 }
                 Diff::UpdateDefinedName {
                     name,
@@ -386,6 +386,7 @@ impl<'a> UserModel<'a> {
                     new_scope,
                     new_formula: _,
                 } => {
+                    needs_evaluation = true;
                     self.model.update_defined_name(
                         new_name,
                         *new_scope,
@@ -899,13 +900,16 @@ impl<'a> UserModel<'a> {
                     new_name,
                     new_scope,
                     new_formula,
-                } => self.model.update_defined_name(
-                    name,
-                    *scope,
-                    new_name,
-                    *new_scope,
-                    new_formula,
-                )?,
+                } => {
+                    needs_evaluation = true;
+                    self.model.update_defined_name(
+                        name,
+                        *scope,
+                        new_name,
+                        *new_scope,
+                        new_formula,
+                    )?
+                }
                 Diff::SetSheetState {
                     index,
                     old_value: _,

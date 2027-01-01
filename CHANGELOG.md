@@ -80,6 +80,19 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - While a cell waits for its new result, cells and rows of Tables that read it through a hidden sheet are
     marked too, and an agent is told so. (#395)
   - A column that a formula on a hidden sheet reads can no longer be deleted, as with a visible sheet.
+- **Names follow their cells** (#453). When you insert or delete rows or columns, a named cell or range now
+  moves with its cells, as formulas do. It stayed where it was, so a formula with the name read other cells,
+  with no mark.
+- **A range gets shorter when you delete the row or column at its edge** (#454). `=SUM(B2:B4)` becomes
+  `=SUM(B2:B3)`. It became `=SUM(#REF!:B3)`. This is so in formulas, in names, in rules by formula and in
+  formulas over Tables. A range becomes `#REF!` only when all its cells are gone.
+- **A formula that reads records of a Table by address keeps reading them** when you insert or delete ordinary
+  rows beside the Table. `=SUM(goods!A2:A3)` became `=SUM(goods!A3:A4)`, though the records had not moved.
+  The same holds for a name, and for a list of allowed values that is read from a Table.
+- **A list of allowed values offers nothing when its cells are deleted.** It offered what stood in their place
+  afterwards.
+- **Comments go along when a Table gets a column.** The cells beside the Table moved to the right, and their
+  comments stayed behind.
 
 ### Known issues
 

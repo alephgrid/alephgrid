@@ -19,6 +19,15 @@ pub enum DisplaceData {
         row: i32,
         delta: i32,
     },
+    /// Alephgrid patch: rows put in or deleted on a sheet that also holds tables of the host.
+    /// The ordinary cells move. The cells of a table, in the columns from the first to the last
+    /// of each pair, keep their rows.
+    RowBesideTables {
+        sheet: u32,
+        row: i32,
+        delta: i32,
+        tables: Vec<(i32, i32)>,
+    },
     CellHorizontal {
         sheet: u32,
         row: i32,
@@ -42,6 +51,73 @@ pub enum DisplaceData {
         delta: i32,
     },
     None,
+}
+
+impl DisplaceData {
+    /// Whether cells of these columns stay where they are (Alephgrid patch): they belong to
+    /// tables of the host, next to each other, and only rows are put in or deleted.
+    fn stays(&self, on_sheet: u32, first: i32, last: i32) -> bool {
+        let DisplaceData::RowBesideTables { sheet, tables, .. } = self else {
+            return false;
+        };
+        let (mut next, last) = (first.min(last), first.max(last));
+        if *sheet != on_sheet {
+            return false;
+        }
+        while next <= last {
+            match tables.iter().find(|t| t.0 <= next && next <= t.1) {
+                Some(table) => next = table.1 + 1,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// The rows deleted on a sheet: the first one and how many (Alephgrid patch).
+    fn deleted_rows(&self, on_sheet: u32) -> Option<(i32, i32)> {
+        match self {
+            DisplaceData::Row { sheet, row, delta }
+            | DisplaceData::RowBesideTables {
+                sheet, row, delta, ..
+            } if *sheet == on_sheet && *delta < 0 => Some((*row, -*delta)),
+            _ => None,
+        }
+    }
+
+    /// The columns deleted on a sheet: the first one and how many (Alephgrid patch).
+    fn deleted_columns(&self, on_sheet: u32) -> Option<(i32, i32)> {
+        match self {
+            DisplaceData::Column {
+                sheet,
+                column,
+                delta,
+            } if *sheet == on_sheet && *delta < 0 => Some((*column, -*delta)),
+            _ => None,
+        }
+    }
+}
+
+/// Where the two ends of a range are after `count` lines from `start` on were deleted
+/// (Alephgrid patch). A range that loses its edge gets shorter. `None` when nothing is left.
+fn ends_after_deletion(ends: (i32, i32), (start, count): (i32, i32)) -> Option<(i32, i32)> {
+    let after = start + count;
+    let first = match ends.0.min(ends.1) {
+        line if line < start => line,
+        line if line < after => start,
+        line => line - count,
+    };
+    let last = match ends.0.max(ends.1) {
+        line if line < start => line,
+        line if line < after => start - 1,
+        line => line - count,
+    };
+    if last < first {
+        None
+    } else if ends.0 <= ends.1 {
+        Some((first, last))
+    } else {
+        Some((last, first))
+    }
 }
 
 /// This is the internal mode in IronCalc
@@ -251,10 +327,19 @@ pub(crate) fn stringify_reference(
                 column + context.column
             };
             match displace_data {
+                // Alephgrid patch: the rows of a table stay.
+                DisplaceData::RowBesideTables { .. }
+                    if displace_data.stays(sheet_index, column, column) => {}
                 DisplaceData::Row {
                     sheet,
                     row: displace_row,
                     delta,
+                }
+                | DisplaceData::RowBesideTables {
+                    sheet,
+                    row: displace_row,
+                    delta,
+                    ..
                 } => {
                     if sheet_index == *sheet && !full_row {
                         if *delta < 0 {
@@ -586,14 +671,69 @@ fn stringify(
                 && *absolute_column2
                 && (*column1 == 1)
                 && (*column2 == LAST_COLUMN);
+            // Alephgrid patch: a range that loses lines at its edge gets shorter, as one that
+            // loses them in its middle does. It is `#REF!` only when nothing of it is left. A range
+            // over a table of the host keeps its rows, also where its corners are in two tables.
+            let (mut row1, mut row2) = (*row1, *row2);
+            let (mut column1, mut column2) = (*column1, *column2);
+            let mut displace_data = displace_data;
+            let whole;
+            if let Some(context) = context {
+                let base = |absolute: bool, of: i32| if absolute { 0 } else { of };
+                let rows = (
+                    base(*absolute_row1, context.row),
+                    base(*absolute_row2, context.row),
+                );
+                let columns = (
+                    base(*absolute_column1, context.column),
+                    base(*absolute_column2, context.column),
+                );
+                let wide = (column1 + columns.0, column2 + columns.1);
+                if let DisplaceData::RowBesideTables {
+                    sheet, row, delta, ..
+                } = displace_data
+                {
+                    // One rule for both corners: a range that is not all in tables moves.
+                    displace_data = if displace_data.stays(*sheet_index, wide.0, wide.1) {
+                        &DisplaceData::None
+                    } else {
+                        whole = DisplaceData::Row {
+                            sheet: *sheet,
+                            row: *row,
+                            delta: *delta,
+                        };
+                        &whole
+                    };
+                }
+                if let Some(gone) = displace_data
+                    .deleted_rows(*sheet_index)
+                    .filter(|_| !full_row)
+                {
+                    let Some(left) = ends_after_deletion((row1 + rows.0, row2 + rows.1), gone)
+                    else {
+                        return "#REF!".to_string();
+                    };
+                    (row1, row2) = (left.0 - rows.0, left.1 - rows.1);
+                    displace_data = &DisplaceData::None;
+                } else if let Some(gone) = displace_data
+                    .deleted_columns(*sheet_index)
+                    .filter(|_| !full_column)
+                {
+                    let Some(left) = ends_after_deletion(wide, gone) else {
+                        return "#REF!".to_string();
+                    };
+                    (column1, column2) = (left.0 - columns.0, left.1 - columns.1);
+                    displace_data = &DisplaceData::None;
+                }
+            }
             let s1 = stringify_reference(
                 context,
                 displace_data,
                 &Reference {
                     sheet_name,
                     sheet_index: *sheet_index,
-                    row: *row1,
-                    column: *column1,
+                    row: row1,
+                    column: column1,
                     absolute_row: *absolute_row1,
                     absolute_column: *absolute_column1,
                 },
@@ -606,8 +746,8 @@ fn stringify(
                 &Reference {
                     sheet_name: &None,
                     sheet_index: *sheet_index,
-                    row: *row2,
-                    column: *column2,
+                    row: row2,
+                    column: column2,
                     absolute_row: *absolute_row2,
                     absolute_column: *absolute_column2,
                 },

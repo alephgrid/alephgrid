@@ -468,6 +468,25 @@ Regression: `formatter/test/test_time.rs`; alephgrid-core `tests::elapsedtimes` 
 
 Regression: alephgrid-core `tests::steps`, with steps as 0.6.0 stored them.
 
+## References follow rows and columns (#453, #454; 1 January 2027)
+
+- `expressions/parser/stringify.rs`: a range that loses rows or columns at its edge gets shorter: `B2:B4` is
+  `B2:B3` without row 2. It became `#REF!:B3`. It is `#REF!` when nothing of it is left. Formulas, rules by
+  formula and names use this one rule.
+- `actions.rs`, `user_model/common.rs`: defined names follow rows and columns put in or deleted. They stayed, and
+  then named other cells. The step records them as a cut does (`UpdateDefinedName`), after the rows or columns.
+  A `LAMBDA` follows when all its references have `$`; one without is counted from the cell that calls it.
+- `expressions/parser/stringify.rs` (`RowBesideTables`), `actions.rs` (`rows_displaced`): an address that lies
+  wholly in `guarded_columns` keeps its rows when ordinary rows beside a Table are put in or deleted.
+- `new_empty.rs` (`reset_names`), `model.rs`: when only the cells of a name change, only the formulas that use the
+  name are read again, and the caller evaluates. Every formula was read again for each name.
+- `model.rs` (`restore_defined_name`), `user_model/undo_redo.rs`: a deleted name that was `#REF!` comes back.
+
+`test_actions.rs` pinned `#REF!:K4`, with a note that it should be `E4:K4`. It is `D4:K4`: `E4:K4` leaves a cell out.
+
+Regression: `test/test_actions.rs`, `test/user_model/test_defined_names.rs`; alephgrid-core `tests::refsfollow`,
+`tests::holdersfollow`.
+
 ## The engine's own suite (25 December 2026)
 
 Last rerun on 31 December 2026, with every patch above: 2788 pass, none fails, 8 ignored (as upstream).

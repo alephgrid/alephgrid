@@ -9,7 +9,7 @@ use crate::{
     cf_types::ExtendedStyle,
     constants::{LAST_COLUMN, LAST_ROW},
     expressions::{
-        parser::CompletionContext,
+        parser::{stringify::DisplaceData, CompletionContext},
         types::Area,
         utils::{is_valid_column_number, is_valid_row},
     },
@@ -1205,6 +1205,23 @@ impl<'a> UserModel<'a> {
         Ok(())
     }
 
+    /// Lets the defined names follow rows or columns put in or deleted, in the same step, as a cut
+    /// does (Alephgrid patch). They come after the lines in the list, so that undoing it gives
+    /// each name its own text back and nothing has to be worked out from the lines.
+    fn names_follow(&mut self, data: &DisplaceData, diff_list: &mut DiffList) {
+        let changed = self.model.displace_names(data);
+        diff_list.extend(changed.into_iter().map(|(name, scope, old, new)| {
+            Diff::UpdateDefinedName {
+                new_name: name.clone(),
+                new_scope: scope,
+                name,
+                scope,
+                old_formula: old,
+                new_formula: new,
+            }
+        }));
+    }
+
     /// Inserts `row_count` blank rows starting at `row` (both 0-based).
     ///
     /// Parameters
@@ -1228,6 +1245,8 @@ impl<'a> UserModel<'a> {
             row,
             count: row_count,
         });
+        let data = self.model.rows_displaced(sheet, row, row_count);
+        self.names_follow(&data, &mut diff_list);
         self.push_diff_list(diff_list);
         self.evaluate_if_not_paused();
         Ok(())
@@ -1260,6 +1279,12 @@ impl<'a> UserModel<'a> {
             column,
             count: column_count,
         });
+        let data = DisplaceData::Column {
+            sheet,
+            column,
+            delta: column_count,
+        };
+        self.names_follow(&data, &mut diff_list);
         self.push_diff_list(diff_list);
         self.evaluate_if_not_paused();
         Ok(())
@@ -1327,6 +1352,8 @@ impl<'a> UserModel<'a> {
             count: row_count,
             old_data,
         });
+        let data = self.model.rows_displaced(sheet, row, -row_count);
+        self.names_follow(&data, &mut diff_list);
         self.push_diff_list(diff_list);
         self.evaluate_if_not_paused();
         Ok(())
@@ -1407,6 +1434,12 @@ impl<'a> UserModel<'a> {
             count: column_count,
             old_data,
         });
+        let data = DisplaceData::Column {
+            sheet,
+            column,
+            delta: -column_count,
+        };
+        self.names_follow(&data, &mut diff_list);
         self.push_diff_list(diff_list);
         self.evaluate_if_not_paused();
         Ok(())

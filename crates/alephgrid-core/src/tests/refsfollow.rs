@@ -705,16 +705,15 @@ fn reads_the_same_records(cell: &str, says: fn(&Said) -> Says, right: fn(&str) -
     none(&wrong);
 }
 
-/// It does so today. It has to move with the Table, and not with the ordinary rows beside it.
+/// It has to move with the Table, and not with the ordinary rows beside it.
 #[test]
 fn a_name_for_records_of_a_table_stays_with_them() {
     reads_the_same_records("Front!A1", |all| (all["the name records"].0.clone(), all["Front!A1"].1.clone()), |cells| format!("={cells}"));
 }
 
-/// A formula with the address moves today, as docs/TABLE_FORMULAS.md says under Limits: it then reads one record less
-/// and the next one more, without a mark.
+/// A formula with the address does the same. When it moved with the rows beside the Table, it read one record less and
+/// the next one more, without a mark.
 #[test]
-#[ignore = "not decided: today an address in a Table moves with the ordinary rows beside it"]
 fn a_formula_that_reads_records_by_address_stays_with_them() {
     reads_the_same_records("Front!B1", |all| all["Front!B1"].clone(), |cells| format!("=SUM({cells})"));
 }

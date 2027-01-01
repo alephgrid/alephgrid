@@ -141,9 +141,15 @@ impl Workbook {
         self.pivots_follow(lines)?;
         // Lists of allowed values are read from cells of any sheet.
         let ids = self.sheets().sheet_ids();
+        let mut tables = std::collections::HashMap::new();
+        for line in lines.iter().filter(|l| l.rows) {
+            let Some(index) = ids.iter().position(|id| *id == line.sheet) else { continue };
+            tables.insert(line.sheet, self.table_spans(index as u32)?.into_iter().map(|(_, first, end)| (first, end)).collect::<Vec<_>>());
+        }
         for id in ids {
             let Some(mut rules) = stored::<crate::SheetRules>(&self.conn, id)? else { continue };
-            if lines.iter().fold(false, |changed, l| changed | crate::sheetrules::lists_follow(&mut rules, l)) {
+            let beside = |l: &StepLines| tables.get(&l.sheet).map_or(&[][..], Vec::as_slice);
+            if lines.iter().fold(false, |changed, l| changed | crate::sheetrules::lists_follow(&mut rules, l, beside(l))) {
                 self.put_thing_of(id, &rules)?;
             }
         }
