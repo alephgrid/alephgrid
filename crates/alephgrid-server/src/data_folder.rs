@@ -71,7 +71,7 @@ fn manager(folder: &Path) -> Option<&'static str> {
     match (parent.as_str(), name.as_str()) {
         ("scoop", "apps") => Some("Scoop"),
         ("winget", "packages" | "links") => Some("winget"),
-        (_, "cellar") => Some("Homebrew"),
+        ("cellar", "alephgrid") => Some("Homebrew"),
         (_, "node_modules") => Some("npm"),
         (_, "site-packages") => Some("your Python package manager"),
         // Scoop and winget can be set to use any folder. winget still names one after the package, and Scoop
@@ -231,6 +231,7 @@ mod tests {
             "opt/homebrew/bin",
             "Cellars/alephgrid",
             "wine-cellar",
+            "Documents/Cellar/2026",
             "node_modules.old/alephgrid",
             "my-site-packages",
             "Alephgrid.AlephgridNotes",
