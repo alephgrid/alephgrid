@@ -1,6 +1,6 @@
-//! What 0.7.0 promises about hidden sheets that formulas over Tables need, until such sheets are
-//! calculated (#393): hiding does not damage a formula, showing never stops the program, and what a
-//! later version needs to repair a sheet 0.6.0 damaged stays in the file.
+//! 0.7.0 refused to hide sheets that formulas over Tables need, and to show those that 0.6.0 damaged. Now
+//! both are allowed (#393): hiding damages no formula and every number stays right, showing never stops the
+//! program, and what a repair needs stays in the file until the repair is made.
 use super::*;
 use crate::analysis::Aggregate;
 use crate::{CellArea, CellSpot, DataTable, PivotField, PivotShow, PivotSort, PivotSource, PivotSpec, PivotValue};
@@ -39,41 +39,78 @@ fn stored(wb: &Workbook) -> Vec<Vec<String>> {
     ["_rf_meta", "_rf_table_cells", "_rf_links", "_rf_sheets", "_rf_history"].iter().map(|t| rows_of(wb, t)).collect()
 }
 
-/// Hiding `Calc` is refused in words a person can act on, and leaves everything as it was.
+/// The texts of the formulas over Tables.
+fn formulas_of(wb: &Workbook) -> Vec<String> {
+    rows_of(wb, "(SELECT slot, formula FROM _rf_table_cells)")
+}
+
+/// What a cell shows, and whether it is marked as waiting.
+fn seen(wb: &Workbook, sheet: u32, row: u32, column: u32) -> (String, bool) {
+    let waits = wb.sheets().fetch(sheet, 0, 20, 10).unwrap().stale.contains(&(row, column));
+    (cell_text(wb, sheet, row, column).unwrap_or_default(), waits)
+}
+
+/// `Calc` is hidden, and `Report!A1`, which needs it, is right all the same: `right` says what it shows when
+/// the amounts add up to a number. That holds after a change of the Table, after opening the file, after
+/// undoing the hiding and doing it again, and once the sheet is shown. No formula is rewritten.
 #[track_caller]
-fn refused(mut t: TempWb) {
-    let before = stored(&t.wb);
-    let Err(e) = hide(&mut t.wb, CALC) else {
-        panic!("hidden, and the formulas are now {:?}", rows_of(&t.wb, "_rf_table_cells"));
+fn hidden_and_right(mut t: TempWb, right: fn(u32) -> u32) {
+    let formulas = formulas_of(&t.wb);
+    let all_of_calc = |wb: &Workbook| -> Vec<Vec<Option<String>>> { wb.sheets().fetch(CALC, 0, 30, 10).unwrap().rows.iter().map(|r| r.iter().map(|c| c.as_ref().map(|c| c.0.clone())).collect()).collect() };
+    let (cells, links) = (all_of_calc(&t.wb), rows_of(&t.wb, "_rf_links"));
+    let check = |wb: &Workbook, total: u32, hidden: bool, when: &str| {
+        // A pivot table writes `46,995`.
+        let (text, waits) = seen(wb, REPORT, 0, 0);
+        assert_eq!((text.replace(',', ""), waits), (right(total).to_string(), false), "{when}");
+        assert_eq!(wb.sheets().hidden_sheets(), if hidden { vec!["Calc"] } else { vec![] }, "{when}");
+        assert_eq!(formulas_of(wb), formulas, "{when}");
     };
-    let why = format!("{e:#}");
-    assert!(why.contains("Table") || why.contains("table"), "it does not say what is in the way: {why}");
-    assert!(why.contains("next version"), "it does not say when this will work: {why}");
-    assert!(!why.contains("internal error"), "{why}");
-    assert!(t.wb.sheets().hidden_sheets().is_empty());
-    assert!(stored(&t.wb) == before, "the refused request changed what is stored");
+    check(&t.wb, 46995, false, "before");
+    hide(&mut t.wb, CALC).unwrap_or_else(|e| panic!("hiding was refused: {e:#}"));
+    check(&t.wb, 46995, true, "hidden");
+    assert_eq!(rows_of(&t.wb, "_rf_links"), links, "the cells that formulas read are followed as before");
+    t.wb.undo_sheet_step(false).unwrap();
+    check(&t.wb, 46995, false, "the hiding undone");
+    t.wb.undo_sheet_step(true).unwrap();
+    check(&t.wb, 46995, true, "and done again");
+    let view = t.wb.shared.table_view("sales").id;
+    t.wb.edit(view, &[edit(0, "amount", "500")]).unwrap();
+    let (text, waits) = seen(&t.wb, REPORT, 0, 0);
+    assert!(waits || text.replace(',', "") == right(47495).to_string(), "right after the change it shows {text} without a mark");
+    work_out(&mut t.wb);
+    check(&t.wb, 47495, true, "after a change of the Table");
     t.reopen();
-    assert!(t.wb.sheets().hidden_sheets().is_empty());
+    work_out(&mut t.wb);
+    check(&t.wb, 47495, true, "opened again");
+    first_amount(&mut t.wb, "600");
+    check(&t.wb, 47595, true, "changed once more");
+    t.wb.with_sheets(|s| s.unhide_sheet("Calc")).unwrap();
+    work_out(&mut t.wb);
+    check(&t.wb, 47595, false, "shown");
+    // With the first amount as it was, all of the sheet is as before it was hidden.
+    first_amount(&mut t.wb, "0");
+    assert_eq!(all_of_calc(&t.wb), cells);
 }
 
 #[test]
-fn a_sheet_with_a_formula_over_a_table_by_name_is_not_hidden() {
-    refused(book(&[(0, 0, "2"), (0, 1, "=SUM(sales[amount])*A1")], &[(0, 0, "=Calc!B1")]));
+fn a_sheet_with_a_formula_over_a_table_by_name_is_hidden_and_followed() {
+    hidden_and_right(book(&[(0, 0, "2"), (0, 1, "=SUM(sales[amount])*A1")], &[(0, 0, "=Calc!B1")]), |total| total * 2);
 }
 
 #[test]
-fn a_sheet_with_a_formula_over_a_table_by_address_is_not_hidden() {
-    refused(book(&[(0, 0, "2"), (0, 1, "=SUM(sales!B2:B1001)*A1")], &[(0, 0, "=Calc!B1")]));
+fn a_sheet_with_a_formula_over_a_table_by_address_is_hidden_and_followed() {
+    hidden_and_right(book(&[(0, 0, "2"), (0, 1, "=SUM(sales!B2:B1001)*A1")], &[(0, 0, "=Calc!B1")]), |total| total * 2);
 }
 
 /// The formula stands on `Report`, and reads a cell of `Calc` that holds only a number.
 #[test]
-fn a_sheet_that_a_formula_over_a_table_reads_is_not_hidden() {
-    refused(book(&[(0, 0, "2")], &[(0, 0, "=SUM(sales[amount])*Calc!A1")]));
+fn a_sheet_that_a_formula_over_a_table_reads_is_hidden_and_followed() {
+    hidden_and_right(book(&[(0, 0, "2")], &[(0, 0, "=SUM(sales[amount])*Calc!A1")]), |total| total * 2);
 }
 
 #[test]
-fn a_sheet_with_a_pivot_of_a_table_is_not_hidden() {
+fn a_sheet_with_a_pivot_of_a_table_is_hidden_and_followed() {
+    // The last row of the pivot holds the total: a header and 20 regions come before it.
     let mut t = book(&[(0, 0, "2")], &[]);
     let spec = PivotSpec {
         source: PivotSource::Table { table: "sales".into() },
@@ -87,16 +124,18 @@ fn a_sheet_with_a_pivot_of_a_table_is_not_hidden() {
         slicers: true,
     };
     t.wb.create_pivot(Some(CALC), (0, 3), spec).unwrap();
-    refused(t);
+    t.wb.set_sheet_cells(REPORT, &[sheet_input(0, 0, "=Calc!E22*1")]).unwrap();
+    hidden_and_right(t, |total| total);
 }
 
 /// The data table's own formula is an ordinary one; the total it reads is on `Report`.
 #[test]
-fn a_sheet_with_a_data_table_over_a_total_of_a_table_is_not_hidden() {
-    let mut t = book(&[(0, 3, "2"), (1, 4, "=D1+Report!B1"), (2, 3, "10")], &[(0, 1, "=SUM(sales[amount])")]);
+fn a_sheet_with_a_data_table_over_a_total_of_a_table_is_hidden_and_followed() {
+    let mut t = book(&[(0, 3, "2"), (1, 4, "=D1+Report!B1"), (2, 3, "10")], &[(0, 1, "=SUM(sales[amount])"), (0, 0, "=Calc!E3")]);
     let area = CellArea { row: 1, column: 3, rows: 2, columns: 2 };
     t.wb.set_data_table(CALC, DataTable::new(area, None, Some(CellSpot { row: 0, column: 3 }))).unwrap();
-    refused(t);
+    // The 10 beside the result takes the place of the 2.
+    hidden_and_right(t, |total| total + 10);
 }
 
 #[test]
@@ -180,15 +219,16 @@ fn a_file_with_a_shown_sheet_over_a_table_follows_the_table() {
     assert_eq!(cell_text(&wb, report, 0, 0).as_deref(), Some("94990"), "{notes:?} {:?}", rows_of(&wb, "_rf_table_cells"));
 }
 
-/// The file is taken in. Its total then follows the Table (the sheet may come in shown for that), or a
-/// note names the sheet.
+/// The file is taken in, and its total follows the Table although the sheet is hidden. So no note says that
+/// it does not.
 #[test]
-fn a_file_with_a_hidden_sheet_over_a_table_comes_in_and_a_frozen_total_is_told() {
+fn a_file_with_a_hidden_sheet_over_a_table_comes_in_and_follows_the_table() {
     let (mut wb, notes) = brought_in(true);
+    assert_eq!(wb.sheets().hidden_sheets(), ["Calc"]);
     let report = at(&wb, "Report").unwrap();
     first_amount(&mut wb, "500");
-    let total = cell_text(&wb, report, 0, 0).unwrap_or_default();
-    assert!(total == "94990" || notes.iter().any(|n| n.contains("Calc") && n.contains("hidden")), "the total is {total}, not 94990, and the notes are {notes:?}");
+    assert_eq!(cell_text(&wb, report, 0, 0).as_deref(), Some("94990"), "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("Calc") && n.contains("hidden")), "{notes:?}");
 }
 
 #[test]
@@ -257,6 +297,20 @@ fn change_table(wb: &mut Workbook, case: &str) -> anyhow::Result<()> {
     wb.edit(view, &[edit(0, column, "7")]).map(|_| ())
 }
 
+/// The cell of `Report` that needs the hidden sheet, what is right there, and what is right once the Table
+/// was changed as `change_table` does. B and C lost a cell for good, and D is a circle: an error says so.
+fn right_in(case: &str) -> ((u32, u32), &'static str, &'static str) {
+    match case {
+        "A" => ((6, 5), "13250", "12747"),
+        "B2" => ((1, 1), "25500", "25494"),
+        "E2" => ((0, 0), "26500", "25494"),
+        "B" => ((1, 1), "#REF!", "#REF!"),
+        "C" => ((3, 1), "#REF!", "#REF!"),
+        "D" => ((0, 1), "#CIRC!", "#CIRC!"),
+        _ => panic!("no case {case}"),
+    }
+}
+
 /// Work out what waits, as the server's task does; what cannot be worked out stays.
 fn work_out(wb: &mut Workbook) {
     for _ in 0..10 {
@@ -293,81 +347,112 @@ fn evidence(wb: &Workbook) -> Evidence {
     }
 }
 
-/// The most important test here. Showing the sheet may work or be refused, but after it, after a change
-/// of the Table, after Calculate now and after opening again, all that a repair reads is still there.
+/// The most important test here. As long as the check at opening fails, all that a repair reads is still
+/// there after showing the sheet, a change of the Table, Calculate now and opening again, and no number
+/// that can be wrong is without a mark. The first opening that can make the repair then makes it.
 #[test]
 fn what_a_repair_needs_survives_showing_editing_calculating_and_opening() {
     each(&DAMAGED, |case| {
+        crate::faults::reset();
         let mut t = written_by_060(case);
         let before = evidence(&t.wb);
         let (links, history) = (rows_of(&t.wb, "_rf_links"), rows_of(&t.wb, "_rf_history"));
         if case == "B2" {
             assert_eq!(before.held, [(1, "=12750*Calc!A1".to_string())], "the fixture");
         }
-        let kept = |wb: &Workbook, after: &str| {
+        let ((row, column), opened, changed) = right_in(case);
+        let kept = |wb: &Workbook, right: &str, after: &str| {
             assert_eq!(evidence(wb), before, "after {after}");
             let (now, past) = (rows_of(wb, "_rf_links"), rows_of(wb, "_rf_history"));
             let lost: Vec<_> = links.iter().filter(|l| !now.contains(l)).chain(history.iter().filter(|h| !past.contains(h))).collect();
             assert!(lost.is_empty(), "after {after}, lost {lost:?}");
+            let (text, waits) = seen(wb, OLD_REPORT, row, column);
+            assert!(waits || text == right || text.starts_with('#'), "after {after} it shows {text} without a mark");
         };
+        crate::faults::fail_times("mend", 1000);
         t.reopen();
-        kept(&t.wb, "opening it");
-        // One that stops the program is the next test's; the file must be whole then, too.
-        if catch_unwind(AssertUnwindSafe(|| t.wb.with_sheets(|s| s.unhide_sheet("Calc")).is_ok())).is_err() {
-            t.reopen();
-        }
-        kept(&t.wb, "showing the sheet");
+        kept(&t.wb, opened, "opening it");
+        t.wb.with_sheets(|s| s.unhide_sheet("Calc")).unwrap();
+        kept(&t.wb, opened, "showing the sheet");
         change_table(&mut t.wb, case).unwrap();
         work_out(&mut t.wb);
-        kept(&t.wb, "a change of the Table");
+        kept(&t.wb, changed, "a change of the Table");
         let _ = t.wb.calculate(None);
         work_out(&mut t.wb);
-        kept(&t.wb, "Calculate now");
+        kept(&t.wb, changed, "Calculate now");
         t.reopen();
         work_out(&mut t.wb);
-        kept(&t.wb, "opening it again");
+        kept(&t.wb, changed, "opening it again");
+        crate::faults::reset();
+        t.reopen();
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, row, column), (changed.into(), false), "repaired");
     });
 }
 
-/// Shown with an error to see where a formula lost a cell, or refused in plain words.
+/// The same steps when nothing fails: the repair is made at opening, and the number is right after each.
+#[test]
+fn a_repaired_sheet_stays_right_after_showing_editing_calculating_and_opening() {
+    each(&DAMAGED, |case| {
+        let mut t = written_by_060(case);
+        let history = rows_of(&t.wb, "_rf_history");
+        let ((row, column), opened, changed) = right_in(case);
+        let check = |wb: &mut Workbook, right: &str, after: &str| {
+            let (text, waits) = seen(wb, OLD_REPORT, row, column);
+            assert!(waits || text == right, "after {after} it shows {text} without a mark");
+            work_out(wb);
+            assert_eq!(seen(wb, OLD_REPORT, row, column), (right.into(), false), "after {after}");
+            let past = rows_of(wb, "_rf_history");
+            assert!(history.iter().all(|h| past.contains(h)), "after {after} the history is not whole");
+        };
+        t.reopen();
+        check(&mut t.wb, opened, "opening it");
+        t.wb.with_sheets(|s| s.unhide_sheet("Calc")).unwrap();
+        check(&mut t.wb, opened, "showing the sheet");
+        change_table(&mut t.wb, case).unwrap();
+        check(&mut t.wb, changed, "a change of the Table");
+        t.wb.calculate(None).unwrap();
+        check(&mut t.wb, changed, "Calculate now");
+        t.reopen();
+        check(&mut t.wb, changed, "opening it again");
+    });
+}
+
+/// Shown, with an error to see where a formula lost a cell.
 #[test]
 fn showing_a_damaged_sheet_never_stops_the_program() {
     each(&DAMAGED, |case| {
         let mut t = from_060(case);
         let out = catch_unwind(AssertUnwindSafe(|| t.wb.with_sheets(|s| s.unhide_sheet("Calc")).map(|_| ())));
-        match out.unwrap_or_else(|_| panic!("the program stopped")) {
-            Err(e) => {
-                let why = format!("{e:#}");
-                assert!(why.contains("Calc") && !why.contains("internal error"), "not plain: {why}");
-                assert_eq!(t.wb.sheets().hidden_sheets(), ["Calc"], "refused, so still hidden");
-            }
-            Ok(()) => {
-                let lost = rows_of(&t.wb, "_rf_table_cells").iter().any(|c| c.contains("#REF!"));
-                let block = t.wb.sheets().fetch(OLD_CALC, 0, 20, 10).unwrap();
-                let texts: Vec<String> = block.rows.iter().flatten().flatten().map(|c| c.0.clone()).collect();
-                assert!(!lost || texts.iter().any(|t| t.starts_with('#')), "a formula lost a cell, and nothing shows it: {texts:?}");
-            }
-        }
+        out.unwrap_or_else(|_| panic!("the program stopped")).unwrap_or_else(|e| panic!("refused: {e:#}"));
+        assert!(t.wb.sheets().hidden_sheets().is_empty());
+        work_out(&mut t.wb);
+        let lost = rows_of(&t.wb, "_rf_table_cells").iter().any(|c| c.contains("#REF!"));
+        assert_eq!(lost, ["B", "C"].contains(&case), "only what the file does not say is lost");
+        let block = t.wb.sheets().fetch(OLD_CALC, 0, 20, 10).unwrap();
+        let texts: Vec<String> = block.rows.iter().flatten().flatten().map(|c| c.0.clone()).collect();
+        assert!(!lost || texts.iter().any(|t| t.starts_with('#')), "a formula lost a cell, and nothing shows it: {texts:?}");
+        let ((row, column), right, _) = right_in(case);
+        assert_eq!(seen(&t.wb, OLD_REPORT, row, column), (right.into(), false));
     });
 }
 
-/// Undoing the showing would hide the sheet again, and its total would stop following the Table. It is
-/// refused like hiding, and changes nothing. A sheet that could not be shown has nothing to undo.
+/// Undoing the showing hides the sheet again. Its total goes on following the Table.
 #[test]
-fn undoing_the_showing_of_a_sheet_over_a_table_is_refused() {
-    each(&["A", "B2", "C"], |case| {
+fn undoing_the_showing_of_a_sheet_over_a_table_hides_it_and_its_total_follows() {
+    each(&["A", "B2", "C", "B", "E2", "D"], |case| {
         let mut t = from_060(case);
-        let shown = catch_unwind(AssertUnwindSafe(|| t.wb.with_sheets(|s| s.unhide_sheet("Calc")).is_ok()));
-        if !matches!(shown, Ok(true)) {
-            assert_ne!(case, "A", "nothing is wrong with this one, so it is shown");
-            return;
-        }
-        let before = stored(&t.wb);
-        let Err(e) = t.wb.undo_sheet_step(false) else { panic!("hidden again: {:?}", t.wb.sheets().hidden_sheets()) };
-        let why = format!("{e:#}");
-        assert!(why.contains("next version") && !why.contains("internal error"), "not plain: {why}");
-        assert!(t.wb.sheets().hidden_sheets().is_empty(), "refused, so still shown");
-        assert!(stored(&t.wb) == before, "the refused request changed what is stored");
+        t.wb.with_sheets(|s| s.unhide_sheet("Calc")).unwrap();
+        let formulas = formulas_of(&t.wb);
+        t.wb.undo_sheet_step(false).unwrap_or_else(|e| panic!("refused: {e:#}"));
+        assert_eq!(t.wb.sheets().hidden_sheets(), ["Calc"]);
+        assert_eq!(formulas_of(&t.wb), formulas);
+        let ((row, column), opened, changed) = right_in(case);
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, row, column), (opened.into(), false), "hidden again");
+        change_table(&mut t.wb, case).unwrap();
+        work_out(&mut t.wb);
+        assert_eq!(seen(&t.wb, OLD_REPORT, row, column), (changed.into(), false), "after a change of the Table");
     });
 }
 
@@ -399,58 +484,151 @@ fn a_healthy_workbook_with_a_hidden_sheet_is_left_alone() {
 }
 
 /// Another formula that reads the address says nothing of the cell that the hidden formula read: in C the
-/// text says `Report!B1`, and that cell is `B2` by now.
+/// text says `Report!B1`, and that cell is `B2` by now. The hidden formula shows an error, also once its
+/// sheet is shown, and the new one has its own number.
 #[test]
-fn a_formula_elsewhere_that_reads_the_same_address_does_not_let_a_damaged_sheet_be_shown() {
-    let mut t = from_060("C");
-    t.wb.set_sheet_cells(OLD_REPORT, &[sheet_input(12, 0, "=COUNTIFS(sales[region],B1)")]).unwrap();
-    work_out(&mut t.wb);
-    assert!(rows_of(&t.wb, "_rf_links").iter().any(|l| l.contains("Report")), "the new formula follows B1");
-    let (before, kept) = (stored(&t.wb), evidence(&t.wb));
-    let shown = t.wb.with_sheets(|s| s.unhide_sheet("Calc")).map_err(|e| format!("{e:#}"));
-    assert!(shown.is_err(), "shown, and the formulas are now {:?}", rows_of(&t.wb, "_rf_table_cells"));
-    let why = shown.unwrap_err();
-    assert!(why.contains("Calc") && why.contains("may have damaged") && why.contains("next version"), "{why}");
-    assert_eq!(evidence(&t.wb), kept);
-    assert!(stored(&t.wb) == before, "the refused request changed what is stored");
-    t.reopen();
-    assert_eq!(t.wb.sheets().hidden_sheets(), ["Calc"]);
-    assert_eq!(evidence(&t.wb), kept);
+fn a_formula_elsewhere_that_reads_the_same_address_does_not_vouch_for_a_damaged_one() {
+    crate::faults::reset();
+    for fails in [false, true] {
+        let mut t = written_by_060("C");
+        if fails {
+            // The formula is typed before the check could be made.
+            crate::faults::fail_times("mend", 1000);
+        }
+        t.reopen();
+        t.wb.set_sheet_cells(OLD_REPORT, &[sheet_input(12, 0, "=COUNTIFS(sales[region],B1)")]).unwrap();
+        work_out(&mut t.wb);
+        assert!(rows_of(&t.wb, "_rf_links").iter().any(|l| l.contains("Report")), "the new formula follows B1");
+        crate::faults::reset();
+        t.reopen();
+        work_out(&mut t.wb);
+        // B1 is a blank cell, and no region is blank.
+        let both = |wb: &Workbook| [seen(wb, OLD_REPORT, 3, 1), seen(wb, OLD_REPORT, 12, 0)];
+        let right = [("#REF!".to_string(), false), ("0".to_string(), false)];
+        assert_eq!(both(&t.wb), right, "hidden, the check failed first {fails}");
+        t.wb.with_sheets(|s| s.unhide_sheet("Calc")).unwrap();
+        work_out(&mut t.wb);
+        assert_eq!(both(&t.wb), right, "shown, the check failed first {fails}");
+        t.reopen();
+        work_out(&mut t.wb);
+        assert_eq!(both(&t.wb), right, "opened again, the check failed first {fails}");
+    }
 }
 
 /// A lost reference counts whatever the names in the formula are: `#` in the name of a column is written
-/// `'#`, and `"` stands there as it is.
+/// `'#`, and `"` stands there as it is. The column gets its name while the sheet is still damaged.
 #[test]
 fn a_lost_reference_is_found_beside_any_column_name() {
     each(&["B2 Amount #1", "B2 Size 5\"", "B Amount #1", "B Size 5\""], |case| {
+        crate::faults::reset();
         let (file, name) = case.split_once(' ').unwrap();
-        let mut t = from_060(file);
+        let mut t = written_by_060(file);
+        crate::faults::fail_times("mend", 1000);
+        t.reopen();
         t.wb.rename_column("sales", if file == "B" { "region" } else { "amount" }, name).unwrap();
-        let (before, kept) = (stored(&t.wb), evidence(&t.wb));
-        let formula = &kept.formulas[0];
-        assert!(formula.contains(&format!("sales[{}]", name.replace('#', "'#"))) && formula.contains("#REF!"), "{formula}");
-        let shown = t.wb.with_sheets(|s| s.unhide_sheet("Calc")).map_err(|e| format!("{e:#}"));
-        assert!(shown.is_err(), "shown, and the formulas are now {:?}", rows_of(&t.wb, "_rf_table_cells"));
-        let why = shown.unwrap_err();
-        assert!(why.contains("\"Calc\" cannot be shown in this version") && why.contains("may have damaged"), "{why}");
-        assert_eq!(evidence(&t.wb), kept);
-        assert!(stored(&t.wb) == before, "the refused request changed what is stored");
+        let column = format!("sales[{}]", name.replace('#', "'#"));
+        let formula = &evidence(&t.wb).formulas[0];
+        assert!(formula.contains(&column) && formula.contains("#REF!"), "{formula}");
+        crate::faults::reset();
+        t.reopen();
+        work_out(&mut t.wb);
+        let formula = &evidence(&t.wb).formulas[0];
+        assert!(formula.contains(&column) && formula.contains("#REF!") == (file == "B"), "{formula}");
+        t.wb.with_sheets(|s| s.unhide_sheet("Calc")).unwrap();
+        work_out(&mut t.wb);
+        let ((row, column), right, _) = right_in(file);
+        assert_eq!(seen(&t.wb, OLD_REPORT, row, column), (right.into(), false));
     });
 }
 
-/// 0.6.0 hid the sheet and kept the undo step. Undoing it would show the damaged sheet.
+/// 0.6.0 hid the sheet and kept the undo step. Undoing it shows the sheet, and what was lost is an error.
 #[test]
-fn undoing_the_hiding_of_a_damaged_sheet_is_refused_as_an_undo() {
+fn undoing_the_hiding_of_a_damaged_sheet_shows_it_with_its_error() {
     let mut t = written_by_060("C");
     // The hiding is the newest step then.
     t.wb.conn.execute("DELETE FROM _rf_steps WHERE step > 7", []).unwrap();
     t.reopen();
-    let (before, kept) = (stored(&t.wb), evidence(&t.wb));
-    let why = format!("{:#}", t.wb.acting_as("local", |wb| wb.undo_sheet_step(false)).unwrap_err());
-    for part in ["this step cannot be undone in this version because it would show the sheet \"Calc\"", "may have damaged", "The steps before it cannot be undone either"] {
-        assert!(why.contains(part), "{part:?} is not in: {why}");
-    }
+    t.wb.acting_as("local", |wb| wb.undo_sheet_step(false)).unwrap();
+    assert!(t.wb.sheets().hidden_sheets().is_empty());
+    let (text, waits) = seen(&t.wb, OLD_REPORT, 3, 1);
+    assert!(waits || text == "#REF!", "it shows {text} without a mark");
+    work_out(&mut t.wb);
+    assert_eq!(seen(&t.wb, OLD_REPORT, 3, 1), ("#REF!".into(), false));
+}
+
+// ---- What the refusals of 0.7.0 looked at ----
+
+/// `sales` is a Table with ten records that add up to 55; `Calc!A1` holds 2, and `Calc!B1` twice that.
+fn ten() -> TempWb {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("sales", "SELECT i AS amount FROM range(1, 11) t(i)").unwrap();
+    t.wb.with_sheets(|s| s.create("Report").and_then(|_| s.create("Calc"))).unwrap();
+    t.wb.set_sheet_cells(CALC, &[sheet_input(0, 0, "2"), sheet_input(0, 1, "=A1*2")]).unwrap();
+    t
+}
+
+#[test]
+fn a_sheet_that_a_column_of_a_table_reads_is_hidden_and_followed() {
+    let mut t = ten();
+    t.wb.set_sheet_cells(REPORT, &[sheet_input(0, 2, "2")]).unwrap();
+    t.wb.set_sheet_cells(CALC, &[sheet_input(0, 0, "=Report!C1")]).unwrap();
+    t.wb.add_formula_column_as("sales", "twice", "=[@amount]*Calc!A1", crate::FormulaLanguage::Sheet).unwrap();
+    t.wb.set_sheet_cells(REPORT, &[sheet_input(0, 0, "=SUM(sales[twice])")]).unwrap();
+    hide(&mut t.wb, CALC).unwrap();
+    assert_eq!(seen(&t.wb, REPORT, 0, 0), ("110".into(), false));
+    t.wb.set_sheet_cells(REPORT, &[sheet_input(0, 2, "3")]).unwrap();
+    work_out(&mut t.wb);
+    assert_eq!(seen(&t.wb, REPORT, 0, 0), ("165".into(), false), "through the hidden cell");
+    hide(&mut t.wb, REPORT).unwrap();
+}
+
+#[test]
+fn a_sheet_with_a_range_that_a_formula_over_a_table_reads_is_hidden_and_followed() {
+    let mut t = ten();
+    t.wb.set_sheet_cells(REPORT, &[sheet_input(0, 0, "=SUM(sales[amount])+SUM(Calc!A1:B1)")]).unwrap();
+    hide(&mut t.wb, CALC).unwrap();
+    assert_eq!(seen(&t.wb, REPORT, 0, 0), ("61".into(), false));
+    first_amount(&mut t.wb, "7");
+    assert_eq!(seen(&t.wb, REPORT, 0, 0), ("67".into(), false));
+}
+
+#[test]
+fn a_sheet_with_a_data_table_of_its_own_cells_is_hidden() {
+    let mut t = ten();
+    t.wb.set_sheet_cells(REPORT, &[sheet_input(0, 0, "=SUM(sales[amount])")]).unwrap();
+    t.wb.set_sheet_cells(CALC, &[sheet_input(2, 1, "=A1*3"), sheet_input(3, 0, "10")]).unwrap();
+    let area = CellArea { row: 2, column: 0, rows: 2, columns: 2 };
+    t.wb.set_data_table(CALC, DataTable::new(area, None, Some(CellSpot { row: 0, column: 0 }))).unwrap();
+    hide(&mut t.wb, CALC).unwrap();
+    t.wb.with_sheets(|s| s.unhide_sheet("Calc")).unwrap();
+    assert_eq!(cell_text(&t.wb, CALC, 3, 1).as_deref(), Some("30"));
+}
+
+/// The same data table, read from a sheet that is shown: it goes on being worked out while it is hidden.
+#[test]
+fn a_data_table_of_a_hidden_sheet_follows_the_cells_it_reads() {
+    let mut t = ten();
+    t.wb.set_sheet_cells(REPORT, &[sheet_input(0, 2, "1"), sheet_input(0, 0, "=Calc!B4")]).unwrap();
+    t.wb.set_sheet_cells(CALC, &[sheet_input(2, 1, "=A1*3+Report!C1"), sheet_input(3, 0, "10")]).unwrap();
+    let area = CellArea { row: 2, column: 0, rows: 2, columns: 2 };
+    t.wb.set_data_table(CALC, DataTable::new(area, None, Some(CellSpot { row: 0, column: 0 }))).unwrap();
+    hide(&mut t.wb, CALC).unwrap();
+    assert_eq!(seen(&t.wb, REPORT, 0, 0), ("31".into(), false));
+    t.wb.set_sheet_cells(REPORT, &[sheet_input(0, 2, "2")]).unwrap();
+    work_out(&mut t.wb);
+    assert_eq!(seen(&t.wb, REPORT, 0, 0), ("32".into(), false));
+}
+
+/// Somebody else typed the formula, so the redo is still there. It hides the sheet, and the formula follows.
+#[test]
+fn a_redo_that_hides_a_sheet_a_formula_needs_is_allowed() {
+    let mut t = ten();
+    let set = |wb: &mut Workbook, sheet, cell| wb.set_sheet_cells(sheet, &[cell]).unwrap();
+    t.wb.acting_as("ann", |wb| wb.with_sheets(|s| s.hide_sheet(CALC))).unwrap();
+    t.wb.acting_as("ann", |wb| wb.undo_sheet_step(false)).unwrap();
+    t.wb.acting_as("bob", |wb| { set(wb, REPORT, sheet_input(0, 0, "=SUM(sales[amount])*Calc!A1")); Ok(()) }).unwrap();
+    t.wb.acting_as("ann", |wb| wb.undo_sheet_step(true)).unwrap();
     assert_eq!(t.wb.sheets().hidden_sheets(), ["Calc"]);
-    assert_eq!(evidence(&t.wb), kept);
-    assert!(stored(&t.wb) == before, "the refused request changed what is stored");
+    first_amount(&mut t.wb, "7");
+    assert_eq!(seen(&t.wb, REPORT, 0, 0), ("122".into(), false));
 }

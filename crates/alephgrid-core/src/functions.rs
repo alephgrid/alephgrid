@@ -1342,7 +1342,7 @@ pub(crate) fn test_definition(source_conn: &Connection, definition: &FunctionDef
 /// An empty in-memory database that reaches no file and no network, with little memory: where
 /// SQL functions run for tests and for sheet cells.
 fn scratch_database() -> Result<Connection> {
-    let conn = Connection::open_in_memory()?;
+    let conn = Connection::open_in_memory_with_flags(crate::storage::no_extensions()?)?;
     conn.execute_batch("SET enable_external_access=false; SET memory_limit='64MB'; SET threads=1; SET max_temp_directory_size='0B'; SET lock_configuration=true;")?;
     Ok(conn)
 }
@@ -1472,6 +1472,58 @@ impl Drop for TestDeadline {
         self.finished.take();
         if let Some(t) = self.timer.take() {
             let _ = t.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Closing the engine to files and URLs does not stop it from asking for its own extensions.
+    #[test]
+    fn the_database_for_sql_functions_looks_for_no_extensions() {
+        let conn = scratch_database().unwrap();
+        let (load, install): (String, String) = conn
+            .query_row("SELECT current_setting('autoload_known_extensions')::VARCHAR, current_setting('autoinstall_known_extensions')::VARCHAR", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((load.as_str(), install.as_str()), ("false", "false"));
+    }
+
+    /// Neither is built in. Before, the error named the folder of the server where an extension would be.
+    #[test]
+    fn a_sql_function_that_needs_an_extension_fails_at_once() {
+        for (source, missing) in [("CAST(value AS VARCHAR) COLLATE de", "collation with name \"de\""), ("CAST(value AS INET)", "type with name \"inet\"")] {
+            let definition = FunctionDefinition {
+                name: "NEEDS_MORE".into(),
+                kind: FunctionKind::Sql,
+                arguments: vec!["value".into()],
+                argument_types: vec![],
+                source: source.into(),
+                documentation: String::new(),
+                tests: vec![FunctionTest { arguments: vec!["1.2.3.4".into()], expected: "1.2.3.4".into() }],
+                dependencies: Default::default(),
+                returns: None,
+                volatile: false,
+            };
+            let started = std::time::Instant::now();
+            let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+            let clear = |why: String| {
+                assert!(why.to_lowercase().contains(missing) && why.contains("is not in the catalog"), "{source}: {why}");
+                assert!(!why.contains(".duckdb") && (home.is_empty() || !why.contains(&home)), "{source} shows a folder of the server: {why}");
+            };
+            let wb = crate::Workbook::open_in_memory().unwrap();
+            clear(format!("{:#}", test_definition(&wb.conn, &definition, &Default::default()).unwrap_err()));
+
+            let version = FunctionVersion { version: 1, definition, adapter: ADAPTER.into(), duckdb_version: String::new(), dependencies: Default::default(), runtime: None };
+            let item = WorkbookFunction { name: "NEEDS_MORE".into(), pinned: 1, versions: vec![version] };
+            let call = PendingCall { function: "NEEDS_MORE".into(), version: 1, key: String::new(), args: vec![WorkerValue::Text("1.2.3.4".into())] };
+            match run_sql_calls(&[item], "NEEDS_MORE", &[call], Default::default()) {
+                Ok(results) => clear(format!("{results:?}")),
+                Err(e) => clear(format!("{e:#}")),
+            }
+            // One wait for an answer from outside takes 30 seconds.
+            assert!(started.elapsed() < std::time::Duration::from_secs(20), "{source}: {:?}", started.elapsed());
         }
     }
 }

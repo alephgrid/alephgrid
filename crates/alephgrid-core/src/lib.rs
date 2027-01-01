@@ -18,7 +18,6 @@ pub mod comments;
 mod cellshift;
 mod cleanup;
 mod goalseek;
-mod hiddenguard;
 mod advancedfilter;
 mod consolidate;
 mod datatables;
@@ -89,6 +88,7 @@ pub use functions::{FunctionDefinition, FunctionDependent, FunctionKind, Functio
 pub mod import;
 pub mod limits;
 mod links;
+mod mend;
 pub mod model;
 mod queries;
 mod reads;

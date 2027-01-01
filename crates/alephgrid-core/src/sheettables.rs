@@ -396,7 +396,7 @@ pub(crate) fn tables_read_anew(db: &Db) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Every Table on a sheet; `sheets` are the visible sheets' stable ids and names.
+/// Every Table on a sheet; `sheets` are all sheets' stable ids and names: one that is hidden is still read.
 pub(crate) fn placed_tables(db: &Db, sheets: &[(u32, String)]) -> Result<Vec<PlacedTable>> {
     use std::hash::{Hash, Hasher};
     let mut out = Vec::new();

@@ -72,6 +72,12 @@ fn change(conn: &Connection, f: impl FnOnce(&mut Places, u64)) -> Result<()> {
     storage::meta_set(conn, KEY, &serde_json::to_string(&p)?)
 }
 
+/// When cells last moved on each sheet, by its id, and since when that is noted: 0 when it is not
+/// known.
+pub(crate) fn last_moved(conn: &Connection) -> Result<(u64, BTreeMap<u32, u64>)> {
+    Places::of(conn).map(|p| (p.all, p.moved))
+}
+
 /// These Tables, or columns of them, have other names than before this change, or their values
 /// were cells before it.
 pub(crate) fn renamed(conn: &Connection, tables: &[&str]) -> Result<()> {
@@ -130,6 +136,11 @@ pub(crate) fn lost_with(conn: &Connection, sheet: u32) -> Result<Vec<(Label, Mas
 /// A Table was deleted, and these labels with it.
 pub(crate) fn table_gone(conn: &Connection, labels: Vec<ColumnLabel>) -> Result<()> {
     change(conn, |p, now| p.columns.extend(labels.into_iter().map(|l| (now, l))))
+}
+
+/// The latest restore: its revision, and the one whose contents came back.
+pub(crate) fn last_restore(conn: &Connection) -> Result<Option<(u64, u64)>> {
+    Ok(Places::of(conn)?.restores.last().copied())
 }
 
 /// The revision whose contents the latest restore replaced.

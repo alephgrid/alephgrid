@@ -49,6 +49,32 @@ impl Sheets {
         sheets.into_iter().enumerate().find(|(_, p)| p.state == "visible" && p.name.to_lowercase() == wanted).map(|(i, p)| (i as u32, p.name))
     }
 
+    /// Index and name of every sheet that is calculated: all of them, but not those the engine keeps
+    /// for itself. A hidden sheet is not shown, and its formulas still count.
+    pub(crate) fn calculated_sheets(&self) -> Vec<(u32, String)> {
+        let sheets = self.model.as_ref().map(|m| m.get_worksheets_properties()).unwrap_or_default();
+        let own = |name: &str| name == LINK_SHEET || name.starts_with(SPILL_PREFIX);
+        sheets.into_iter().enumerate().filter(|(_, p)| p.state == "visible" || !own(&p.name)).map(|(i, p)| (i as u32, p.name)).collect()
+    }
+
+    /// [`Self::visible_sheet`] for a formula: it reads hidden sheets as well.
+    pub(crate) fn calculated_sheet(&self, name: &str) -> Option<(u32, String)> {
+        let wanted = name.to_lowercase();
+        self.calculated_sheets().into_iter().find(|(_, n)| n.to_lowercase() == wanted)
+    }
+
+    /// The stable id of the calculated sheet called `name`.
+    pub(crate) fn id_of_sheet(&self, name: &str) -> Option<u32> {
+        let (index, _) = self.calculated_sheet(name)?;
+        self.model.as_ref()?.get_model().workbook.worksheet(index).ok().map(|w| w.sheet_id)
+    }
+
+    /// What the sheet engine holds as the result of a slot: a value, or a formula in which the
+    /// ordinary cells have been followed.
+    pub(crate) fn slot_content(&self, slot: u32) -> String {
+        self.model.as_ref().zip(self.link_sheet()).and_then(|(m, sheet)| m.get_cell_content(sheet, slot as i32, RESULT_COLUMN).ok()).unwrap_or_default()
+    }
+
     pub fn anchor(&self, anchor: u32) -> Anchor {
         let (Some(m), Some(sheet)) = (self.model.as_ref(), self.link_sheet()) else { return Anchor::Missing };
         let content = m.get_cell_content(sheet, anchor as i32, 1).unwrap_or_default();
@@ -79,9 +105,9 @@ impl Sheets {
         out.map_err(|e| anyhow!(e))
     }
 
-    /// The computed value of a cell on a visible sheet; `None` when there is no such sheet.
+    /// The computed value of a cell, also on a hidden sheet; `None` when there is no such sheet.
     pub fn cell_value(&self, cell: &CellRef) -> Option<CellValue> {
-        let (index, _) = self.visible_sheet(&cell.sheet)?;
+        let (index, _) = self.calculated_sheet(&cell.sheet)?;
         self.value_at(index, cell.row, cell.column)
     }
 
@@ -197,6 +223,49 @@ pub(crate) fn mentions_link_sheet(formula: &str) -> bool {
 
 /// Cells visited at most while looking for what a sheet cell depends on.
 pub(crate) const MAX_PRECEDENT_CELLS: usize = 200_000;
+/// Different cells looked at in ranges for it, most of them plain values.
+const MAX_PASSED_CELLS: usize = 1_000_000;
+
+/// The first and the last of rows or columns.
+type Stretch = (i32, i32);
+
+/// The rows of each column of a sheet that ranges covered so far, as stretches (last row by first), or the
+/// other way round the columns of each row.
+#[derive(Default)]
+struct Covered(HashMap<(u32, i32), std::collections::BTreeMap<i32, i32>>);
+
+impl Covered {
+    /// Cover rows `from` to `to` of a column. Gives the stretches that were not covered before.
+    fn add(&mut self, sheet: u32, column: i32, from: i32, to: i32) -> Vec<Stretch> {
+        let rows = self.0.entry((sheet, column)).or_default();
+        let (mut first, mut last, mut next, mut new) = (from, to, from, Vec::new());
+        // Those that touch it become one with it, so each is gone through once.
+        let start = rows.range(..from).next_back().filter(|(_, end)| **end + 1 >= from).map_or(from, |(start, _)| *start);
+        let touched: Vec<(i32, i32)> = rows.range(start..=to.saturating_add(1)).map(|(a, b)| (*a, *b)).collect();
+        for (a, b) in touched {
+            rows.remove(&a);
+            if a > next {
+                new.push((next, (a - 1).min(to)));
+            }
+            next = next.max(b + 1);
+            (first, last) = (first.min(a), last.max(b));
+        }
+        if next <= to {
+            new.push((next, to));
+        }
+        rows.insert(first, last);
+        new
+    }
+}
+
+/// See [`Sheets::slots_feeding`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Feeding {
+    pub slots: BTreeSet<u32>,
+    pub refused: Option<String>,
+    /// Not all were visited.
+    pub partly: bool,
+}
 
 impl Sheets {
     /// Table-cell formulas by slot, shown in place of their slot references.
@@ -207,6 +276,21 @@ impl Sheets {
     /// Why table cells show `#CALC!`, by slot.
     pub(crate) fn set_refusals(&mut self, refusals: HashMap<u32, String>) {
         self.refusals = refusals;
+    }
+
+    pub(crate) fn has_data_tables(&self) -> bool {
+        !self.data_tables.is_empty()
+    }
+
+    /// The data tables as they are now. Returns whether they are others than before.
+    pub(crate) fn set_data_tables(&mut self, tables: Vec<super::trace::DataTableCells>) -> bool {
+        let other = self.data_tables != tables;
+        if other {
+            self.changes += 1;
+            self.data_tables = tables;
+            self.waiting_cells.take();
+        }
+        other
     }
 
     /// The table cells that wait for a new result, by slot.
@@ -270,20 +354,20 @@ impl Sheets {
         })
     }
 
-    /// Formulas on the visible sheets that point into a Table without being table cells:
+    /// Formulas on the sheets, hidden ones included, that point into a Table without being table cells:
     /// those a paste, a fill, a sheet operation or an import put there.
     pub(crate) fn stray_formulas(&self) -> Vec<(u32, CellRef, String)> {
         let Some(m) = self.model.as_ref().filter(|_| !self.table_areas.is_empty()) else { return Vec::new() };
         let mut out = Vec::new();
-        for info in self.list() {
-            let Ok(ws) = m.get_model().workbook.worksheet(info.index) else { continue };
+        for (index, name) in self.calculated_sheets() {
+            let Ok(ws) = m.get_model().workbook.worksheet(index) else { continue };
             for (row, column, cell) in ws.sheet_data.cells() {
                 if !matches!(*cell, Cell::CellFormula { .. } | Cell::ArrayFormula { .. }) {
                     continue;
                 }
-                let content = m.get_cell_content(info.index, row, column).unwrap_or_default();
-                if slot_of(&content).is_none() && self.reads_table_area(&info.name, &content) {
-                    out.push((info.index, CellRef { sheet: info.name.clone(), row: row as u32, column: column as u32 }, content));
+                let content = m.get_cell_content(index, row, column).unwrap_or_default();
+                if slot_of(&content).is_none() && self.reads_table_area(&name, &content) {
+                    out.push((index, CellRef { sheet: name.clone(), row: row as u32, column: column as u32 }, content));
                 }
             }
         }
@@ -344,15 +428,14 @@ impl Sheets {
         out
     }
 
-    /// Used rows of a visible sheet, by name.
+    /// Used rows of a sheet, by name.
     pub(crate) fn used_rows(&self, sheet: &str) -> u32 {
-        let wanted = sheet.to_lowercase();
-        self.list().into_iter().find(|s| s.name.to_lowercase() == wanted).map_or(0, |s| s.rows)
+        self.model.as_ref().zip(self.calculated_sheet(sheet)).map_or(0, |(m, (index, _))| super::used_size(m, index).0)
     }
 
     /// Append the values of columns `first..=last` of a sheet to `rows`, from row `row` down.
     pub(crate) fn append_values(&self, sheet: &str, row: u32, first: u32, last: u32, rows: &mut [Vec<CellValue>]) {
-        let index = self.visible_sheet(sheet).map(|(i, _)| i);
+        let index = self.calculated_sheet(sheet).map(|(i, _)| i);
         for (i, out) in rows.iter_mut().enumerate() {
             for column in first..=last {
                 out.push(index.and_then(|s| self.value_at(s, row + i as u32, column)).unwrap_or(CellValue::Blank));
@@ -425,19 +508,19 @@ impl Sheets {
         Ok(out)
     }
 
-    /// Every table cell on the visible sheets, in sheet, row, column order.
+    /// Every table cell on the sheets, hidden ones included, in sheet, row, column order.
     pub fn slot_cells(&self) -> Vec<SlotCell> {
         let Some(m) = self.model.as_ref() else { return Vec::new() };
         let mut out = Vec::new();
-        for info in self.list() {
-            let Ok(ws) = m.get_model().workbook.worksheet(info.index) else { continue };
+        for (index, name) in self.calculated_sheets() {
+            let Ok(ws) = m.get_model().workbook.worksheet(index) else { continue };
             for (row, column, cell) in ws.sheet_data.cells() {
                 if !matches!(*cell, Cell::CellFormula { .. } | Cell::ArrayFormula { .. }) {
                     continue;
                 }
-                let content = m.get_cell_content(info.index, row, column).unwrap_or_default();
+                let content = m.get_cell_content(index, row, column).unwrap_or_default();
                 if let Some(slot) = slot_of(&content) {
-                    out.push(SlotCell { cell: CellRef { sheet: info.name.clone(), row: row as u32, column: column as u32 }, slot });
+                    out.push(SlotCell { cell: CellRef { sheet: name.clone(), row: row as u32, column: column as u32 }, slot });
                 }
             }
         }
@@ -514,29 +597,25 @@ impl Sheets {
 
     /// The slots whose values the given cells depend on through the sheet engine's
     /// formulas: references, ranges, defined names and spilled arrays, followed
-    /// transitively. `Err` when more than [`MAX_PRECEDENT_CELLS`] cells would be visited.
+    /// transitively. `refused` says why when more than [`MAX_PRECEDENT_CELLS`] formulas would be
+    /// visited. What is behind a hidden sheet is visited last, and too many there refuse
+    /// nothing: versions up to 0.6.0 did not follow it. Then the slots found are not all.
     /// References computed while evaluating (`INDIRECT`, `OFFSET`) are not followed.
-    pub(crate) fn slots_feeding(&self, cells: &[CellRef], ranges: &[crate::table_formula::RangeRef]) -> std::result::Result<BTreeSet<u32>, String> {
-        self.slots_feeding_from(cells, ranges, |name| self.visible_sheet(name).map(|(i, _)| i))
-    }
-
-    /// The same through hidden sheets too.
-    pub(crate) fn slots_feeding_any(&self, cells: &[CellRef], ranges: &[crate::table_formula::RangeRef]) -> std::result::Result<BTreeSet<u32>, String> {
-        let sheets: HashMap<String, u32> = self.every_sheet().into_iter().enumerate().map(|(i, (_, name))| (name.to_lowercase(), i as u32)).collect();
-        self.slots_feeding_from(cells, ranges, |name| sheets.get(&name.to_lowercase()).copied())
-    }
-
-    fn slots_feeding_from(&self, cells: &[CellRef], ranges: &[crate::table_formula::RangeRef], sheet_index: impl Fn(&str) -> Option<u32>) -> std::result::Result<BTreeSet<u32>, String> {
-        let Some(m) = self.model.as_ref() else { return Ok(BTreeSet::new()) };
+    pub(crate) fn slots_feeding(&self, cells: &[CellRef], ranges: &[crate::table_formula::RangeRef]) -> Feeding {
+        let mut out = Feeding::default();
+        let Some(m) = self.model.as_ref() else { return out };
         let model = m.get_model();
         let wb = &model.workbook;
         let names = wb.get_defined_names_with_scope();
-        let mut found = BTreeSet::new();
+        let calculated: HashMap<String, u32> = self.calculated_sheets().into_iter().map(|(i, n)| (n.to_lowercase(), i)).collect();
+        let sheet_index = |name: &str| -> Option<u32> { calculated.get(&name.to_lowercase()).copied() };
+        let is_hidden = |sheet: u32| wb.worksheet(sheet).is_ok_and(|ws| ws.state != ironcalc::base::types::SheetState::Visible);
         let mut seen: HashSet<(u32, i32, i32)> = HashSet::new();
-        let mut queue: VecDeque<(u32, i32, i32)> = VecDeque::new();
+        // What is reached without a hidden sheet, and what is reached through one.
+        let mut queues: [VecDeque<(u32, i32, i32)>; 2] = Default::default();
         for c in cells {
             if let Some(i) = sheet_index(&c.sheet) {
-                queue.push_back((i, c.row as i32, c.column as i32));
+                queues[usize::from(is_hidden(i))].push_back((i, c.row as i32, c.column as i32));
             }
         }
         let mut dims: HashMap<u32, (i32, i32, i32, i32)> = HashMap::new();
@@ -544,26 +623,35 @@ impl Sheets {
         let mut texts: Vec<(u32, String)> = ranges.iter().map(|r| (0, format!("={}", r.text()))).collect();
         if !texts.is_empty() {
             // No cell: only the ranges are looked at.
-            queue.push_back((u32::MAX, 0, 0));
+            queues[0].push_back((u32::MAX, 0, 0));
         }
         let mut names_done: HashSet<(String, Option<u32>)> = HashSet::new();
-        while let Some((s, r, c)) = queue.pop_front() {
+        // Ranges that overlap, like those of a rolling average, read the same cells, which count once: in tall
+        // ranges, and once more in wide ones. So a range costs its shorter side and the cells new in it.
+        let (mut tall, mut wide) = (Covered::default(), Covered::default());
+        // Formulas visited and different cells passed over in ranges, by queue.
+        let (mut visited, mut passed) = ([0usize; 2], [0usize; 2]);
+        let over = |visited: &[usize; 2], passed: &[usize; 2], i: usize| visited[i] > MAX_PRECEDENT_CELLS || passed[i] > MAX_PASSED_CELLS;
+        loop {
+            let behind = usize::from(queues[0].is_empty());
+            if over(&visited, &passed, behind) {
+                break;
+            }
+            let Some((s, r, c)) = queues[behind].pop_front() else { break };
             if !seen.insert((s, r, c)) {
                 continue;
-            }
-            if seen.len() > MAX_PRECEDENT_CELLS {
-                return Err(format!("more than {MAX_PRECEDENT_CELLS} sheet cells feed this table formula; Alephgrid cannot check it for circular references"));
             }
             match wb.worksheet(s).ok().and_then(|ws| ws.cell(r, c).map(|c| c.into_owned())) {
                 Some(Cell::CellFormula { .. } | Cell::ArrayFormula { .. }) => {
                     let content = m.get_cell_content(s, r, c).unwrap_or_default();
                     if let Some(slot) = slot_of(&content) {
-                        found.insert(slot);
+                        out.slots.insert(slot);
                         continue;
                     }
+                    visited[behind] += 1;
                     texts.push((s, content));
                 }
-                Some(Cell::SpillCell { a, .. }) => queue.push_back((s, a.0, a.1)),
+                Some(Cell::SpillCell { a, .. }) => queues[behind].push_back((s, a.0, a.1)),
                 _ => {}
             }
             while let Some((on, text)) = texts.pop() {
@@ -572,7 +660,7 @@ impl Sheets {
                         TokenType::Reference { sheet, row, column, .. } => {
                             let target = match &sheet { Some(n) => sheet_index(n), None => Some(on) };
                             if let Some(t) = target {
-                                queue.push_back((t, row, column));
+                                queues[behind.max(usize::from(is_hidden(t)))].push_back((t, row, column));
                             }
                         }
                         TokenType::Range { sheet, left, right } => {
@@ -581,12 +669,33 @@ impl Sheets {
                             let dim = *dims.entry(t).or_insert_with(|| { let d = ws.dimension(); (d.min_row, d.max_row, d.min_column, d.max_column) });
                             let (r1, r2) = (left.row.min(right.row).max(dim.0), left.row.max(right.row).min(dim.1));
                             let (c1, c2) = (left.column.min(right.column).max(dim.2), left.column.max(right.column).min(dim.3));
-                            for row in r1..=r2 {
-                                for (col, _) in ws.sheet_data.cells_in_row_between(row, c1, c2) {
-                                    queue.push_back((t, row, col));
+                            if r1 > r2 || c1 > c2 {
+                                continue;
+                            }
+                            let to = behind.max(usize::from(is_hidden(t)));
+                            let mut parts: Vec<(i32, i32, Vec<Stretch>)> = Vec::new();
+                            if r2 - r1 >= c2 - c1 {
+                                // Neighbouring columns with the same new rows are read together.
+                                for column in c1..=c2 {
+                                    let new = tall.add(t, column, r1, r2);
+                                    match parts.last_mut() {
+                                        Some((_, last, rows)) if *rows == new => *last = column,
+                                        _ => parts.push((column, column, new)),
+                                    }
                                 }
-                                if queue.len() > MAX_PRECEDENT_CELLS {
-                                    return Err(format!("more than {MAX_PRECEDENT_CELLS} sheet cells feed this table formula; Alephgrid cannot check it for circular references"));
+                            } else {
+                                (r1..=r2).for_each(|row| parts.extend(wide.add(t, row, c1, c2).into_iter().map(|(first, last)| (first, last, vec![(row, row)]))));
+                            }
+                            for (first, last, row) in parts.iter().flat_map(|(a, b, rows)| rows.iter().flat_map(move |(from, until)| (*from..=*until).map(move |row| (*a, *b, row)))) {
+                                for (col, cell) in ws.sheet_data.cells_in_row_between(row, first, last) {
+                                    passed[to] += 1;
+                                    // Nothing feeds a plain value.
+                                    if matches!(*cell, Cell::CellFormula { .. } | Cell::ArrayFormula { .. } | Cell::SpillCell { .. }) {
+                                        queues[to].push_back((t, row, col));
+                                    }
+                                }
+                                if passed[to] > MAX_PASSED_CELLS {
+                                    break;
                                 }
                             }
                         }
@@ -606,6 +715,56 @@ impl Sheets {
                 }
             }
         }
-        Ok(found)
+        if over(&visited, &passed, 0) {
+            out.refused = Some(format!("more than {MAX_PRECEDENT_CELLS} sheet cells feed this table formula; Alephgrid cannot check it for circular references"));
+        }
+        out.partly = over(&visited, &passed, 0) || over(&visited, &passed, 1);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Covered, Feeding};
+    use crate::table_formula::CellRef;
+    use crate::tests::{sheet_input, TempWb};
+
+    /// What feeds the last formula on a sheet with `ones` cells of 1, in rows and columns, and these formulas.
+    fn feeds(ones: (u32, u32), formulas: &[(u32, u32, String)]) -> Feeding {
+        let mut t = TempWb::new();
+        let sheet = t.wb.with_sheets(|s| Ok(s.create("Data")?.index)).unwrap();
+        let ones: Vec<_> = (0..ones.0).flat_map(|r| (0..ones.1).map(move |c| sheet_input(r, c, "1"))).collect();
+        t.wb.set_sheet_cells(sheet, &ones).unwrap();
+        t.wb.set_sheet_cells(sheet, &formulas.iter().map(|(r, c, f)| sheet_input(*r, *c, f)).collect::<Vec<_>>()).unwrap();
+        let (row, column, _) = formulas.last().unwrap();
+        let cell = CellRef { sheet: "Data".into(), row: row + 1, column: column + 1 };
+        let sheets = t.wb.sheets();
+        sheets.slots_feeding(&[cell], &[])
+    }
+
+    #[test]
+    fn wide_ranges_that_overlap_count_each_cell_once() {
+        // 1,100 averages of 1,000 columns each, over the same row.
+        let name = |c: u32| ironcalc::base::expressions::utils::number_to_column(c as i32).unwrap();
+        let sums: Vec<_> = (1..=1100).map(|c| (1, c - 1, if c == 1 { "=A1".into() } else { format!("={}2+AVERAGE({}1:{}1)", name(c - 1), name(c), name(c + 999)) })).collect();
+        let found = feeds((1, 2100), &sums);
+        assert!(found.refused.is_none() && !found.partly);
+    }
+
+    #[test]
+    fn rows_of_a_column_are_new_once() {
+        let mut c = Covered::default();
+        assert_eq!(c.add(1, 1, 5, 10), [(5, 10)]);
+        assert_eq!(c.add(1, 1, 6, 9), []);
+        assert_eq!(c.add(1, 1, 6, 11), [(11, 11)]);
+        assert_eq!(c.add(1, 1, 20, 30), [(20, 30)]);
+        assert_eq!(c.add(1, 1, 1, 40), [(1, 4), (12, 19), (31, 40)]);
+        assert_eq!(c.add(1, 1, 1, 40), []);
+        assert_eq!(c.add(1, 2, 3, 3), [(3, 3)], "another column");
+        // A rolling window leaves one stretch behind, so the next one costs no more.
+        for row in 100..5000 {
+            assert_eq!(c.add(2, 1, row, row + 30).iter().map(|(a, b)| b - a + 1).sum::<i32>(), if row == 100 { 31 } else { 1 });
+        }
+        assert_eq!(c.0[&(2, 1)].len(), 1);
     }
 }

@@ -12,9 +12,9 @@ use ts_rs::TS;
 
 use crate::goalseek::CellPlace;
 use crate::sheetfollow::{area_after, line_after, SheetThing};
-use crate::sheets::trace::Block;
+use crate::sheets::trace::{Block, DataTableCells};
 use crate::sheets::whatif::{input, late, Held, Trial};
-use crate::sheets::{column_name, CellArea, SheetInput, Sheets};
+use crate::sheets::{column_name, CellArea, HiddenToo, SheetInput, Sheets};
 use crate::workbook::Workbook;
 use crate::Reader;
 
@@ -67,19 +67,47 @@ pub(crate) struct SheetDataTables {
 }
 
 impl SheetDataTables {
-    /// The cells of the tables' top rows and left columns, where their formulas are.
-    pub(crate) fn formula_cells(&self) -> Vec<(u32, u32)> {
-        let edge = |a: &CellArea| {
-            let top = (a.column..a.column + a.columns).map(|c| (a.row, c)).collect::<Vec<_>>();
-            top.into_iter().chain((a.row + 1..a.row + a.rows).map(|r| (r, a.column))).collect::<Vec<_>>()
-        };
-        self.tables.iter().flat_map(|t| edge(&t.area)).collect()
-    }
-
     /// Whether the cell holds a result.
     pub(crate) fn fills(&self, row: u32, column: u32) -> bool {
         self.tables.iter().any(|t| inside(&t.results(), row, column))
     }
+
+    /// Whether these are the same tables, whatever they were worked out from.
+    fn same_tables(&self, other: &SheetDataTables) -> bool {
+        let of = |t: &DataTable| (t.area, t.row_input, t.column_input);
+        self.tables.iter().map(of).eq(other.tables.iter().map(of))
+    }
+}
+
+/// The data tables in a stored setting of a sheet, when the setting is that one.
+fn read_setting(key: &str, value: Option<&str>) -> Option<SheetDataTables> {
+    key.strip_prefix(SheetDataTables::KEY).filter(|rest| rest.starts_with(':'))?;
+    serde_json::from_str(value?).ok()
+}
+
+/// The data tables a sheet has now, when a step left the same ones (`left`) and their results were
+/// worked out again since, by no step: undoing or redoing that step then goes on.
+pub(crate) fn worked_out_since(key: &str, now: Option<&str>, left: Option<&str>) -> Option<SheetDataTables> {
+    if now == left {
+        return None;
+    }
+    let now = read_setting(key, now)?;
+    now.same_tables(&read_setting(key, left)?).then_some(now)
+}
+
+/// What to store when a step puts the data tables back to `to`. A table says which values its
+/// results were worked out from. That is true of the cells once the step is undone only when they
+/// are as the step left them: `now` is what is stored, `from` what it left, `cells` whether the step
+/// puts cells back too (and so has checked them). Otherwise the table says nothing and is worked out
+/// again at the end of the change ([`Workbook::settle_data_tables`]).
+pub(crate) fn put_back(key: &str, now: Option<&str>, from: Option<&str>, to: &str, cells: bool) -> Result<String> {
+    let Some(mut all) = read_setting(key, Some(to)) else { return Ok(to.to_string()) };
+    let had = read_setting(key, from).map_or(0, |t| t.tables.len());
+    if now == from && (cells || had == all.tables.len()) {
+        return Ok(to.to_string());
+    }
+    all.tables.iter_mut().for_each(|t| t.mark.clear());
+    Ok(serde_json::to_string(&all)?)
 }
 
 fn inside(a: &CellArea, row: u32, column: u32) -> bool {
@@ -185,6 +213,12 @@ impl SheetThing for SheetDataTables {
 
 pub(crate) fn any(conn: &duckdb::Connection) -> Result<bool> {
     let sql = format!("SELECT count(*) FROM _rf_meta WHERE starts_with(key, '{}:') AND contains(value, '\"area\"')", SheetDataTables::KEY);
+    Ok(crate::storage::one(conn, &sql, [], |r| r.get::<_, i64>(0))? > 0)
+}
+
+/// Whether the file says of a data table that its results are from an earlier state.
+pub(crate) fn any_behind(conn: &duckdb::Connection) -> Result<bool> {
+    let sql = format!("SELECT count(*) FROM _rf_meta WHERE starts_with(key, '{}:') AND contains(value, '\"stale\":true')", SheetDataTables::KEY);
     Ok(crate::storage::one(conn, &sql, [], |r| r.get::<_, i64>(0))? > 0)
 }
 
@@ -394,13 +428,38 @@ impl Workbook {
     pub fn recalculate_data_tables(&mut self, sheet: u32) -> Result<Vec<DataTable>> {
         let mut all: SheetDataTables = self.thing(sheet)?;
         self.mutating("sheet_data_tables_recalculate", None, |wb| {
-            for t in &mut all.tables {
-                let Some(values) = wb.data_table_values(sheet, t, ASKED_TIME)? else {
-                    bail!("the data table {} takes too long to work out; use fewer values", crate::xlsxparts::area_ref(&t.area));
-                };
-                wb.derive(|wb| wb.with_sheets(|s| s.set(sheet, &inputs_of(t, &values))))?;
-                t.mark = wb.data_table_mark(sheet, t)?;
-                t.stale = false;
+            // One may read the results of another, so go on until nothing changes: after as many rounds
+            // as there are tables, unless they read each other in a circle. In a large workbook that can be
+            // long: the rounds after the first have a limit, and Recalculate again goes on from there.
+            let most = if all.tables.len() == 1 { 1 } else { all.tables.len() + 1 };
+            let mut again = false;
+            let mut until = None;
+            'rounds: for _ in 0..most {
+                again = false;
+                for t in &mut all.tables {
+                    if until.is_some_and(late) {
+                        again = true;
+                        break 'rounds;
+                    }
+                    let Some(values) = wb.data_table_values(sheet, t, ASKED_TIME)? else {
+                        bail!("the data table {} takes too long to work out; use fewer values", crate::xlsxparts::area_ref(&t.area));
+                    };
+                    let other = !{ let s = wb.sheets(); changed_inputs(&s, sheet, t, &values)? }.is_empty();
+                    wb.derive(|wb| wb.with_sheets(|s| s.set(sheet, &inputs_of(t, &values))))?;
+                    t.mark = wb.data_table_mark(sheet, t)?;
+                    t.stale = false;
+                    again |= other;
+                }
+                if !again {
+                    break;
+                }
+                until.get_or_insert_with(|| Instant::now() + ASKED_TIME);
+            }
+            if again && most > 1 {
+                // Which of them no longer fit is found at the end of the change, where the marks tell
+                // what a table reads. In a workbook too large for that it may be any of them.
+                let now = wb.mark_of_now();
+                all.tables.iter_mut().for_each(|t| t.stale = t.mark == now);
             }
             wb.put_thing(sheet, &all)
         })?;
@@ -414,7 +473,13 @@ impl Workbook {
 
     fn data_table_mark(&self, sheet: u32, t: &DataTable) -> Result<String> {
         let s = self.sheets();
-        Readers::of(&s).map(|r| r.mark(&s, sheet, t)).transpose().map(Option::unwrap_or_default)
+        Ok(Readers::of(&s).map(|r| r.mark(&s, sheet, t)).transpose()?.unwrap_or_else(|| self.mark_of_now()))
+    }
+
+    /// The mark of a table worked out by the change in progress, in a workbook with too many formulas to
+    /// tell what the table reads: it holds for this change only.
+    fn mark_of_now(&self) -> String {
+        format!("at {}", self.txn_revision)
     }
 
     /// Run `f` as the workbook's own doing: locks stand against people, not against results.
@@ -425,18 +490,56 @@ impl Workbook {
         out
     }
 
+    /// The data tables of all sheets, and which of them may be out of date: all while the check of a file is
+    /// not done, and those that take too long to follow.
+    pub(crate) fn data_table_cells(&self) -> Result<Vec<DataTableCells>> {
+        let all = self.unmended.is_some();
+        let mut q = self.conn.prepare_cached("SELECT key, value FROM _rf_meta WHERE starts_with(key, 'sheet_data_tables:') ORDER BY key")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<duckdb::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (key, value) in rows {
+            let Some(sheet) = key.rsplit(':').next().and_then(|id| id.parse().ok()) else { continue };
+            for t in read_setting(&key, Some(&value)).unwrap_or_default().tables {
+                let from_1 = |a: &CellArea| Block { sheet: 0, r0: a.row as i32 + 1, c0: a.column as i32 + 1, r1: (a.row + a.rows) as i32, c1: (a.column + a.columns) as i32 };
+                let edge = [CellArea { rows: 1, ..t.area }, CellArea { columns: 1, ..t.area }].map(|a| from_1(&a));
+                out.push(DataTableCells { sheet, results: from_1(&t.results()), edge, behind: all || t.stale });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Mark the results that are out of date now, and take the mark off the others.
+    pub(crate) fn mark_data_tables(&mut self) {
+        match self.data_table_cells() {
+            Ok(tables) => {
+                let other = self.sheets().set_data_tables(tables);
+                // The marks changed, whether or not a value did.
+                self.derived_sheets |= other;
+            }
+            Err(e) => eprintln!("alephgrid-core: could not read the data tables, so their marks stay as they are: {e:#}"),
+        }
+    }
+
     /// Work the data tables out again whose inputs the change in progress touched, as part of it.
+    /// Undo and redo as well: a step puts back the results it knew, and those are of other inputs
+    /// when the table did not follow then (up to 0.7.0 one on a hidden sheet did not) or was worked
+    /// out since by no step. Where the step's results are the right ones, comparing is all it costs.
     pub(crate) fn settle_data_tables(&mut self) -> Result<()> {
-        if self.is_flipping().is_some() || !any(&self.conn)? {
+        if !any(&self.conn)? {
             return Ok(());
         }
         let until = Instant::now() + FOLLOW_TIME;
-        // A table may read the results of another.
-        for _ in 0..3 {
-            let mut changed = false;
+        // Those on a hidden sheet follow as well: what is shown may read them.
+        let _hidden = HiddenToo::new();
+        // A table may read the results of another, so go on until nothing changes: after as many rounds as
+        // there are tables, unless they read each other in a circle.
+        let (mut rounds, mut tables_before) = (0, 0);
+        loop {
+            let (mut changed, mut tables) = (false, 0);
             let sheets = self.sheets().list();
             for info in sheets {
                 let mut all: SheetDataTables = self.thing(info.index)?;
+                tables += all.tables.len();
                 if all.tables.iter().all(|t| t.stale) {
                     continue;
                 }
@@ -445,8 +548,15 @@ impl Workbook {
                     let readers = Readers::of(&s);
                     all.tables.iter().map(|t| readers.as_ref().map(|r| r.mark(&s, info.index, t)).transpose()).collect::<Result<_>>()?
                 };
-                let due: Vec<usize> = (0..all.tables.len()).filter(|i| !all.tables[*i].stale && marks[*i].as_ref() != Some(&all.tables[*i].mark)).collect();
+                let now = self.mark_of_now();
+                let due: Vec<usize> = (0..all.tables.len()).filter(|i| !all.tables[*i].stale && marks[*i].as_ref().unwrap_or(&now) != &all.tables[*i].mark).collect();
                 if due.is_empty() {
+                    continue;
+                }
+                if rounds > tables_before {
+                    // Still not at rest: these do not fit what they read.
+                    due.iter().for_each(|i| all.tables[*i].stale = true);
+                    self.put_thing(info.index, &all)?;
                     continue;
                 }
                 let bytes = self.sheets().for_trial("a data table");
@@ -474,6 +584,7 @@ impl Workbook {
             if !changed {
                 break;
             }
+            (rounds, tables_before) = (rounds + 1, tables);
         }
         self.data_tables_labelled()
     }
@@ -531,5 +642,106 @@ fn changed_inputs(s: &Sheets, sheet: u32, t: &DataTable, values: &[Vec<Held>]) -
 impl Reader {
     pub fn data_tables(&self, sheet: u32) -> Result<Vec<DataTable>> {
         Ok(self.thing::<SheetDataTables>(sheet)?.tables)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TempWb;
+
+    const KEY: &str = "sheet_data_tables:";
+
+    /// `A1` times ten, for the values 1 and 2 of `A1`, plus `B1`: the results are in `B4:B5`, and
+    /// `D1` adds them up.
+    fn made() -> TempWb {
+        let mut t = TempWb::new();
+        t.wb.with_sheets(|s| s.create("Plan").map(|_| ())).unwrap();
+        let cells = [(0, 0, "7"), (0, 1, "100"), (2, 1, "=A1*10+B1"), (3, 0, "1"), (4, 0, "2")];
+        t.wb.set_sheet_cells(0, &cells.map(|(r, c, v)| input(r, c, v))).unwrap();
+        t.wb.set_data_table(0, DataTable::new(area(), None, Some(CellSpot { row: 0, column: 0 }))).unwrap();
+        put(&mut t, 0, 3, "=B4+B5");
+        assert_eq!(shown(&t), ["110", "120", "230"]);
+        t
+    }
+
+    fn area() -> CellArea {
+        CellArea { row: 2, column: 0, rows: 3, columns: 2 }
+    }
+
+    fn put(t: &mut TempWb, row: u32, column: u32, value: &str) {
+        t.wb.set_sheet_cells(0, &[input(row, column, value)]).unwrap();
+    }
+
+    fn shown(t: &TempWb) -> [String; 3] {
+        [(3, 1), (4, 1), (0, 3)].map(|(r, c)| t.wb.sheets().shown_text(0, r, c).unwrap())
+    }
+
+    /// Which of the three cells are marked.
+    fn marked(t: &TempWb) -> [bool; 3] {
+        let marked = t.wb.sheets().fetch(0, 0, 10, 10).unwrap().stale;
+        [(3, 1), (4, 1), (0, 3)].map(|at| marked.contains(&at))
+    }
+
+    fn flip(t: &mut TempWb, redo: bool) {
+        t.wb.undo_step(None, redo).unwrap().unwrap();
+    }
+
+    /// Change `B1` as a version that does not see the data table does: it does not follow.
+    fn put_unseen(t: &mut TempWb, value: &str) {
+        let rows = |t: &TempWb| t.wb.conn.query_row("SELECT key, value FROM _rf_meta WHERE starts_with(key, ?)", [KEY], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+        let (key, table) = rows(t);
+        t.wb.conn.execute("DELETE FROM _rf_meta WHERE key = ?", [&key]).unwrap();
+        put(t, 0, 1, value);
+        crate::storage::meta_set(&t.wb.conn, &key, &table).unwrap();
+    }
+
+    #[test]
+    fn a_step_without_current_results_gets_them_when_it_is_undone_or_redone() {
+        let mut t = made();
+        put_unseen(&mut t, "200");
+        assert_eq!(shown(&t), ["110", "120", "230"], "it did not follow");
+        // The next change brings the results; undone, it puts back those that were wrong.
+        put(&mut t, 9, 9, "x");
+        let (old, new) = (["110", "120", "230"], ["210", "220", "430"]);
+        assert_eq!(shown(&t), new);
+        for round in 0..2 {
+            flip(&mut t, false);
+            assert_eq!((shown(&t), marked(&t)), (new.map(String::from), [false; 3]), "round {round}: the later change undone");
+            flip(&mut t, false);
+            assert_eq!((shown(&t), marked(&t)), (old.map(String::from), [false; 3]), "round {round}: both undone");
+            if round == 0 {
+                t.reopen();
+            }
+            flip(&mut t, true);
+            assert_eq!((shown(&t), marked(&t)), (new.map(String::from), [false; 3]), "round {round}: the first done again");
+            flip(&mut t, true);
+            assert_eq!((shown(&t), marked(&t)), (new.map(String::from), [false; 3]), "round {round}: both done again");
+        }
+    }
+
+    #[test]
+    fn a_data_table_that_comes_back_works_out_what_was_typed_over_it() {
+        let mut t = made();
+        t.wb.delete_data_table(0, area(), false).unwrap();
+        let gone = t.wb.steps(1).unwrap().steps[0].step;
+        put(&mut t, 3, 1, "7");
+        t.wb.undo_step(Some(gone), false).unwrap().unwrap();
+        assert_eq!((shown(&t), marked(&t)), (["110", "120", "230"].map(String::from), [false; 3]));
+    }
+
+    #[test]
+    fn a_data_table_that_takes_too_long_marks_its_results() {
+        let mut t = made();
+        let slow = |t: &mut TempWb| t.wb.conn.execute("UPDATE _rf_meta SET value = replace(value, '\"stale\":false', '\"stale\":true') WHERE starts_with(key, ?)", [KEY]).unwrap();
+        assert_eq!(slow(&mut t), 1);
+        put(&mut t, 0, 1, "200");
+        assert_eq!((shown(&t), marked(&t)), (["110", "120", "230"].map(String::from), [true; 3]), "also what reads it");
+        t.reopen();
+        assert_eq!(marked(&t), [true; 3], "opened again");
+        t.wb.recalculate_data_tables(0).unwrap();
+        assert_eq!((shown(&t), marked(&t)), (["210", "220", "430"].map(String::from), [false; 3]));
+        flip(&mut t, false);
+        assert_eq!((shown(&t), marked(&t)), (["110", "120", "230"].map(String::from), [true; 3]), "undone");
     }
 }
