@@ -232,7 +232,7 @@ impl Lockdown {
 
 /// Without this the engine looks for an extension on the internet when a statement names something it does
 /// not know, as `SET TimeZone` does, and waits 30 seconds and more when no answer comes.
-fn no_extensions() -> Result<duckdb::Config> {
+pub(crate) fn no_extensions() -> Result<duckdb::Config> {
     Ok(duckdb::Config::default().enable_autoload_extension(false)?)
 }
 
