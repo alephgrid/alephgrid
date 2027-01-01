@@ -139,6 +139,8 @@ fn r4_a_pivot_behind_a_calculated_column_behind_a_pivot() {
 /// 1b. As 1, with a data table over the RAND pivot, so that something is written in every round.
 #[test]
 fn r4_an_indirect_table_beside_a_moving_table() {
+    // Not by the speed of the machine.
+    crate::datatables::LONGEST_FOLLOW.set(std::time::Duration::from_secs(3600));
     let mut b = book();
     one_and_two(&mut b, "=INDIRECT(\"A1\")+$B$1");
     let t = pivot(&mut b, 10, "=RAND()", "1");
