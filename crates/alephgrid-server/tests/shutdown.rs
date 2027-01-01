@@ -2,12 +2,14 @@
 //! and exits 0. Acknowledged changes survive; unacknowledged ones are complete or absent;
 //! an import cut short leaves no table. A second signal exits at once. This is process
 //! termination only (the OS keeps its page cache); it says nothing about power loss.
-//! Also here, because these tests read what the program prints: which log lines a person sees.
+//! Also here, because these tests read what the program prints: which log lines a person sees, and in
+//! which folder it keeps workbooks.
 
 mod common;
 
 use std::process::{Child, Command, Stdio};
 use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,19 +39,29 @@ async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
 }
 
 async fn spawn_logging(data_dir: &std::path::Path, extra: &[&str], rust_log: Option<&str>) -> Proc {
+    let mut cmd = program();
     // These tests are about shutdown, not sign-in: every client on this machine may change data.
-    let mut args = vec!["--data-dir", data_dir.to_str().unwrap(), "--threads", "2", "--unsafe-trust-loopback"];
-    // Let the child reserve its own port. Releasing a probe listener first races
-    // parallel tests and a TCP readiness probe can connect to the wrong child.
-    args.extend(["--port", "0"]);
-    args.extend(extra);
+    cmd.arg("--data-dir").arg(data_dir).arg("--unsafe-trust-loopback").args(extra);
+    cmd.envs(rust_log.map(|levels| ("RUST_LOG", levels)));
+    start(cmd).await
+}
+
+/// The program, without what the environment of these tests would tell it.
+fn program() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_alephgrid"));
     // A process group of its own, so that `signal` reaches the server and not this test.
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x200);
-    cmd.env_remove("RUST_LOG");
-    cmd.envs(rust_log.map(|levels| ("RUST_LOG", levels)));
-    let mut child = cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+    cmd.env_remove("RUST_LOG").env_remove("ALEPHGRID_DATA_DIR");
+    cmd
+}
+
+/// Starts a server with the arguments that `cmd` has, and waits until it says where it listens.
+async fn start(mut cmd: Command) -> Proc {
+    // Let the child reserve its own port. Releasing a probe listener first races
+    // parallel tests and a TCP readiness probe can connect to the wrong child.
+    cmd.args(["--threads", "2", "--port", "0", "--no-browser"]);
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let printed = Arc::new(Mutex::new(String::new()));
@@ -370,4 +382,221 @@ async fn a_server_for_others_a_log_collector_and_rust_log_get_every_line() {
         let printed = until_printed(&p, "of disk in reserve").await;
         assert!(!server_lines(&printed).is_empty(), "{how}: {printed}");
     }
+}
+
+/// The folders of a made computer: a person's home, and the one Scoop keeps Alephgrid in.
+struct Computer {
+    _all: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    scoop: PathBuf,
+}
+
+impl Computer {
+    fn new() -> Computer {
+        let all = tempfile::tempdir().unwrap();
+        // On macOS the way to a temporary folder is a link, and the program names the real place.
+        let root = if cfg!(windows) { all.path().to_path_buf() } else { all.path().canonicalize().unwrap() };
+        let (home, scoop) = (folder(&root, "home/ann"), folder(&root, "scoop/apps/alephgrid/0.7.1"));
+        Computer { _all: all, root, home, scoop }
+    }
+
+    /// The program as this person starts it in the folder `here`, with no data folder named.
+    fn program(&self, here: &Path) -> Command {
+        let mut cmd = program();
+        cmd.current_dir(here).env("HOME", &self.home).env("USERPROFILE", &self.home);
+        cmd
+    }
+
+    /// The same for a server in which every client on this machine may change data.
+    fn server(&self, here: &Path) -> Command {
+        let mut cmd = self.program(here);
+        cmd.arg("--unsafe-trust-loopback");
+        cmd
+    }
+}
+
+/// The folder `path` under `root`, made, with the strokes of this system.
+fn folder(root: &Path, path: &str) -> PathBuf {
+    let dir: PathBuf = root.join(path).components().collect();
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A link to the folder `to`, as Scoop makes it: on Windows a junction, which needs no rights.
+fn link(to: &Path, at: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).unwrap();
+    #[cfg(windows)]
+    {
+        let made = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(to).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    }
+}
+
+/// Who may use a folder: its mode, and on Windows whether it is the current user's alone.
+#[cfg(unix)]
+fn rights(dir: &Path) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir).unwrap().permissions()) & 0o7777
+}
+
+#[cfg(windows)]
+fn rights(dir: &Path) -> bool {
+    alephgrid_auth::private::is_private(dir).unwrap()
+}
+
+/// Stops the server. Gives back the folder it said it uses, and what it said about that folder.
+async fn said(p: Proc) -> (String, String) {
+    p.signal("-TERM");
+    let printed = until_printed(&p, "stopped cleanly").await;
+    assert_eq!(p.exit_code(Duration::from_secs(20)).await, Some(0));
+    let mut lines = printed.split_once("  Data: ").expect("the folder is printed").1.lines();
+    let dir = lines.next().unwrap().to_string();
+    (dir, lines.take_while(|l| !l.is_empty()).map(str::trim).collect::<Vec<_>>().join("\n"))
+}
+
+async fn workbooks(p: &Proc) -> Vec<String> {
+    let list: Value = p.http.get(format!("http://{}/api/workbooks", p.addr)).send().await.unwrap().json().await.unwrap();
+    list.as_array().unwrap().iter().map(|w| w["id"].as_str().unwrap_or_else(|| panic!("{list}")).to_string()).collect()
+}
+
+/// A double-click on the program starts it in the program's own folder. Scoop deletes that folder when it
+/// removes the program, and every workbook in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_workbooks_are_not_kept_in_a_folder_that_scoop_deletes() {
+    let c = Computer::new();
+    let data = c.home.join("alephgrid-data");
+    let p = start(c.server(&c.scoop)).await;
+    let wb = create(&p, "mine").await;
+    assert!(!c.scoop.join("alephgrid-data").exists(), "the workbook is in the folder that Scoop deletes");
+    assert!(data.join(&wb).join("workbook.json").is_file(), "the workbook is not in the home folder");
+    let told = format!("The folder you started Alephgrid in belongs to Scoop, which can delete it with the program. So your workbooks are kept in {}.", data.display());
+    assert_eq!(said(p).await, (data.display().to_string(), told));
+
+    // It gets the rights of every data folder that the server makes.
+    said(start(c.server(&c.root)).await).await;
+    assert_eq!(rights(&data), rights(&c.root.join("alephgrid-data")));
+    #[cfg(windows)]
+    assert!(rights(&data), "other accounts can open it");
+}
+
+/// Workbooks that an earlier version left there stay in sight, and what the warning says to do works.
+#[tokio::test(flavor = "multi_thread")]
+async fn workbooks_in_scoops_folder_are_used_with_a_warning_until_somebody_moves_them() {
+    let c = Computer::new();
+    let (there, home) = (c.scoop.join("alephgrid-data"), c.home.join("alephgrid-data"));
+    let danger = "Your workbooks are in a folder that Scoop can delete when it updates or removes Alephgrid.";
+    // A person who names that folder gets the warning too.
+    let mut named = c.server(&c.root);
+    named.arg("--data-dir").arg(&there);
+    let p = start(named).await;
+    let wb = create(&p, "mine").await;
+    let what_to_do = format!("Stop Alephgrid, move {} to another folder, and name its new place with --data-dir.", there.display());
+    assert_eq!(said(p).await, (there.display().to_string(), format!("{danger} {what_to_do}")));
+
+    let p = start(c.server(&c.scoop)).await;
+    assert_eq!(workbooks(&p).await, [wb.clone()]);
+    let what_to_do = format!("Stop Alephgrid and move {} to your home folder, {}.", there.display(), c.home.display());
+    assert_eq!(said(p).await, ("./alephgrid-data".to_string(), format!("{danger} {what_to_do}")));
+    assert!(there.is_dir() && !home.exists(), "the program moves nothing itself");
+
+    std::fs::rename(&there, &home).unwrap();
+    let p = start(c.server(&c.scoop)).await;
+    assert_eq!(workbooks(&p).await, [wb]);
+    assert_eq!(said(p).await.0, home.display().to_string());
+}
+
+/// Scoop makes the folder under `persist` when it installs Alephgrid, and links it into the folder of the
+/// program before Alephgrid runs for the first time. The next version gets the same link.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_folder_that_scoop_links_is_used_as_it_is_and_the_next_version_finds_it() {
+    let c = Computer::new();
+    let kept = folder(&c.root, "scoop/persist/alephgrid/alephgrid-data");
+    #[cfg(unix)]
+    std::fs::set_permissions(&kept, std::os::unix::fs::PermissionsExt::from_mode(0o750)).unwrap();
+    let before = rights(&kept);
+    link(&kept, &c.scoop.join("alephgrid-data"));
+    let p = start(c.server(&c.scoop)).await;
+    let wb = create(&p, "mine").await;
+    assert!(kept.join(&wb).join("workbook.json").is_file(), "the workbook is not behind the link");
+    assert_eq!(said(p).await, ("./alephgrid-data".to_string(), String::new()));
+
+    let next = folder(&c.root, "scoop/apps/alephgrid/0.7.2");
+    link(&kept, &next.join("alephgrid-data"));
+    let current = next.with_file_name("current");
+    link(&next, &current);
+    let p = start(c.server(&current)).await;
+    assert_eq!(workbooks(&p).await, [wb]);
+    assert_eq!(said(p).await, ("./alephgrid-data".to_string(), String::new()));
+    assert!(!c.home.join("alephgrid-data").exists());
+    assert_eq!(rights(&kept), before, "Scoop made this folder, so Alephgrid leaves its rights as they are");
+}
+
+/// Everywhere else nothing changes, also where somebody unpacked the zip by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_an_ordinary_folder_workbooks_are_kept_there_as_before() {
+    let c = Computer::new();
+    let here = folder(&c.root, "Downloads/alephgrid-0.7.1");
+    let p = start(c.server(&here)).await;
+    let wb = create(&p, "mine").await;
+    assert!(here.join("alephgrid-data").join(&wb).join("workbook.json").is_file(), "the workbook is not in the folder of the start");
+    assert_eq!(said(p).await, ("./alephgrid-data".to_string(), String::new()));
+    assert!(!c.home.join("alephgrid-data").exists());
+    let help = c.program(&here).arg("--help").output().unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("[default: ./alephgrid-data]"), "{help}");
+}
+
+/// Also when it is the folder that Alephgrid would choose: a person who named it needs no explanation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_folder_that_the_person_names_wins() {
+    let c = Computer::new();
+    let documents = folder(&c.root, "Documents");
+    for (variable, data) in [(false, documents.join("flag")), (true, documents.join("variable")), (false, c.home.join("alephgrid-data"))] {
+        let mut cmd = c.server(&c.scoop);
+        if variable {
+            cmd.env("ALEPHGRID_DATA_DIR", &data);
+        } else {
+            cmd.arg("--data-dir").arg(&data);
+        }
+        let p = start(cmd).await;
+        let wb = create(&p, "mine").await;
+        assert!(data.join(&wb).join("workbook.json").is_file(), "{}", data.display());
+        assert_eq!(said(p).await, (data.display().to_string(), String::new()));
+        assert!(!c.scoop.join("alephgrid-data").exists());
+    }
+}
+
+/// A command that looks elsewhere finds no workbooks, or makes a folder that the next start then takes
+/// for the one with the workbooks. `alephgrid extensions` downloads, so no test starts it: the tests in
+/// src/data_folder.rs read its default instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_command_finds_the_workbooks_that_are_in_the_home_folder() {
+    let c = Computer::new();
+    let data = c.home.join("alephgrid-data");
+    let cities = c.root.join("cities.csv");
+    std::fs::write(&cities, "city\nPune\n").unwrap();
+    let mut missed = Vec::new();
+    let mut ask = |cmd: &mut Command, args: &[&str], answer: &str| {
+        let out = cmd.args(args).output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() || !text.contains(answer) {
+            missed.push(format!("{args:?}: {text}"));
+        }
+    };
+    // The server is told the folder, so that each command is judged by itself. `open` needs a server that
+    // does not trust every program.
+    let mut cmd = c.program(&c.scoop);
+    cmd.arg("--data-dir").arg(&data).arg(&cities);
+    let p = start(cmd).await;
+    ask(&mut c.program(&c.scoop), &["open", "--print"], &data.join(".control").join("run").display().to_string());
+    said(p).await;
+    ask(&mut c.program(&c.scoop), &["diagnose"], "\"workbooks\": 1,");
+    ask(&mut c.program(&c.scoop), &["keys", "rotate-signing", "receipts", "--yes"], "rotated the receipts keys");
+    ask(&mut c.program(&c.scoop), &["receipts", "export"], "key_rotated");
+    // This one reads its arguments itself, and the variable too, like the others.
+    ask(c.program(&c.root).env("ALEPHGRID_DATA_DIR", &data), &["receipts", "export"], "key_rotated");
+    ask(&mut c.program(&c.scoop), &["--backup-to", c.root.join("backup").to_str().unwrap()], "backed up 1 workbook to");
+    assert!(missed.is_empty(), "{missed:#?}");
+    assert!(!c.scoop.join("alephgrid-data").exists(), "a command made a folder that the next start would use");
 }

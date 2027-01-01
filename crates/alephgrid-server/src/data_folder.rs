@@ -1,0 +1,332 @@
+//! Where workbooks are kept when nobody names a folder.
+
+use std::path::{Path, PathBuf};
+
+/// The folder in the usual case. `--help` shows it.
+const HERE: &str = "./alephgrid-data";
+
+/// Where the workbooks are when no flag and no environment variable says so.
+pub fn default() -> PathBuf {
+    choose(Path::new("."), std::env::home_dir())
+}
+
+fn choose(_here: &Path, _home: Option<PathBuf>) -> PathBuf {
+    PathBuf::from(HERE)
+}
+
+/// What the person is told about the folder in use, under the line that names it. `named`: they named
+/// it themselves.
+pub fn note(dir: &Path, named: bool) -> Option<String> {
+    tell(Path::new("."), dir, named, std::env::home_dir())
+}
+
+fn tell(here: &Path, dir: &Path, _named: bool, _home: Option<PathBuf>) -> Option<String> {
+    owner(&here.join(dir)).map(str::to_string)
+}
+
+/// The package manager that owns `place`.
+fn owner(_place: &Path) -> Option<&'static str> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Folders that package managers keep a program in, and who they belong to.
+    const OWNED: [(&str, &str); 11] = [
+        ("scoop/apps/alephgrid/0.7.1", "Scoop"),
+        ("ProgramData/scoop/apps/alephgrid/current", "Scoop"),
+        ("AppData/Local/Microsoft/WinGet/Packages/Alephgrid.Alephgrid_Microsoft.Winget.Source_8wekyb3d8bbwe", "winget"),
+        ("AppData/Local/Microsoft/WinGet/Links", "winget"),
+        ("Program Files/WinGet/Packages/Alephgrid.Alephgrid__DefaultSource", "winget"),
+        ("opt/homebrew/Cellar/alephgrid/0.7.1/bin", "Homebrew"),
+        ("home/linuxbrew/.linuxbrew/Cellar/alephgrid/0.7.1", "Homebrew"),
+        ("lib/node_modules/@alephgridhq/win32-x64/bin", "npm"),
+        (".npm/_npx/1a2b3c/node_modules/alephgrid", "npm"),
+        ("venv/lib/python3.13/site-packages/alephgrid/bin", "your Python package manager"),
+        ("venv/Lib/site-packages", "your Python package manager"),
+    ];
+
+    /// `path` under `root`, with the strokes of this system.
+    fn at(root: &Path, path: &str) -> PathBuf {
+        root.join(path).components().collect()
+    }
+
+    /// The same, made, with every folder above it.
+    fn made(root: &Path, path: &str) -> PathBuf {
+        let dir = at(root, path);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A link to the folder `to`, as Scoop makes it: on Windows a junction, which needs no rights.
+    fn link(to: &Path, at: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(to).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        }
+    }
+
+    #[test]
+    fn the_folders_of_every_package_manager_are_known() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, who) in OWNED {
+            assert_eq!(owner(&made(dir.path(), path)), Some(who), "{path}");
+            // Each spelling in a folder of its own: most drives of macOS and Windows take both for one.
+            for (spelling, other) in [("small", path.to_lowercase()), ("capitals", path.to_uppercase())] {
+                assert_eq!(owner(&made(&dir.path().join(spelling), &other)), Some(who), "{other}");
+            }
+            // Not there yet, so there is no real path to ask for: what is written decides.
+            assert_eq!(owner(&at(&dir.path().join("later"), path)), Some(who), "{path}, not made");
+        }
+    }
+
+    /// Windows parts folders with both strokes, and gives real paths in a form of their own.
+    #[cfg(windows)]
+    #[test]
+    fn both_strokes_part_folders_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, who) in OWNED {
+            made(dir.path(), path);
+            for written in [path.to_string(), path.replace('/', "\\")] {
+                let place = dir.path().join(&written);
+                assert_eq!(owner(&place), Some(who), "{}", place.display());
+                let real = place.canonicalize().unwrap();
+                assert!(real.to_string_lossy().starts_with(r"\\?\"), "{}", real.display());
+                assert_eq!(owner(&real), Some(who), "{}", real.display());
+            }
+        }
+        for written in [r"C:\Users\ann\scoop\apps\alephgrid\current", "C:/Users/ann/scoop/apps/alephgrid/current"] {
+            assert_eq!(owner(Path::new(written)), Some("Scoop"), "{written}");
+        }
+    }
+
+    /// Elsewhere a backslash is a letter like any other.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_parts_no_folders_on_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(owner(&made(dir.path(), r"scoop\apps\alephgrid\0.7.1")), None);
+    }
+
+    #[test]
+    fn other_folders_belong_to_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "",
+            "Documents/budget",
+            "scoop",
+            "scoop/persist/alephgrid/alephgrid-data",
+            "scoop/shims",
+            "apps/alephgrid",
+            "scoop/old/apps",
+            "my-scoop/apps/alephgrid",
+            "scoop/apps2/alephgrid",
+            "WinGet/State",
+            "Packages/alephgrid",
+            "opt/homebrew/bin",
+            "Cellars/alephgrid",
+            "wine-cellar",
+            "node_modules.old/alephgrid",
+            "my-site-packages",
+            // A zip that somebody unpacked.
+            "Downloads/alephgrid-0.7.1-x86_64-pc-windows-msvc",
+        ] {
+            assert_eq!(owner(&made(dir.path(), path)), None, "{path}");
+        }
+    }
+
+    /// A package manager can itself be in the folder of another. The nearest one put the program there.
+    #[test]
+    fn the_nearest_package_manager_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, who) in [
+            ("scoop/apps/nodejs/22.1.0/node_modules/alephgrid", "npm"),
+            ("opt/homebrew/Cellar/python@3.13/3.13.1/lib/python3.13/site-packages/alephgrid", "your Python package manager"),
+            ("lib/node_modules/scoop/apps/alephgrid", "Scoop"),
+        ] {
+            assert_eq!(owner(&made(dir.path(), path)), Some(who), "{path}");
+        }
+    }
+
+    #[test]
+    fn links_are_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let version = made(dir.path(), "scoop/apps/alephgrid/0.7.1");
+        // Scoop's own link to the version in use, and one that somebody put on their desktop.
+        let current = at(dir.path(), "scoop/apps/alephgrid/current");
+        let desktop = made(dir.path(), "Desktop").join("grid");
+        for way in [&current, &desktop] {
+            link(&version, way);
+            assert_eq!(owner(way), Some("Scoop"), "{}", way.display());
+        }
+        link(&made(dir.path(), "scoop/persist/alephgrid/alephgrid-data"), &version.join("alephgrid-data"));
+        for way in [&version, &current, &desktop] {
+            assert_eq!(owner(&way.join("alephgrid-data")), None, "{}: the workbooks are not in the folder that goes away", way.display());
+        }
+    }
+
+    /// Nothing there yet: new workbooks go to the home folder, whichever package manager it is.
+    #[test]
+    fn new_workbooks_go_to_the_home_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = made(dir.path(), "home/ann");
+        let data = home.join("alephgrid-data");
+        for (path, who) in OWNED {
+            let here = made(dir.path(), path);
+            assert_eq!(choose(&here, Some(home.clone())), data, "{path}");
+            assert_eq!(
+                tell(&here, &data, false, Some(home.clone())).unwrap(),
+                format!("The folder you started Alephgrid in belongs to {who}, which can delete it with the program. So your workbooks are kept in {}.", data.display())
+            );
+        }
+        assert!(!data.exists(), "choosing makes nothing");
+    }
+
+    /// Workbooks that are there stay in use, and the person is told what to do.
+    #[test]
+    fn workbooks_that_are_there_are_used_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = made(dir.path(), "home/ann");
+        for (path, who) in OWNED {
+            let here = made(dir.path(), path);
+            let there = made(&here, "alephgrid-data");
+            assert_eq!(choose(&here, Some(home.clone())), Path::new(HERE), "{path}");
+            assert_eq!(
+                tell(&here, Path::new(HERE), false, Some(home.clone())).unwrap(),
+                format!(
+                    "Your workbooks are in a folder that {who} can delete when it updates or removes Alephgrid. Stop Alephgrid and move {} to your home folder, {}.",
+                    there.display(),
+                    home.display()
+                )
+            );
+        }
+    }
+
+    /// The home folder can hold workbooks already. Two such folders moved into one would lose some.
+    #[test]
+    fn the_warning_never_sends_workbooks_into_a_folder_that_holds_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = made(dir.path(), "scoop/apps/alephgrid/0.7.0");
+        let there = made(&here, "alephgrid-data");
+        let home = made(dir.path(), "home/ann");
+        made(&home, "alephgrid-data");
+        assert_eq!(choose(&here, Some(home.clone())), Path::new(HERE));
+        assert_eq!(
+            tell(&here, Path::new(HERE), false, Some(home)).unwrap(),
+            format!(
+                "Your workbooks are in a folder that Scoop can delete when it updates or removes Alephgrid. Stop Alephgrid, move {} to another folder, and name its new place with --data-dir.",
+                there.display()
+            )
+        );
+    }
+
+    /// Scoop makes the folder and the link before the first start, so there can be nothing in it yet.
+    #[test]
+    fn a_link_to_a_safe_place_is_used_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = made(dir.path(), "home/ann");
+        let here = made(dir.path(), "scoop/apps/alephgrid/0.7.1");
+        link(&made(dir.path(), "scoop/persist/alephgrid/alephgrid-data"), &here.join("alephgrid-data"));
+        assert_eq!(choose(&here, Some(home.clone())), Path::new(HERE));
+        assert_eq!(tell(&here, Path::new(HERE), false, Some(home)), None);
+    }
+
+    /// A link into the folder of a package manager saves nothing. Nor does it save the workbooks to move
+    /// the link, so the warning speaks of the folder behind it.
+    #[test]
+    fn a_link_to_an_owned_place_gets_the_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = made(dir.path(), "home/ann");
+        let old = made(dir.path(), "scoop/apps/alephgrid/0.7.0/alephgrid-data");
+        for here in [made(dir.path(), "scoop/apps/alephgrid/0.7.1"), made(dir.path(), "Documents")] {
+            let way = here.join("alephgrid-data");
+            link(&old, &way);
+            assert_eq!(choose(&here, Some(home.clone())), Path::new(HERE));
+            assert_eq!(
+                tell(&here, Path::new(HERE), false, Some(home.clone())).unwrap(),
+                format!(
+                    "Your workbooks are in a folder that Scoop can delete when it updates or removes Alephgrid. Stop Alephgrid, move the folder behind the link {} to another folder, and name its new place with --data-dir.",
+                    way.display()
+                )
+            );
+        }
+    }
+
+    /// The drive behind a link can be unplugged. Other workbooks in its place would look like a loss.
+    #[test]
+    fn a_link_to_nothing_is_not_replaced_by_the_home_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = made(dir.path(), "home/ann");
+        let here = made(dir.path(), "scoop/apps/alephgrid/0.7.1");
+        let drive = made(dir.path(), "drive/workbooks");
+        link(&drive, &here.join("alephgrid-data"));
+        std::fs::remove_dir(&drive).unwrap();
+        assert!(!here.join("alephgrid-data").exists());
+        assert_eq!(choose(&here, Some(home)), Path::new(HERE));
+    }
+
+    /// As before, with the warning: a place that may go away is better than none.
+    #[test]
+    fn without_a_safe_home_folder_it_stays_where_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = made(dir.path(), "scoop/apps/alephgrid/0.7.1");
+        for home in [None, Some(PathBuf::new()), Some(dir.path().join("not-made")), Some(made(dir.path(), "scoop/apps/ann"))] {
+            assert_eq!(choose(&here, home.clone()), Path::new(HERE), "{home:?}");
+            // The server has made the folder by the time it says where it is.
+            let there = made(&here, "alephgrid-data");
+            let told = tell(&here, Path::new(HERE), false, home.clone()).expect("a warning");
+            assert!(told.contains("a folder that Scoop can delete") && told.contains("with --data-dir"), "{home:?}: {told}");
+            std::fs::remove_dir(there).unwrap();
+        }
+    }
+
+    #[test]
+    fn in_every_other_folder_nothing_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = made(dir.path(), "home/ann");
+        made(&home, "alephgrid-data");
+        for path in ["Documents", "Downloads/alephgrid-0.7.1-x86_64-pc-windows-msvc", "scoop/persist/alephgrid", "home/ann"] {
+            let here = made(dir.path(), path);
+            assert_eq!(choose(&here, Some(home.clone())), Path::new(HERE), "{path}");
+            assert_eq!(tell(&here, Path::new(HERE), false, Some(home.clone())), None, "{path}");
+        }
+        // The tests themselves run in an ordinary folder. `--help` shows this text, so every letter counts.
+        assert_eq!(default().to_str(), Some("./alephgrid-data"));
+    }
+
+    /// What a person names is used, and they hear only about a folder that can go away.
+    #[test]
+    fn a_named_folder_gets_the_warning_only_where_it_can_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = made(dir.path(), "home/ann");
+        let here = made(dir.path(), "scoop/apps/alephgrid/0.7.1");
+        for named in [made(dir.path(), "Documents/workbooks"), made(&home, "alephgrid-data")] {
+            assert_eq!(tell(&here, &named, true, Some(home.clone())), None, "{}", named.display());
+        }
+        let owned = made(&here, "mine");
+        for (from, named) in [(&here, Path::new("mine")), (&home, owned.as_path())] {
+            assert_eq!(
+                tell(from, named, true, Some(home.clone())).unwrap(),
+                format!(
+                    "Your workbooks are in a folder that Scoop can delete when it updates or removes Alephgrid. Stop Alephgrid, move {} to another folder, and name its new place with --data-dir.",
+                    owned.display()
+                )
+            );
+        }
+    }
+
+    /// All commands find the same workbooks only if each of them asks this module. `alephgrid
+    /// extensions` is one that no test can start, because it downloads.
+    #[test]
+    fn no_command_has_a_default_of_its_own() {
+        for (file, text) in [("main.rs", include_str!("main.rs")), ("governance/ledger.rs", include_str!("governance/ledger.rs"))] {
+            let own: Vec<_> = text.lines().enumerate().filter(|(_, l)| l.contains("alephgrid-data")).map(|(i, l)| format!("{file}:{}: {}", i + 1, l.trim())).collect();
+            assert!(own.is_empty(), "{own:#?}");
+        }
+    }
+}
