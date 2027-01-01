@@ -674,7 +674,8 @@ async fn a_change_during_the_first_build_of_stored_results_is_recalculated_too()
     // The build takes long enough to edit during it; should an edit miss it, a new table with a
     // first build of its own is tried with another delay.
     let mut hit = None;
-    for (n, delay) in [100, 40, 250, 10, 600].into_iter().enumerate() {
+    // Many delays: the edit has to land while the first build runs, and how long that takes depends on the machine.
+    for (n, delay) in [100, 40, 250, 10, 600, 20, 160, 400, 5, 1000, 70, 320].into_iter().enumerate() {
         let (table, name) = (format!("orders{n}"), format!("a{n}"));
         a.ok("create_table_from_query", json!({ "name": table, "sql": "SELECT i AS id, (i * 7919) % 200000 AS cid FROM range(1500000) t(i)" })).await;
         a.ok("add_formula_column", json!({ "table": table, "name": "who", "formula": "=XLOOKUP([@cid],customers[id],customers[name])", "language": "sheet" })).await;
