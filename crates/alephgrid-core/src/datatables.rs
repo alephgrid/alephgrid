@@ -428,11 +428,19 @@ impl Workbook {
     pub fn recalculate_data_tables(&mut self, sheet: u32) -> Result<Vec<DataTable>> {
         let mut all: SheetDataTables = self.thing(sheet)?;
         self.mutating("sheet_data_tables_recalculate", None, |wb| {
-            // One may read the results of another. Where the marks tell what a table reads, those are
-            // worked out again at the end of the change; in a workbook too large for that, here.
-            for _ in 0..3 {
-                let mut again = false;
+            // One may read the results of another, so go on until nothing changes: after as many rounds
+            // as there are tables, unless they read each other in a circle. In a large workbook that can be
+            // long: the rounds after the first have a limit, and Recalculate again goes on from there.
+            let most = if all.tables.len() == 1 { 1 } else { all.tables.len() + 1 };
+            let mut again = false;
+            let mut until = None;
+            'rounds: for _ in 0..most {
+                again = false;
                 for t in &mut all.tables {
+                    if until.is_some_and(late) {
+                        again = true;
+                        break 'rounds;
+                    }
                     let Some(values) = wb.data_table_values(sheet, t, ASKED_TIME)? else {
                         bail!("the data table {} takes too long to work out; use fewer values", crate::xlsxparts::area_ref(&t.area));
                     };
@@ -440,11 +448,18 @@ impl Workbook {
                     wb.derive(|wb| wb.with_sheets(|s| s.set(sheet, &inputs_of(t, &values))))?;
                     t.mark = wb.data_table_mark(sheet, t)?;
                     t.stale = false;
-                    again |= other && t.mark == wb.mark_of_now();
+                    again |= other;
                 }
-                if !again || all.tables.len() == 1 {
+                if !again {
                     break;
                 }
+                until.get_or_insert_with(|| Instant::now() + ASKED_TIME);
+            }
+            if again && most > 1 {
+                // Which of them no longer fit is found at the end of the change, where the marks tell
+                // what a table reads. In a workbook too large for that it may be any of them.
+                let now = wb.mark_of_now();
+                all.tables.iter_mut().for_each(|t| t.stale = t.mark == now);
             }
             wb.put_thing(sheet, &all)
         })?;
@@ -516,12 +531,15 @@ impl Workbook {
         let until = Instant::now() + FOLLOW_TIME;
         // Those on a hidden sheet follow as well: what is shown may read them.
         let _hidden = HiddenToo::new();
-        // A table may read the results of another.
-        for _ in 0..3 {
-            let mut changed = false;
+        // A table may read the results of another, so go on until nothing changes: after as many rounds as
+        // there are tables, unless they read each other in a circle.
+        let (mut rounds, mut tables_before) = (0, 0);
+        loop {
+            let (mut changed, mut tables) = (false, 0);
             let sheets = self.sheets().list();
             for info in sheets {
                 let mut all: SheetDataTables = self.thing(info.index)?;
+                tables += all.tables.len();
                 if all.tables.iter().all(|t| t.stale) {
                     continue;
                 }
@@ -533,6 +551,12 @@ impl Workbook {
                 let now = self.mark_of_now();
                 let due: Vec<usize> = (0..all.tables.len()).filter(|i| !all.tables[*i].stale && marks[*i].as_ref().unwrap_or(&now) != &all.tables[*i].mark).collect();
                 if due.is_empty() {
+                    continue;
+                }
+                if rounds > tables_before {
+                    // Still not at rest: these do not fit what they read.
+                    due.iter().for_each(|i| all.tables[*i].stale = true);
+                    self.put_thing(info.index, &all)?;
                     continue;
                 }
                 let bytes = self.sheets().for_trial("a data table");
@@ -560,6 +584,7 @@ impl Workbook {
             if !changed {
                 break;
             }
+            (rounds, tables_before) = (rounds + 1, tables);
         }
         self.data_tables_labelled()
     }

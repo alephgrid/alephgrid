@@ -116,8 +116,10 @@ and report the values as not final.
 1.5 seconds for all tables together, or more than 300,000 formulas in the workbook), its results stay as they
 were. They are marked, and so are the cells and rows that read them. Reading again never helps. A person must
 choose *Recalculate* on the sheet of the data table: in the message shown there, or *Recalculate tables* under
-*Data → What-if analysis → Data table…*. A hidden sheet must be shown first. The next change of something that
-the table reads can bring the marks back; with more than 300,000 formulas any change of a sheet does. An agent cannot do this. It should tell the person which cells are marked.
+*Data → What-if analysis → Data table…*. A hidden sheet must be shown first. Data tables that read each other may
+need it more than once, and those that read each other in a circle stay marked. The next change of something that
+the table reads can bring the marks back; with more than 300,000 formulas any change of a sheet does. An agent
+cannot do this. It should tell the person which cells are marked.
 
 `exact` is true when no cell waited, the result was not cut short (`truncated`), no Table in it was
 sorted or filtered by formula results that are out of date, and no column in it reads a cell that waits. In
@@ -132,7 +134,8 @@ Some earlier values are not marked yet, and are given as exact:
 - cells at the end of a long chain of formulas that runs up or to the left, over more than 40 cells;
 - in a workbook that is calculated by hand, cells that were not calculated since a change (#392);
 - in a workbook with more than 300,000 formulas on its visible sheets, or as many on hidden ones, cells that
-  read the results of a slow data table. Only the results themselves are marked there.
+  read the results of a slow data table, also results of another data table. Only the results of the slow data
+  table itself are marked there.
 
 Rows whose columns read such a cell are not marked either. Samples of values, key figures and checks do not say
 whether they wait.
