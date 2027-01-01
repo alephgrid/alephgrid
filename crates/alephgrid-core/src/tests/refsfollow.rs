@@ -725,6 +725,8 @@ const SPARE: u32 = 2;
 const NOTES: u32 = 3;
 const GOODS: u32 = 4;
 
+type Does = fn(&mut Workbook) -> anyhow::Result<()>;
+
 /// A range that gets shorter, and stays so when its row comes back, shows a wrong sum without any mark: that is worse
 /// than `#REF!`. What a deletion takes from a range and what Undo gives back belong together.
 #[test]
@@ -823,7 +825,7 @@ fn every_kind_of_formula_comes_back_with_the_row_that_it_read() {
 #[test]
 fn locked_formulas_follow_and_come_back() {
     let mut t = kinds();
-    for (sheet, locks) in [(FRONT, json!({ "ranges": [{ "area": area("A1:A14") }] })), (NOTES, json!({ "sheet": true })), (GOODS, json!({ "sheet": true }))] {
+    for (sheet, locks) in [(FRONT, json!({ "ranges": [{ "area": area("A1:A14") }] })), (NOTES, json!({ "sheet": true }))] {
         t.wb.set_sheet_locks(sheet, serde_json::from_value(locks).unwrap()).unwrap();
     }
     assert!(put(&mut t.wb, FRONT, &[("A1", "7")]).is_err(), "it is locked");
@@ -835,8 +837,55 @@ fn locked_formulas_follow_and_come_back() {
     none(&wrong);
 }
 
-/// Deletions on `Down`, one after the other. Each is undone from the last to the first and redone, in the workbook
-/// as it is and opened again, and every stage is as it was.
+/// A Table on a locked sheet keeps its results as it keeps its records. Its calculated column reads `Down!B2`, so nobody
+/// can delete that row or type another number into the cell, and nothing changes when somebody tries.
+#[test]
+fn a_row_that_a_locked_table_reads_cannot_be_deleted() {
+    let changes: [(&str, Does); 2] = [("row 2 deleted", |wb| lines(wb, DOWN, true, 2, -1)), ("3 typed into its cell", |wb| put(wb, DOWN, &[("B2", "3")]))];
+    let mut t = kinds();
+    t.wb.set_sheet_locks(GOODS, serde_json::from_value(json!({ "sheet": true })).unwrap()).unwrap();
+    let (before, was) = (all(&mut t.wb), fingerprint(&t.wb));
+    for (what, does) in changes {
+        let said = t.wb.acting_as("ana", does).map_or_else(|e| format!("{e:#}"), |()| "it is done".into());
+        assert!(said.starts_with("the table goods lies on a locked sheet; nothing was changed"), "{what}: {said}");
+        assert!(fingerprint(&t.wb) == was, "{what}: refused, and something changed");
+        none(&differ(&before, &all(&mut t.wb), exactly));
+    }
+}
+
+/// Ana does these one after the other. Each is undone from the last to the first and redone, in the workbook as it is
+/// and opened again. Tells what is not as it was at that stage, and whether the sheets are.
+fn one_after_the_other<F: Fn(&mut Workbook) -> anyhow::Result<()>>(t: &mut TempWb, what: &str, changes: impl IntoIterator<Item = F>) -> Vec<String> {
+    let look = |wb: &mut Workbook| -> Said {
+        let mut said = all(wb);
+        let sheets: Vec<String> = wb.sheets().list().into_iter().map(|s| s.name).collect();
+        said.insert("the sheets".into(), (sheets.join(", "), String::new()));
+        said
+    };
+    let mut stages = vec![look(&mut t.wb)];
+    for does in changes {
+        t.wb.acting_as("ana", does).unwrap();
+        stages.push(look(&mut t.wb));
+    }
+    let (last, mut wrong) = (stages.len() - 1, Vec::new());
+    for (round, redo) in [("undone", false), ("redone", true), ("undone, opened again", false)] {
+        for step in 0..last {
+            if round.ends_with("again") {
+                t.reopen();
+            }
+            let done = flip(&mut t.wb, "ana", None, redo);
+            let stage = if redo { step + 1 } else { last - 1 - step };
+            if !matches!(done, Ok(Some(_))) {
+                wrong.push(format!("{what}, {round} to {stage}: {done:?}"));
+                return wrong;
+            }
+            wrong.extend(differ(&stages[stage], &look(&mut t.wb), exactly).iter().map(|d| format!("{what}, {round} to {stage}: {d}")));
+        }
+    }
+    wrong
+}
+
+/// Deletions on `Down`: every stage comes back as it was.
 #[test]
 fn several_deletions_come_back_one_after_the_other() {
     const ROWS: bool = true;
@@ -849,27 +898,33 @@ fn several_deletions_come_back_one_after_the_other() {
     ];
     let mut wrong = Vec::new();
     for (number, story) in (1..).zip(stories) {
-        let mut t = kinds();
-        let mut stages = vec![all(&mut t.wb)];
-        for (rows, first, count) in *story {
-            t.wb.acting_as("ana", |wb| lines(wb, DOWN, *rows, *first, *count)).unwrap();
-            stages.push(all(&mut t.wb));
-        }
-        let last = story.len();
-        'all: for (round, redo) in [("undone", false), ("redone", true), ("undone, opened again", false)] {
-            for step in 0..last {
-                if round.ends_with("again") {
-                    t.reopen();
-                }
-                let done = flip(&mut t.wb, "ana", None, redo);
-                let stage = if redo { step + 1 } else { last - 1 - step };
-                if !matches!(done, Ok(Some(_))) {
-                    wrong.push(format!("story {number}, {round} to {stage}: {done:?}"));
-                    break 'all;
-                }
-                wrong.extend(differ(&stages[stage], &all(&mut t.wb), exactly).iter().map(|d| format!("story {number}, {round} to {stage}: {d}")));
-            }
-        }
+        let changes = story.iter().map(|(rows, first, count)| move |wb: &mut Workbook| lines(wb, DOWN, *rows, *first, *count));
+        wrong.extend(one_after_the_other(&mut kinds(), &format!("story {number}"), changes));
+    }
+    none(&wrong);
+}
+
+/// What reads a deleted sheet waits for one with its name, and so it goes over to the next sheet that gets the name: a
+/// new one, or one that was there. When that is undone, what waited does not go along to the sheet's earlier name. It
+/// waits again, and it reads its own sheet as soon as that is back. What read the other sheet all the time still does.
+#[test]
+fn what_waits_for_a_deleted_sheet_reads_it_again_and_no_other() {
+    const REPORT_DELETED: Does = |wb| wb.delete_sheet(1);
+    let stories: [(&str, &[Does]); 2] = [
+        ("a new sheet called Report", &[REPORT_DELETED, |wb| wb.with_sheets(|s| s.create("").map(|_| ())), |wb| wb.with_sheets(|s| s.rename(2, "Report"))]),
+        ("Other called Report", &[REPORT_DELETED, |wb| wb.with_sheets(|s| s.rename(1, "Report"))]),
+    ];
+    let mut wrong = Vec::new();
+    for (what, story) in stories {
+        let mut t = TempWb::new();
+        t.wb.with_sheets(|s| ["Front", "Report", "Other"].iter().try_for_each(|name| s.create(name).map(|_| ()))).unwrap();
+        put(&mut t.wb, 1, &[("A1", "7"), ("A2", "5")]).unwrap();
+        put(&mut t.wb, 2, &[("A1", "500"), ("A2", "100")]).unwrap();
+        t.wb.with_sheets(|s| s.define_name("amount", None, "=Report!$A$1")).unwrap();
+        put(&mut t.wb, FRONT, &[("A1", "=Report!A1*2"), ("A2", "=SUM(Report!A1:A2)"), ("A3", "=amount*3"), ("A4", "=Other!A1*2"), ("A5", "=Report!A1+Other!A1")]).unwrap();
+        let start = all(&mut t.wb);
+        assert_eq!(["A1", "A2", "A3", "A4", "A5"].map(|cell| start[&format!("Front!{cell}")].1.as_str()), ["14", "12", "21", "1000", "507"]);
+        wrong.extend(one_after_the_other(&mut t, what, story));
     }
     none(&wrong);
 }
@@ -879,12 +934,12 @@ struct Between {
     ben: &'static str,
     /// It has nothing to do with what the deletion changes, so it does not stand in the way.
     apart: bool,
-    does: fn(&mut Workbook) -> anyhow::Result<()>,
+    does: Does,
     /// What he wrote himself says this once the row is back above the cells that it reads.
     then: &'static [(&'static str, &'static str, &'static str)],
 }
 
-const fn over(ben: &'static str, does: fn(&mut Workbook) -> anyhow::Result<()>) -> Between {
+const fn over(ben: &'static str, does: Does) -> Between {
     Between { ben, apart: false, does, then: &[] }
 }
 
