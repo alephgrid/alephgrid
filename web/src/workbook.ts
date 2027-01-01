@@ -373,6 +373,10 @@ export class WorkbookScreen {
   private busyEl = el("div", { class: "busy", hidden: true });
   /** Shown when the workbook cannot be opened (incompatible, held elsewhere, no capacity). */
   private failureEl = el("div", { class: "fatal workbook-failure", role: "alert", hidden: true });
+  /** Set while it says there that the workbook is paused. Aborted: a key does not open it any more. */
+  private pauseShown: AbortController | null = null;
+  /** When the person pressed a key or the pointer last. */
+  private usedAt = 0;
   /** Toolbar buttons that act on the current Table. */
   private tableButtons: HTMLButtonElement[] = [];
   /** The Table's own tools at the toolbar's right end, while the selection is in one: its name
@@ -1223,10 +1227,13 @@ export class WorkbookScreen {
     this.commands.register(...this.printing.commands());
     this.gridWrap.append(this.outline.columns, this.outline.rows, this.grid.host, this.totals.el, this.imagesLayer.el, this.shapesLayer.el, this.slicersLayer.el, this.chartsLayer.el, this.printing.breaks.el, this.busyEl, this.keepingSaid, this.failureEl, this.findBar.el, this.overNotes = el("div", { class: "over-notes" }, this.refusedNote, this.elsewhere));
     this.root = this.render();
+    for (const type of ["keydown", "pointerdown"]) this.root.addEventListener(type, () => { this.usedAt = Date.now(); }, true);
     this.titleEl.textContent = meta.name;
     this.rpc.onSaveState = () => this.renderStatus();
     this.rpc.onStatus = (s) => {
-      this.setStatus(this.rpc.isPaused && s !== "open" ? "paused" : s);
+      const paused = this.rpc.isPaused && s !== "open";
+      this.setStatus(paused ? "paused" : s);
+      if (paused) void this.pause(); else this.endPause();
       if (s === "open") { this.failureEl.hidden = true; this.undoLog.refresh(); }
     };
     this.rpc.onEvent = (e) => this.onEvent(e);
@@ -1335,43 +1342,58 @@ export class WorkbookScreen {
   }
 
   /**
-   * The server closed this workbook's compute after a time without activity (7.16): stop
-   * reconnecting, say what is kept, and resume when the person continues.
+   * The server closed this workbook's compute after a time without activity (7.16), and no change
+   * waits to be sent (for one the page connects again by itself, see `Rpc.pause`): say what is
+   * kept, and resume when the person continues.
    */
   private async pause(): Promise<void> {
-    this.rpc.pause();
-    this.setStatus("paused");
     let status: RuntimeStatus | null = null;
     try { status = await api.runtime(this.meta.id); } catch { /* say it without the numbers */ }
-    if (this.disposed || !this.rpc.isPaused) return;
+    if (this.disposed || !this.rpc.isPaused || this.pauseShown) return;
+    // The message takes the keyboard. Who is typing keeps it, and the workbook is opened again: the
+    // entry would end in the middle of a word, and the rest of it would replace what was saved.
+    if (this.typing() && Date.now() - this.usedAt < 60_000) { this.rpc.reconnectNow(); return; }
+    // What was typed earlier and left open is sent, which ends the pause too. A refused entry stays
+    // open, and so does the bar under a dialog that writes into it.
+    const left = !!document.querySelector("[aria-modal=true]") || this.leaveTyped();
+    if (!this.rpc.isPaused) return;
     // Nothing behind the message can be used, so nothing behind it looks as if it could.
     this.toolbarEl.toggleAttribute("inert", true);
-    this.formulaInput.value = "";
-    this.cellRef.textContent = "";
+    if (!this.typing()) { this.formulaInput.value = ""; this.cellRef.textContent = ""; }
+    const { signal } = this.pauseShown = new AbortController();
     const resume = (e?: Event) => {
       if (e instanceof KeyboardEvent && ["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;
-      this.root.removeEventListener("keydown", resume, true);
-      this.root.removeEventListener("pointerdown", resume, true);
+      this.pauseShown?.abort();
       void this.resume();
     };
+    const state = this.rpc.saveState === "failed" ? "lost" : this.hasUnsaved() || this.typed() ? "waiting" : "saved";
     this.failureEl.replaceChildren(
       el("h2", {}, "This workbook is paused"),
-      el("p", {}, pausedText(status)),
+      el("p", {}, pausedText(status, state)),
       el("div", { class: "empty-actions" }, el("button", { class: "btn btn-primary", onclick: () => resume() }, "Open again")),
     );
     this.failureEl.hidden = false;
-    this.failureEl.querySelector("button")?.focus();
-    this.root.addEventListener("keydown", resume, true);
-    this.root.addEventListener("pointerdown", resume, true);
+    if (left) this.failureEl.querySelector("button")?.focus();
+    for (const type of ["keydown", "pointerdown"]) this.root.addEventListener(type, resume, { capture: true, signal });
   }
 
   private async resume(): Promise<void> {
-    const ready = await waitForCompute(this.meta.id, this.failureEl, () => this.goHome(), () => !this.disposed);
-    if (!ready || this.disposed) return;
+    // A change that is made meanwhile brings the page back before this does.
+    const ready = await waitForCompute(this.meta.id, this.failureEl, () => this.goHome(), () => !this.disposed && this.rpc.isPaused);
+    if (ready && !this.disposed) this.rpc.reconnectNow();
+  }
+
+  /** The page connects again, for the person or for a change that waits: what the message took away
+   *  is back in the same step. */
+  private endPause(): void {
+    if (!this.pauseShown) return;
+    this.pauseShown.abort();
+    this.pauseShown = null;
+    this.failureEl.hidden = true;
     this.toolbarEl.toggleAttribute("inert", false);
-    this.rpc.reconnectNow();
     this.onSelection(this.grid.selection(), this.grid.active);
-    this.grid.focus();
+    // An entry that is open, or a dialog over the cells, keeps the keyboard.
+    if (!this.typing() && !document.querySelector("[aria-modal=true]")) this.grid.focus();
   }
 
   private leaveDeleted(): void {
@@ -4549,9 +4571,14 @@ export class WorkbookScreen {
     try {
       problem = await this.rpc.call("sheet_check_formula", { sheet, row: origin.r, column: origin.c, formula: whole });
     } catch (e) {
-      if (this.active?.id === origin.sheet) toastError(e);
-      else this.keepDraft(origin, value, value.length, `Formula not saved: ${clause((e as Error).message)} Correct it, or press Escape to discard it.`);
-      return null;
+      if ((e as RpcError).code !== "unavailable") {
+        if (this.active?.id === origin.sheet) toastError(e);
+        else this.keepDraft(origin, value, value.length, `Formula not saved: ${clause((e as Error).message)} Correct it, or press Escape to discard it.`);
+        return null;
+      }
+      // The connection was lost before the answer, and the formula is not lost with it: it is kept and
+      // sent like any change. One that does not parse shows an error in its cell, with what was typed.
+      problem = null;
     } finally {
       // The change itself is sent before this runs.
       window.setTimeout(sent);
@@ -7800,8 +7827,9 @@ export class WorkbookScreen {
         break;
       case "workbook_closed":
         // The server ends the connection next; the reconnect reopens views and refetches,
-        // and changes not yet acknowledged are resent. An idle workbook waits for the person.
-        if (e.reason === "idle") { void this.pause(); break; }
+        // and changes not yet acknowledged are resent. An idle workbook waits for the person, unless
+        // a change waits to be sent: that is known when the connection has ended (see `onStatus`).
+        if (e.reason === "idle") { this.rpc.pause(); break; }
         this.setStatus("connecting");
         if (e.reason === "shutdown") toast("Alephgrid was stopped. This window reconnects when it runs again; what you see stays.", "info", 8000);
         if (e.reason === "restarting") {

@@ -334,10 +334,13 @@ const READS = new Set<OpName>([
 ]);
 /** Backoff before retrying a read the server refused as "overloaded". */
 const OVERLOAD_RETRIES = [200, 400, 800];
-/** Changes kept across a dropped connection: how long, and how many. */
+/** Changes kept across a dropped connection: how long, and how many. Not longer, because others go on
+ *  with the workbook meanwhile. A typed value is checked against what its cell showed; a fill, a paste
+ *  or a format is not, so one that comes late could replace their newer work. */
 const MUTATION_KEEP_MS = 30_000;
-/** On this computer the server comes back when its owner starts it again: wait longer for it. The
- *  workbook remembers every change by its id, so a late second try still applies once. */
+/** On this computer the server comes back when its owner starts it again: wait longer for it. Hardly
+ *  anybody else works in the workbook meanwhile, and it remembers a change by its id (for its last
+ *  10,000 revisions), so a late second try still applies once. */
 const LOCAL_KEEP_MS = 60 * 60_000;
 const MUTATION_KEEP_MAX = 100;
 
@@ -404,7 +407,8 @@ export class Rpc {
   private opened = false;
   private retry = 0;
   private retryTimer = 0;
-  /** Not reconnecting until `reconnectNow` (the workbook was paused while idle). */
+  /** Not reconnecting until `reconnectNow`, or until a change waits to be sent (the workbook was
+   *  paused while idle). */
   private paused = false;
   session = 0;
   /** The revision of the latest change this page made: the number of its step to undo. */
@@ -475,7 +479,6 @@ export class Rpc {
     return new Promise((resolve, reject) => {
       const proto = location.protocol === "https:" ? "wss" : "ws";
       const url = `${proto}://${location.host}/ws/${seg(this.workbookId)}`;
-      this.onStatus("connecting");
       const local = localSecret();
       const ws = local ? new WebSocket(url, [`alephgrid-local.${local}`]) : new WebSocket(url);
       let opened = false;
@@ -501,6 +504,8 @@ export class Rpc {
         this.drops++;
         for (const p of this.connecting.splice(0)) p.reject(new RpcError("not connected", "unavailable"));
         this.dropped();
+        // A change waits: come back for it, also to a workbook that was closed for being idle.
+        if (this.kept.length) this.paused = false;
         this.onStatus("closed");
         this.notifySave();
         if (!opened) {
@@ -513,6 +518,8 @@ export class Rpc {
         }
       };
       this.ws = ws;
+      // Said last: what the screen asks for on hearing it is sent when the socket opens.
+      this.onStatus("connecting");
     });
   }
 
@@ -532,7 +539,8 @@ export class Rpc {
     ws.close();
   }
 
-  /** Stop reconnecting by itself until `reconnectNow`: the server closed an idle workbook. */
+  /** Stop reconnecting by itself: the server closed an idle workbook. It lasts until `reconnectNow`,
+   *  and ends by itself when a change waits as the connection ends, or comes later. */
   pause(): void {
     this.paused = true;
     clearTimeout(this.retryTimer);
@@ -588,7 +596,11 @@ export class Rpc {
     return new Promise<Results[O]>((resolve, reject) => {
       const p: Pending = { frame, mutation, attempt: 0, opts, resolve, reject };
       if (this.ws?.readyState === WebSocket.OPEN) this.send(p);
-      else if (mutation && this.opened && !this.closed) this.keep(p);
+      else if (mutation && this.opened && !this.closed) {
+        this.keep(p);
+        // Nobody tries to connect to a paused workbook, and now there is a reason to.
+        if (this.paused) this.reconnectNow();
+      }
       // Still connecting (a just-loaded page, or a reconnect in progress): send it once the
       // socket opens, or fail if this attempt fails.
       else if (this.ws?.readyState === WebSocket.CONNECTING && !this.closed) this.connecting.push(p);
