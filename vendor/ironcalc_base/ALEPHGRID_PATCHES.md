@@ -491,7 +491,7 @@ Regression: alephgrid-core `tests::sheetcomesback`, `tests::hiddenundo`, `tests:
 
 ## The engine's own suite (25 December 2026)
 
-Last rerun on 31 December 2026, with every patch above: 2788 pass, none fails, 8 ignored (as upstream).
+Last rerun on 2 January 2027, with every patch above: 2788 pass, none fails, 8 ignored (as upstream).
 Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
 `fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
 sheet without meaning to; that case has its own test now).
