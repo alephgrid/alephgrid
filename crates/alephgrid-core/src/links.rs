@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::formula_route::{gather, tracked, tracker, Inputs, Places, Reads, Router};
 use crate::reads::Db;
-use crate::sheets::{Anchor, SlotCell, LINK_SHEET};
+use crate::sheets::{Anchor, Feeding, SlotCell, LINK_SHEET};
 use crate::storage::{self, Link};
 use crate::table_formula::{references, rewrite_cells, CellRef, CellValue, Reference};
 use crate::workbook::{Mutation, Workbook};
@@ -32,6 +32,11 @@ pub(crate) fn cells_read(formula: &str) -> Vec<CellRef> {
     references(formula).map(|refs| refs.into_iter().filter_map(|r| match r { Reference::Cell { cell, .. } => Some(cell), _ => None }).collect()).unwrap_or_default()
 }
 
+/// A cell as [`CellRef::same`] compares it.
+fn place(c: &CellRef) -> (String, u32, u32) {
+    (c.sheet.to_lowercase(), c.row, c.column)
+}
+
 /// The tables a formula reads whole columns of (lowercase).
 pub(crate) fn tables_read(formula: &str) -> Vec<String> {
     references(formula)
@@ -46,14 +51,40 @@ pub(crate) fn sheets_read(formula: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What a cell says whose formula lost a reference.
+const LOST: &str = "a cell this formula reads is gone, or an earlier version lost track of it: enter the reference again where the formula says #REF!";
+
+/// What the slots of a circle show.
+pub(crate) const CIRCLE: &str = "#CIRC!";
+/// And what they say.
+const ROUND: &str = "circular reference: this formula depends on its own value through the Tables and cells it reads. Change one of them, or this formula";
+
+/// Whether a table cell was found in a circle that an earlier version accepted ([`crate::mend`]).
+pub(crate) fn is_circle(c: &storage::TableCell) -> bool {
+    matches!(&c.value, Some(CellValue::Error(e)) if e == CIRCLE)
+}
+
+/// See [`Workbook::slots_fed`].
+pub(crate) struct Fed {
+    pub edges: BTreeMap<u32, BTreeSet<u32>>,
+    /// Too much is behind hidden sheets to follow all of it: there can be a circle more.
+    pub partly: bool,
+}
+
 /// Why table cells have no value, by slot.
 pub(crate) fn refusals(cells: &[storage::TableCell]) -> HashMap<u32, String> {
-    cells.iter().filter_map(|c| match &c.value { Some(CellValue::Refused(why)) => Some((c.slot, why.clone())), _ => None }).collect()
+    let why = |c: &storage::TableCell| match &c.value {
+        Some(CellValue::Refused(why)) => Some(why.clone()),
+        Some(CellValue::Error(e)) if e == "#REF!" && crate::table_formula::lost_reference(&c.formula) => Some(LOST.to_string()),
+        _ if is_circle(c) => Some(ROUND.to_string()),
+        _ => None,
+    };
+    cells.iter().filter_map(|c| Some((c.slot, why(c)?))).collect()
 }
 
 /// What one pass over the anchors changed.
 #[derive(Default)]
-struct Delta {
+pub(crate) struct Delta {
     /// Linked cells whose saved value changed.
     cells: Vec<CellRef>,
     /// Tables (lowercase) whose formulas read those cells or were rewritten.
@@ -211,7 +242,7 @@ impl Workbook {
     /// Turn formulas that point into a Table without being table cells into table cells. A
     /// typed formula is routed as it is entered; these came with a copy, a fill, an import,
     /// an undo, or a Table that was put over cells formulas already read.
-    fn route_strays(&mut self, places: &Places, digest: u64) -> Result<()> {
+    pub(crate) fn route_strays(&mut self, places: &Places, digest: u64) -> Result<()> {
         let moved = self.sheets().set_table_areas(places.areas(), places.area_names());
         if moved && self.sheets().reevaluate() {
             self.sheet_epoch += 1;
@@ -360,7 +391,9 @@ impl Workbook {
         let readers = self.db().table_readers()?;
         let at: HashMap<u32, &CellRef> = placed.iter().map(|p| (p.slot, &p.cell)).collect();
         let mut reads: HashMap<u32, Reads> = cells.iter().filter(|c| in_use.contains(&c.slot)).map(|c| (c.slot, places.reads(&c.formula, at.get(&c.slot).copied()))).collect();
-        self.check_cross_cycles(&reads, &placed, &in_use, &readers)?;
+        let held_back = self.unmended.clone().unwrap_or_default();
+        let (mut circle, partly) = self.check_cross_cycles(&cells, &reads, &placed, &in_use, &readers)?;
+        waiting.retain(|slot, _| !circle.contains(slot) && !held_back.contains(slot));
         let from_rows = self.asked_from_rows(&placed)?;
         self.forget_kept(from_rows.iter().filter_map(|slot| reads.get(slot)), &readers);
         let mut carried = self.carry_over(places)?;
@@ -384,16 +417,39 @@ impl Workbook {
         let mut rewritten = delta.slots;
         let mut wrote = !rewritten.is_empty();
         let rounds = in_use.len() + 2;
+        // A circle too far behind hidden sheets to be found: what goes on changing shows `#CIRC!`. Then each
+        // is worked out by itself, with the others as they are. One that this reaches again feeds itself and
+        // stays in the circle; another only read it, and has a value of its own.
+        let mut marked: std::collections::VecDeque<u32> = Default::default();
+        if partly {
+            let known: Vec<u32> = cells.iter().filter(|c| is_circle(c) && in_use.contains(&c.slot) && !circle.contains(&c.slot)).map(|c| c.slot).collect();
+            // Those that take long are worked out after the change, like others.
+            if !self.put_off(known.iter().filter_map(|slot| reads.get(slot)), false)? {
+                circle.extend(&known);
+                marked.extend(known);
+            }
+        }
+        let mut tried: BTreeSet<u32> = marked.iter().copied().collect();
+        let mut trying: Option<u32> = None;
+        // Rounds since all was at rest.
+        let mut unrest = 0;
         for round in 0.. {
             for c in cells.iter().filter(|c| rewritten.contains(&c.slot) && in_use.contains(&c.slot)) {
                 reads.insert(c.slot, places.reads(&c.formula, at.get(&c.slot).copied()));
             }
-            let stale: Vec<usize> = cells.iter().enumerate().filter(|(_, c)| in_use.contains(&c.slot) && {
+            let reached = |r: &Reads| r.tables.iter().any(|t| dirty.contains(t)) || r.cells.iter().any(|r| changed_cells.iter().any(|x| x.same(r)));
+            let itself = trying.filter(|slot| !rewritten.contains(slot) && reads.get(slot).is_some_and(reached));
+            if let Some(slot) = itself {
+                circle.insert(slot);
+                waiting.remove(&slot);
+                trying = None;
+            }
+            let stale: Vec<usize> = cells.iter().enumerate().filter(|(_, c)| in_use.contains(&c.slot) && !circle.contains(&c.slot) && !held_back.contains(&c.slot) && {
                 let r = &reads[&c.slot];
                 c.value.is_none()
                     || rewritten.contains(&c.slot)
                     || r.always
-                    || (round == 0 && from_rows.contains(&c.slot))
+                    || (round == 0 && (from_rows.contains(&c.slot) || is_circle(c)))
                     || (round == 0 && viewed.get(&c.slot) != Some(&r.view))
                     || r.tables.iter().any(|t| dirty.contains(t) && !(round == 0 && carried.spares(t, r)))
                     || r.cells.iter().any(|r| changed_cells.iter().any(|x| x.same(r)))
@@ -444,16 +500,47 @@ impl Workbook {
                     }
                 }
             }
+            if let Some(slot) = itself {
+                writes.push((slot, CellValue::Error(CIRCLE.into())));
+                inputs.push((slot, Inputs::default()));
+            }
+            storage::set_table_cell_values(&self.conn, &writes)?;
             for (slot, value) in &writes {
-                storage::set_table_cell_value(&self.conn, *slot, value)?;
                 if let Some(c) = index.get(slot).and_then(|i| cells.get_mut(*i)) {
                     c.value = Some(value.clone());
                 }
             }
-            if writes.is_empty() {
-                break;
+            unrest += 1;
+            // Results stored after a change that keep making others wait, too, are in such a circle.
+            let chased = partly && writes.is_empty() && self.chained > in_use.len() + 2 && !waiting.is_empty();
+            if chased {
+                writes = waiting.keys().filter(|slot| in_use.contains(slot)).map(|slot| (*slot, CellValue::Error(CIRCLE.into()))).collect();
+                waiting.clear();
             }
-            if round + 1 >= rounds {
+            if writes.is_empty() {
+                let Some(slot) = marked.pop_front() else { break };
+                circle.remove(&slot);
+                trying = Some(slot);
+                (dirty, changed_cells, rewritten, unrest) = (BTreeSet::new(), Vec::new(), BTreeSet::from([slot]), 0);
+                continue;
+            }
+            if chased || unrest >= rounds && partly {
+                // An earlier version took the circle, so it stands against no change.
+                writes.iter_mut().for_each(|(_, v)| *v = CellValue::Error(CIRCLE.into()));
+                storage::set_table_cell_values(&self.conn, &writes)?;
+                for (slot, value) in &writes {
+                    if let Some(c) = index.get(slot).and_then(|i| cells.get_mut(*i)) {
+                        c.value = Some(value.clone());
+                    }
+                    circle.insert(*slot);
+                    if !chased && tried.insert(*slot) {
+                        marked.push_back(*slot);
+                    }
+                }
+                waiting.retain(|slot, _| !circle.contains(slot));
+                inputs = writes.iter().map(|(slot, _)| (*slot, Inputs::default())).collect();
+                (trying, unrest) = (None, 0);
+            } else if unrest >= rounds {
                 bail!("the values of sheet cells and the tables they read kept changing; check for a circular reference through INDIRECT or OFFSET");
             }
             self.sheets().set_refusals(refusals(&cells));
@@ -483,9 +570,9 @@ impl Workbook {
             self.save_sheets()?;
         }
         if !self.doubted.is_empty() {
-            waiting.extend(cells.iter().filter(|c| reads.get(&c.slot).is_some_and(|r| self.doubts(r))).map(|c| (c.slot, self.txn_revision)));
+            waiting.extend(cells.iter().filter(|c| !circle.contains(&c.slot) && reads.get(&c.slot).is_some_and(|r| self.doubts(r))).map(|c| (c.slot, self.txn_revision)));
         }
-        waiting.extend(self.unsaved.iter().filter(|slot| in_use.contains(slot)).map(|slot| (*slot, self.txn_revision)));
+        waiting.extend(self.unsaved.iter().filter(|slot| in_use.contains(slot) && !held_back.contains(slot)).map(|slot| (*slot, self.txn_revision)));
         // This change worked out results that a calculation by hand waits for. They are read once
         // more: what reads them is worked out as they are stored, not within an edit.
         if !self.asked.is_empty() && self.sheets().calculation().options.manual {
@@ -525,10 +612,46 @@ impl Workbook {
         self.shared().routed.lock().unwrap_or_else(|e| e.into_inner()).forget(of);
     }
 
-    /// Refuse circular references between table cells: a table cell reads tables (and the
-    /// tables those read), whose formulas read sheet cells, which may depend on table cells
-    /// through sheet formulas; the cells a table cell reads directly count too.
-    fn check_cross_cycles(&self, slot_reads: &HashMap<u32, Reads>, placed: &[SlotCell], in_use: &BTreeSet<u32>, readers: &HashMap<String, Vec<String>>) -> Result<()> {
+    /// Refuse circular references between table cells ([`Self::slots_fed`]). A circle that an earlier
+    /// version accepted is there already and shows as one: it does not stand against changes, and
+    /// its slots are given back.
+    fn check_cross_cycles(&self, cells: &[storage::TableCell], slot_reads: &HashMap<u32, Reads>, placed: &[SlotCell], in_use: &BTreeSet<u32>, readers: &HashMap<String, Vec<String>>) -> Result<(BTreeSet<u32>, bool)> {
+        let Fed { edges, partly } = self.slots_fed(slot_reads, placed, in_use, readers)?;
+        // Those of a failed check too: the circle can be an old one that is not marked yet.
+        let known: BTreeSet<u32> = cells.iter().filter(|c| is_circle(c)).map(|c| c.slot).chain(self.unmended.iter().flatten().copied()).collect();
+        let mut out = BTreeSet::new();
+        for circle in crate::mend::circles(&edges) {
+            if circle.is_subset(&known) {
+                out.extend(circle);
+                continue;
+            }
+            let name = |slot: u32| placed.iter().find(|p| p.slot == slot).map(|p| p.cell.text((false, false))).unwrap_or_else(|| format!("table cell {slot}"));
+            let start = *circle.iter().find(|s| !known.contains(s)).unwrap_or(&0);
+            // The shortest way round.
+            let mut from: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut queue = std::collections::VecDeque::from([start]);
+            while let Some(s) = queue.pop_front().filter(|_| !from.contains_key(&start)) {
+                for n in edges.get(&s).into_iter().flatten().filter(|n| circle.contains(n)) {
+                    from.entry(*n).or_insert_with(|| { queue.push_back(*n); s });
+                }
+            }
+            let mut path = vec![start];
+            while let Some(s) = path.last().and_then(|s| from.get(s)).filter(|_| path.len() == 1 || path.last() != Some(&start)) {
+                path.push(*s);
+            }
+            path.reverse();
+            if path.len() == 2 {
+                bail!("circular reference: {} depends on its own value through the tables and sheet cells its formula reads", name(start));
+            }
+            bail!("circular reference: {} (through the tables and sheet cells their formulas read)", path.into_iter().map(name).collect::<Vec<_>>().join(" → "));
+        }
+        Ok((out, partly))
+    }
+
+    /// The slots that feed each slot: a table cell reads tables (and the tables those read), whose
+    /// formulas read sheet cells, which may depend on table cells through sheet formulas; the cells
+    /// a table cell reads directly count too.
+    pub(crate) fn slots_fed(&self, slot_reads: &HashMap<u32, Reads>, placed: &[SlotCell], in_use: &BTreeSet<u32>, readers: &HashMap<String, Vec<String>>) -> Result<Fed> {
         // Tables each table reads, from who reads whom.
         let mut reads: HashMap<String, Vec<String>> = HashMap::new();
         for (read, by) in readers {
@@ -540,63 +663,50 @@ impl Workbook {
         for (t, _, f) in self.all_sheet_formulas()? {
             table_cells.entry(t.to_lowercase()).or_default().extend(cells_read(&f));
         }
+        // 0.6.0 did not look at formulas on hidden sheets. One of those with too many cells to
+        // follow must not stand against every change of a workbook that was fine.
+        let hidden: HashSet<u32> = {
+            let sheets = self.sheets();
+            let mut shown: HashMap<&str, bool> = HashMap::new();
+            placed.iter().filter(|p| !*shown.entry(p.cell.sheet.as_str()).or_insert_with(|| sheets.visible_sheet(&p.cell.sheet).is_some())).map(|p| p.slot).collect()
+        };
+        // What feeds the cells that Tables read, by the Tables: many formulas read the same.
+        let mut through: HashMap<Vec<String>, Feeding> = HashMap::new();
         let mut edges: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        let mut partly = false;
         for (slot, own) in slot_reads {
-            let mut tables: BTreeSet<String> = own.tables.iter().cloned().collect();
-            let mut stack: Vec<String> = tables.iter().cloned().collect();
-            while let Some(t) = stack.pop() {
-                for r in reads.get(&t).into_iter().flatten() {
-                    if tables.insert(r.clone()) {
-                        stack.push(r.clone());
+            let mut first = own.tables.to_vec();
+            first.sort_unstable();
+            let of_tables = through.entry(first).or_insert_with_key(|first| {
+                let mut tables: BTreeSet<String> = first.iter().cloned().collect();
+                let mut stack = first.clone();
+                while let Some(t) = stack.pop() {
+                    for r in reads.get(&t).into_iter().flatten() {
+                        if tables.insert(r.clone()) {
+                            stack.push(r.clone());
+                        }
                     }
                 }
+                let feed: Vec<CellRef> = tables.iter().flat_map(|t| table_cells.get(t).cloned().unwrap_or_default()).collect();
+                if feed.is_empty() { Feeding::default() } else { self.sheets().slots_feeding(&feed, &[]) }
+            });
+            let own_cells = if own.cells.is_empty() { Feeding::default() } else { self.sheets().slots_feeding(&own.cells, &[]) };
+            let mut feeds = BTreeSet::new();
+            for found in [&*of_tables, &own_cells] {
+                feeds.extend(found.slots.iter().copied());
+                partly |= found.partly;
+                if let Some(why) = found.refused.as_ref().filter(|_| !hidden.contains(slot)) {
+                    bail!("{why}");
+                }
             }
-            let mut feed = own.cells.clone();
-            for t in &tables {
-                feed.extend(table_cells.get(t).cloned().unwrap_or_default());
-            }
-            if feed.is_empty() && own.ranges.is_empty() {
-                edges.insert(*slot, BTreeSet::new());
-                continue;
-            }
-            let mut feeds = self.sheets().slots_feeding(&feed, &[]).map_err(|e| anyhow!("{e}"))?;
             // Ranges of ordinary cells are followed when there are few enough; the sheet engine
             // finds a circle through the others itself.
             if !own.ranges.is_empty() {
-                feeds.extend(self.sheets().slots_feeding(&[], &own.ranges).unwrap_or_default());
+                feeds.extend(self.sheets().slots_feeding(&[], &own.ranges).slots);
             }
             edges.insert(*slot, feeds.into_iter().filter(|s| in_use.contains(s)).collect());
         }
-        let name = |slot: u32| placed.iter().find(|p| p.slot == slot).map(|p| p.cell.text((false, false))).unwrap_or_else(|| format!("table cell {slot}"));
-        // Depth-first search; a slot met again on the current path closes a cycle.
-        fn visit(s: u32, edges: &BTreeMap<u32, BTreeSet<u32>>, path: &mut Vec<u32>, done: &mut BTreeSet<u32>) -> Option<Vec<u32>> {
-            if let Some(at) = path.iter().position(|p| *p == s) {
-                let mut cycle = path[at..].to_vec();
-                cycle.push(s);
-                return Some(cycle);
-            }
-            if !done.insert(s) {
-                return None;
-            }
-            path.push(s);
-            for n in edges.get(&s).into_iter().flatten() {
-                if let Some(c) = visit(*n, edges, path, done) {
-                    return Some(c);
-                }
-            }
-            path.pop();
-            None
-        }
-        let mut done = BTreeSet::new();
-        for s in edges.keys() {
-            if let Some(cycle) = visit(*s, &edges, &mut Vec::new(), &mut done) {
-                if cycle.len() == 2 {
-                    bail!("circular reference: {} depends on its own value through the tables and sheet cells its formula reads", name(cycle[0]));
-                }
-                bail!("circular reference: {} (through the tables and sheet cells their formulas read)", cycle.into_iter().map(name).collect::<Vec<_>>().join(" → "));
-            }
-        }
-        Ok(())
+        Ok(Fed { edges, partly })
     }
 
     /// Enter sheet cells. A formula naming a table (`=SUMIFS(orders[amount], …)`), which the
@@ -691,15 +801,15 @@ impl Workbook {
     /// `slots` are the table cells in use; the cells their formulas read are linked too, and
     /// their formulas follow moved cells like table formulas do (all of `cells` are rewritten,
     /// so undoing their removal finds them pointing at the right cells).
-    fn sync_anchors(&mut self, cells: &mut [storage::TableCell], slots: &BTreeSet<u32>) -> Result<Delta> {
+    pub(crate) fn sync_anchors(&mut self, cells: &mut [storage::TableCell], slots: &BTreeSet<u32>) -> Result<Delta> {
         let mut delta = Delta::default();
         let old = storage::links(&self.conn)?;
         let mut formulas = self.all_sheet_formulas()?;
-        let slot_reads = |cells: &[storage::TableCell]| -> Vec<CellRef> {
-            cells.iter().filter(|c| slots.contains(&c.slot)).flat_map(|c| cells_read(&c.formula)).collect()
+        let slot_reads = |cells: &[storage::TableCell], without: &BTreeSet<u32>| -> Vec<CellRef> {
+            cells.iter().filter(|c| slots.contains(&c.slot) && !without.contains(&c.slot)).flat_map(|c| cells_read(&c.formula)).collect()
         };
         let tracking = self.follow_ranges(cells, slots, &mut delta)?;
-        if old.is_empty() && formulas.iter().all(|(_, _, f)| cells_read(f).is_empty()) && slot_reads(cells).is_empty() {
+        if old.is_empty() && formulas.iter().all(|(_, _, f)| cells_read(f).is_empty()) && slot_reads(cells, &BTreeSet::new()).is_empty() {
             if tracking {
                 self.save_sheets()?;
             }
@@ -712,11 +822,11 @@ impl Workbook {
             let sheets = self.sheets();
             for l in &old {
                 let now = match sheets.anchor(l.anchor) {
-                    Anchor::At(c) => sheets.visible_sheet(&c.sheet).map(|(_, sheet)| CellRef { sheet, ..c }),
+                    Anchor::At(c) => sheets.calculated_sheet(&c.sheet).map(|(_, sheet)| CellRef { sheet, ..c }),
                     Anchor::Gone => None,
                     Anchor::Missing => {
                         missing.insert(l.anchor);
-                        sheets.visible_sheet(&l.cell.sheet).map(|(_, sheet)| CellRef { sheet, ..l.cell.clone() })
+                        sheets.calculated_sheet(&l.cell.sheet).map(|(_, sheet)| CellRef { sheet, ..l.cell.clone() })
                     }
                 };
                 if now.as_ref() != Some(&l.cell) {
@@ -724,10 +834,18 @@ impl Workbook {
                 }
             }
         }
+        // Formulas can read thousands of cells, so they are looked up by their place.
+        let mut moved_to: HashMap<(String, u32, u32), Option<CellRef>> = HashMap::new();
+        for (from, to) in &moved {
+            moved_to.entry(place(from)).or_insert_with(|| to.clone());
+        }
+        // The address in a formula that could not be checked may be that of another cell by now (`mend.rs`):
+        // it is neither followed nor given an anchor that would vouch for it.
+        let unchecked = self.unmended.clone().unwrap_or_default();
         let mut structure: BTreeSet<String> = BTreeSet::new();
         if !moved.is_empty() {
             for (t, name, f) in &formulas {
-                let map = |c: &CellRef| moved.iter().find(|(from, _)| from.same(c)).map(|(_, to)| to.clone());
+                let map = |c: &CellRef| moved_to.get(&place(c)).cloned();
                 if let Some(updated) = rewrite_cells(f, map).map_err(|e| anyhow!("formula error: {e}"))? {
                     self.conn.execute("UPDATE _rf_columns SET formula = ? WHERE table_name = ? AND name = ?", duckdb::params![updated, t, name])?;
                     structure.insert(t.clone());
@@ -736,8 +854,8 @@ impl Workbook {
             if !structure.is_empty() {
                 formulas = self.all_sheet_formulas()?;
             }
-            for c in cells.iter_mut() {
-                let map = |r: &CellRef| moved.iter().find(|(from, _)| from.same(r)).map(|(_, to)| to.clone());
+            for c in cells.iter_mut().filter(|c| !unchecked.contains(&c.slot)) {
+                let map = |r: &CellRef| moved_to.get(&place(r)).cloned();
                 // A formula only the sheet engine can read is left alone.
                 if let Some(updated) = rewrite_cells(&c.formula, map).unwrap_or(None) {
                     storage::set_table_cell_formula(&self.conn, c.slot, &updated)?;
@@ -746,45 +864,50 @@ impl Workbook {
                 }
             }
         }
-        // 2. One anchor per cell read on a visible sheet, keeping existing anchors in place.
+        // 2. One anchor per cell read on a sheet, keeping existing anchors in place.
         let mut wanted: Vec<(CellRef, BTreeSet<String>)> = Vec::new();
+        let mut known: HashMap<(String, u32, u32), usize> = HashMap::new();
         {
             let sheets = self.sheets();
-            for (t, _, f) in &formulas {
-                for c in cells_read(f) {
-                    let Some((_, sheet)) = sheets.visible_sheet(&c.sheet) else { continue };
-                    let c = CellRef { sheet, ..c };
-                    match wanted.iter_mut().find(|(w, _)| w.same(&c)) {
-                        Some((_, readers)) => { readers.insert(t.clone()); }
-                        None => wanted.push((c, BTreeSet::from([t.clone()]))),
-                    }
-                }
-            }
-            for c in slot_reads(cells) {
-                let Some((_, sheet)) = sheets.visible_sheet(&c.sheet) else { continue };
+            let mut names: HashMap<String, Option<String>> = HashMap::new();
+            let mut want = |c: CellRef| -> Option<usize> {
+                let sheet = names.entry(c.sheet.clone()).or_insert_with(|| sheets.calculated_sheet(&c.sheet).map(|(_, sheet)| sheet)).clone()?;
                 let c = CellRef { sheet, ..c };
-                if !wanted.iter().any(|(w, _)| w.same(&c)) {
+                Some(*known.entry(place(&c)).or_insert_with(|| {
                     wanted.push((c, BTreeSet::new()));
-                }
+                    wanted.len() - 1
+                }))
+            };
+            let mut by_tables = Vec::new();
+            for (t, _, f) in &formulas {
+                by_tables.extend(cells_read(f).into_iter().filter_map(|c| Some((want(c)?, t))));
+            }
+            slot_reads(cells, &unchecked).into_iter().for_each(|c| { want(c); });
+            // An anchor there is stays.
+            let there: HashSet<(String, u32, u32)> = old.iter().map(|l| place(&l.cell)).collect();
+            cells.iter().filter(|c| unchecked.contains(&c.slot) && slots.contains(&c.slot)).flat_map(|c| cells_read(&c.formula)).filter(|c| there.contains(&place(c)) && !moved_to.contains_key(&place(c))).for_each(|c| { want(c); });
+            for (at, t) in by_tables {
+                wanted[at].1.insert(t.clone());
             }
         }
-        let now_at = |l: &Link| -> Option<CellRef> {
-            match moved.iter().find(|(from, _)| from == &l.cell) { Some((_, to)) => to.clone(), None => Some(l.cell.clone()) }
-        };
         let mut used: BTreeSet<u32> = BTreeSet::new();
         let mut assigned: Vec<(u32, CellRef, Option<&Link>)> = Vec::new();
-        for (w, _) in &wanted {
-            if let Some(l) = old.iter().find(|l| !used.contains(&l.anchor) && now_at(l).is_some_and(|c| c.same(w))) {
+        let mut held: Vec<Option<&Link>> = vec![None; wanted.len()];
+        for l in &old {
+            let now = moved_to.get(&place(&l.cell)).cloned().unwrap_or_else(|| Some(l.cell.clone()));
+            if let Some(at) = now.and_then(|c| known.get(&place(&c))) {
+                held[*at].get_or_insert(l);
+            }
+        }
+        for ((w, _), l) in wanted.iter().zip(&held) {
+            if let Some(l) = l {
                 used.insert(l.anchor);
                 assigned.push((l.anchor, w.clone(), Some(l)));
             }
         }
         let mut anchors: Vec<(u32, Option<CellRef>)> = Vec::new();
         let mut next = 1u32;
-        for (w, _) in &wanted {
-            if assigned.iter().any(|(_, c, _)| c.same(w)) {
-                continue;
-            }
+        for (w, _) in wanted.iter().zip(&held).filter(|(_, l)| l.is_none()).map(|(w, _)| w) {
             while used.contains(&next) {
                 next += 1;
             }
@@ -811,7 +934,7 @@ impl Workbook {
             let sheets = self.sheets();
             for (anchor, cell, link) in &assigned {
                 let value = sheets.cell_value(cell).unwrap_or(CellValue::Blank);
-                let readers = wanted.iter().find(|(w, _)| w.same(cell)).map(|(_, r)| r.clone()).unwrap_or_default();
+                let readers = known.get(&place(cell)).map(|at| wanted[*at].1.clone()).unwrap_or_default();
                 match link {
                     Some(l) if l.value == value => {}
                     Some(l) if kind(&l.value) == kind(&value) => data.extend(readers),

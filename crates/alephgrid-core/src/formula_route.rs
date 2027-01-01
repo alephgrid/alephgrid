@@ -111,8 +111,7 @@ impl Places {
     pub(crate) fn load(db: &Db) -> Result<Places> {
         let (ids, names) = {
             let sheets = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<(u32, String)> = sheets.list().into_iter().map(|s| (s.id, s.name)).collect();
-            (ids, sheets.names())
+            (sheets.every_sheet(), sheets.names())
         };
         let mut places = Places { tables: crate::sheettables::placed_tables(db, &ids)?, names: HashMap::new() };
         for n in names {
@@ -1197,6 +1196,11 @@ impl<'a, 'b> Router<'a, 'b> {
     /// The value of a slot's formula, with what it needs in hidden cells. `at` is the cell
     /// the formula is in.
     pub(crate) fn route(&self, formula: &str, slot: u32, at: Option<&CellRef>) -> Result<std::result::Result<(CellValue, Inputs), Refusal>> {
+        // A criterion that is an error matches nothing, so a count over a lost one would be 0, and
+        // nobody would see that something is missing (#393).
+        if crate::table_formula::lost_reference(formula) {
+            return Ok(Ok((CellValue::Error(crate::table_formula::ErrorCode::Ref.code().into()), Inputs::default())));
+        }
         let refs = crate::table_formula::references(formula).unwrap_or_default();
         let mut first = None;
         if !self.places.addressed(&refs) {

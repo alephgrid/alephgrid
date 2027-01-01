@@ -1476,16 +1476,25 @@ pub(crate) fn parsed(formula: &str) -> Result<Rc<Parsed>, FormulaError> {
     Ok(new)
 }
 
-impl Reference {
-    /// A parsed reference in parentheses covers them too; a rewrite must leave them alone.
-    fn trim(&mut self, chars: &[char]) {
-        let (Reference::Own { span, .. } | Reference::Column { span, .. } | Reference::Table { span, .. } | Reference::Cell { span, .. } | Reference::Range { span, .. } | Reference::Columns { span, .. }) = self;
+impl Span {
+    /// What is in the parentheses around a reference: its span covers them too.
+    pub(crate) fn inside(self, chars: &[char]) -> Span {
+        let mut span = self;
         while span.end - span.start > 2 && chars[span.start] == '(' && chars[span.end - 1] == ')' {
             span.start += 1;
             span.end -= 1;
             while chars[span.start].is_whitespace() { span.start += 1; }
             while chars[span.end - 1].is_whitespace() { span.end -= 1; }
         }
+        span
+    }
+}
+
+impl Reference {
+    /// A parsed reference in parentheses covers them too; a rewrite must leave them alone.
+    fn trim(&mut self, chars: &[char]) {
+        let (Reference::Own { span, .. } | Reference::Column { span, .. } | Reference::Table { span, .. } | Reference::Cell { span, .. } | Reference::Range { span, .. } | Reference::Columns { span, .. }) = self;
+        *span = span.inside(chars);
     }
 }
 
@@ -1542,6 +1551,20 @@ fn references_of(ast: &Expr) -> Vec<Reference> {
     let mut out = Vec::new();
     walk(ast, &mut out);
     out
+}
+
+/// Whether a formula holds a reference that was lost: a literal `#REF!`, not one in a text.
+pub(crate) fn lost_reference(formula: &str) -> bool {
+    fn walk(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Error(ErrorCode::Ref) => true,
+            ExprKind::Unary { expr, .. } => walk(expr),
+            ExprKind::Binary { left, right, .. } => walk(left) || walk(right),
+            ExprKind::Call { args, .. } => args.iter().any(walk),
+            _ => false,
+        }
+    }
+    formula.to_ascii_uppercase().contains("#REF!") && parsed(formula).is_ok_and(|p| walk(&p.ast))
 }
 
 /// Columns of its own table a formula reads (for rename/delete dependency checks).

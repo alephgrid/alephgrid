@@ -530,7 +530,8 @@ impl<'a> Lexer<'a> {
     fn error_literal(&mut self) -> ParseResult<Tok> {
         let start = self.pos;
         for len in [7, 6, 5, 4] {
-            let candidate: String = self.chars[start..(start + len).min(self.chars.len())].iter().collect();
+            // Not past the end: the place of the last word would lie outside the formula.
+            let Some(candidate) = self.chars.get(start..start + len).map(|c| c.iter().collect::<String>()) else { continue };
             if let Some(code) = ErrorCode::parse(&candidate) {
                 self.pos = start + len;
                 return Ok(Tok::Error(code));

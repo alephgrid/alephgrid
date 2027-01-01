@@ -30,7 +30,7 @@ use crate::workbook::{AfterCommit, Committed, Mutation, Workbook};
 const SYSTEM: &[&str] = &["_rf_columns", "_rf_sheets", "_rf_tables", "_rf_links", "_rf_table_cells", "_rf_materialized", "_rf_sheet_tables", "_rf_views", "_rf_images"];
 const LABELS: [&str; 2] = ["_rf_labels", "_rf_sheet_labels"];
 /// The settings that are contents.
-const SETTINGS: &str = "((starts_with(key, 'sheet_') AND NOT starts_with(key, 'sheet_locks:') AND key <> 'sheet_layouts') OR starts_with(key, 'pivot_') OR key IN ('presentations', 'analyses', 'dashboards', 'chart_templates', 'sort_lists', 'calculation', 'calculation_asked', 'waiting_cells', 'shown_rows'))";
+const SETTINGS: &str = "((starts_with(key, 'sheet_') AND NOT starts_with(key, 'sheet_locks:') AND key <> 'sheet_layouts') OR starts_with(key, 'pivot_') OR key IN ('presentations', 'analyses', 'dashboards', 'chart_templates', 'sort_lists', 'calculation', 'calculation_asked', 'waiting_cells', 'shown_rows', 'shown_rows_kept'))";
 const WAS: &str = "_rf_was_";
 const NOW: &str = "_rf_now_";
 
@@ -176,8 +176,9 @@ impl Workbook {
             keep(&wb.conn, WAS)?;
             put(&wb.conn, &from)?;
             wb.conn.execute_batch("UPDATE _rf_steps SET blocked = coalesce(blocked, 'a version of the workbook was restored since'), parts = '[]', sheets = NULL, cells = NULL, marks = NULL, cells_kept = 0;")?;
-            wb.contents_changed()?;
-            wb.labels_restored(today, columns, cells, revision.parse()?)?;
+            let revision = revision.parse()?;
+            wb.contents_changed(revision, revision)?;
+            wb.labels_restored(today, columns, cells, revision)?;
             wb.name_step("version restore");
             wb.note_part(Part::Contents {});
             Ok(serde_json::Value::Null)
@@ -189,7 +190,7 @@ impl Workbook {
     }
 
     /// Undo or redo the latest restore: what it replaced changes places with what there is.
-    pub(crate) fn flip_contents(&mut self, step: u64, what: &str) -> Result<()> {
+    pub(crate) fn flip_contents(&mut self, step: u64, undo: bool, what: &str) -> Result<()> {
         let later: i64 = self.conn.query_row("SELECT count(*) FROM _rf_steps WHERE last > (SELECT last FROM _rf_steps WHERE step = ?)", [step as i64], |r| r.get(0))?;
         if later > 0 || !here(&self.conn, &format!("{WAS}_rf_tables"))? {
             bail!(Conflict::values(format!("{what}: the workbook changed since")));
@@ -208,7 +209,10 @@ impl Workbook {
         for n in kept {
             self.conn.execute_batch(&format!("ALTER TABLE main.{} RENAME TO {};", ident(&n), ident(&format!("{WAS}{}", &n[NOW.len()..]))))?;
         }
-        self.contents_changed()?;
+        let until = crate::labelpast::last_restore(&self.conn)?.map_or(0, |(at, of)| if undo { at.saturating_sub(1) } else { of });
+        // What comes back was set aside by the latest change of this step, just before it was made.
+        let kept: i64 = self.conn.query_row("SELECT last - 1 FROM _rf_steps WHERE step = ?", [step as i64], |r| r.get(0))?;
+        self.contents_changed(until, kept as u64)?;
         self.labels_restored(today, columns, cells, revision).map_err(|e| e.context(what.to_string()))
     }
 
@@ -222,8 +226,9 @@ impl Workbook {
         Ok(())
     }
 
-    /// Everything kept in memory about the contents starts over.
-    fn contents_changed(&mut self) -> Result<()> {
+    /// Everything kept in memory about the contents starts over. They are as they were at `revision`,
+    /// were last written at `kept`, and are checked as those of a file that is opened.
+    fn contents_changed(&mut self, revision: u64, kept: u64) -> Result<()> {
         let mut tables = tables_of(&self.conn, "main._rf_tables")?;
         if here(&self.conn, &format!("{WAS}_rf_tables"))? {
             tables.extend(tables_of(&self.conn, &format!("main.{WAS}_rf_tables"))?);
@@ -234,11 +239,16 @@ impl Workbook {
         self.replace_sheets()?;
         self.load_waiting();
         // The grids go too, with the rows that were still shown.
-        self.shown_rows = crate::recalc::shown_rows(&self.conn);
-        self.doubted.extend(match &self.shown_rows {
-            Some(tables) => tables.clone(),
+        self.shown_rows = None;
+        let noted = crate::recalc::shown_rows_at(&self.conn, kept);
+        let old = noted.is_none();
+        self.doubted.extend(match noted {
+            Some(tables) => tables,
             None => self.sorted_or_filtered()?,
         });
+        self.mend_contents(old, revision)?;
+        // A check that failed was of other contents.
+        self.unmended = None;
         Ok(())
     }
 }

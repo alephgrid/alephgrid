@@ -213,9 +213,7 @@ impl Lockdown {
     }
 
     fn config(&self) -> Result<duckdb::Config> {
-        let mut c = duckdb::Config::default()
-            .enable_autoload_extension(false)?
-            .with("autoinstall_known_extensions", "false")?
+        let mut c = no_extensions()?
             .with("allow_community_extensions", "false")?
             // Files are written on the threads of the statement. With threads of its own for
             // that, DuckDB before 2.0.1 can wait forever when a COPY fails or is interrupted:
@@ -232,9 +230,15 @@ impl Lockdown {
     }
 }
 
+/// Without this the engine looks for an extension on the internet when a statement names something it does
+/// not know, as `SET TimeZone` does, and waits 30 seconds and more when no answer comes.
+pub(crate) fn no_extensions() -> Result<duckdb::Config> {
+    Ok(duckdb::Config::default().enable_autoload_extension(false)?)
+}
+
 fn connect(path: &Path, lock: Option<&Lockdown>) -> Result<Connection> {
     let Some(l) = lock else {
-        return Connection::open(path).with_context(|| format!("opening workbook {}", path.display()));
+        return Connection::open_with_flags(path, no_extensions()?).with_context(|| format!("opening workbook {}", path.display()));
     };
     let conn = Connection::open_with_flags(path, l.config()?).with_context(|| format!("opening workbook {}", path.display()))?;
     // The engine cannot take a directory list as a startup option: the very first statements
@@ -284,7 +288,7 @@ pub fn open_with(path: &Path, lock: Option<&Lockdown>) -> Result<(Connection, Op
 }
 
 pub fn open_in_memory() -> Result<Connection> {
-    let conn = Connection::open_in_memory()?;
+    let conn = Connection::open_in_memory_with_flags(no_extensions()?)?;
     create_fresh(&conn)?;
     Ok(conn)
 }
@@ -681,6 +685,24 @@ pub fn set_table_cell_value(conn: &Connection, slot: u32, value: &crate::table_f
     Ok(())
 }
 
+/// [`set_table_cell_value`] for many cells: a statement for each would take most of a change.
+pub fn set_table_cell_values(conn: &Connection, values: &[(u32, crate::table_formula::CellValue)]) -> Result<()> {
+    for some in values.chunks(500) {
+        let mut params: Vec<Box<dyn duckdb::ToSql>> = Vec::with_capacity(some.len() * 4);
+        for (slot, value) in some {
+            let (kind, num, text) = encode_value(value);
+            params.push(Box::new(*slot as i32));
+            params.push(Box::new(kind));
+            params.push(Box::new(num));
+            params.push(Box::new(text));
+        }
+        let rows = vec!["(?::INTEGER, ?::VARCHAR, ?::DOUBLE, ?::VARCHAR)"; some.len()].join(", ");
+        let sql = format!("UPDATE _rf_table_cells SET kind = v.kind, num = v.num, text = v.text FROM (VALUES {rows}) v(slot, kind, num, text) WHERE _rf_table_cells.slot = v.slot");
+        conn.prepare_cached(&sql)?.execute(duckdb::params_from_iter(params.iter().map(|p| p.as_ref())))?;
+    }
+    Ok(())
+}
+
 pub fn link_value(conn: &Connection, cell: &crate::table_formula::CellRef) -> Result<Option<crate::table_formula::CellValue>> {
     // Few rows; compare names as the sheet engine does (Unicode, case-insensitive).
     Ok(links(conn)?.into_iter().find(|l| l.cell.same(cell)).map(|l| l.value))
@@ -802,6 +824,7 @@ pub fn record(conn: &Connection, mutation_id: Option<&str>, op: &str, actor: Opt
         duckdb::params![next as i64, mutation_id, op, actor, now_ms() as i64, summary, result],
     )?;
     meta_set(conn, "revision", &next.to_string())?;
+    crate::recalc::keep_shown_note(conn, next)?;
     // Stamp what this transaction changed with its revision.
     run(conn, "UPDATE _rf_tables SET data_rev = ? WHERE data_rev = -1", [next as i64])?;
     run(conn, "UPDATE _rf_materialized SET revision = ? WHERE revision = -1", [next as i64])?;
@@ -868,4 +891,26 @@ pub fn now_ms() -> u64 {
 /// Seconds since the Unix epoch.
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::TempWb;
+    use crate::Workbook;
+
+    /// `SET TimeZone` at every opening and for every reader made the engine ask the internet for an
+    /// extension, and a case of a test could wait 30 seconds for the answer.
+    #[test]
+    fn no_way_of_opening_a_workbook_looks_for_extensions() {
+        let file = TempWb::new();
+        for (wb, how) in [(&file.wb, "a file"), (&Workbook::open_in_memory().unwrap(), "in memory")] {
+            let reader = wb.reader().unwrap();
+            for conn in [&wb.conn, &reader.conn] {
+                let (load, install): (String, String) = conn
+                    .query_row("SELECT current_setting('autoload_known_extensions')::VARCHAR, current_setting('autoinstall_known_extensions')::VARCHAR", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap();
+                assert_eq!((load.as_str(), install.as_str()), ("false", "false"), "{how}");
+            }
+        }
+    }
 }

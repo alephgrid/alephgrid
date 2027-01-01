@@ -1058,13 +1058,14 @@ fn derive(job: &ReaderJob) -> Result<ReaderReply> {
     let dir = out.parent().ok_or_else(|| anyhow!("no directory"))?;
     let sql = job.sql.clone().ok_or_else(|| anyhow!("no query"))?;
     let conn = duckdb::Connection::open_in_memory()?;
-    let _ = conn.execute_batch("SET TimeZone = 'UTC';");
     conn.execute_batch(&format!(
         "SET autoinstall_known_extensions = false; SET autoload_known_extensions = false; SET allow_community_extensions = false; SET allow_unsigned_extensions = false;
          SET memory_limit = '2GB'; SET temp_directory = {}; SET allowed_directories = [{}]; SET enable_external_access = false;",
         sql_lit(&dir.join("spill").to_string_lossy()),
         sql_lit(&dir.to_string_lossy())
     ))?;
+    // Only now: before, the engine would look for this setting's extension on the internet.
+    let _ = conn.execute_batch("SET TimeZone = 'UTC';");
     for (name, file) in &job.tables {
         conn.execute_batch(&format!("CREATE VIEW main.{} AS SELECT * FROM read_parquet({});", alephgrid_core::sql::ident(name), sql_lit(&file.to_string_lossy())))?;
     }

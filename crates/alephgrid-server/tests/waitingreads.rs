@@ -1427,7 +1427,6 @@ async fn issue_394_a_total_with_a_waiting_cell_as_its_condition_is_marked() {
 
 /// A cell of a hidden sheet lies between a waiting cell and the one that is read.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#395: the waiting mark does not pass through a hidden sheet"]
 async fn issue_395_a_cell_behind_a_hidden_sheet_is_marked() {
     let dir = tempfile::tempdir().unwrap();
     let server = governed(dir.path()).await;
@@ -1448,6 +1447,244 @@ async fn hidden_later(ws: &mut Ws, formula: &str) -> u64 {
     ws.ok("sheet_set", json!({ "sheet": calc, "inputs": [{ "row": 0, "column": 0, "value": formula }] })).await;
     settled(ws, calc).await;
     calc
+}
+
+// ------------------------------------------------------------------ #393: a total on a hidden sheet
+
+/// What a person sees: a total over a Table stands on a hidden sheet, and a visible cell shows it. An
+/// amount changes in the grid from 0 to 500, and the total from 46995 to 47495.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_a_total_on_a_hidden_sheet_follows_its_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let calc = hidden_later(&mut ws, "=SUM(sales[amount])").await;
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": [{ "row": 6, "column": 5, "value": "=Calc!A1" }] })).await;
+    settled(&mut ws, p.report).await;
+    ws.ok("sheet_hide", json!({ "sheet": calc })).await;
+    let args = json!({ "workbook": wb, "sheet": "Report", "range": "F7:F7" });
+    let before = mcp.tool("read_sheet", args.clone()).await;
+    assert_eq!(numbers(&before), [[Some(46995.0)]], "{before}");
+    ws.ok("edit", json!({ "view_id": p.view, "view_rev": 0, "edits": [{ "row": 0, "column": "amount", "value": "500" }] })).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let v = mcp.tool("read_sheet", args.clone()).await;
+        if numbers(&v) == [[Some(47495.0)]] {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "10 seconds after the change F7 shows {}, exact {}, waiting {:?}", v["rows"], v["exact"], stale(&mut ws, p.report, 10, 10).await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server.stop().await;
+}
+
+/// A cell of a hidden sheet lies between a waiting cell and the one an agent reads, and a total on
+/// that sheet waits itself. Neither earlier value is passed off as exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_cells_behind_a_hidden_sheet_are_marked_while_they_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let calc = hidden_later(&mut ws, "=Report!B1*2").await;
+    ws.ok("sheet_set", json!({ "sheet": calc, "inputs": [{ "row": 1, "column": 0, "value": "=MAX(sales[amount])+0" }] })).await;
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": [{ "row": 6, "column": 5, "value": "=Calc!A1" }, { "row": 6, "column": 6, "value": "=Calc!A2" }] })).await;
+    settled(&mut ws, p.report).await;
+    ws.ok("sheet_hide", json!({ "sheet": calc })).await;
+    let args = json!({ "workbook": wb, "sheet": "Report", "range": "F7:G7" });
+    let before = mcp.tool("read_sheet", args.clone()).await;
+    assert_eq!((numbers(&before), &before["exact"]), (vec![vec![Some(192.0), Some(96.0)]], &json!(true)), "{before}");
+    let mut held = Some(change_and_hold(&server, &wb, p.view, "amount", "500", true).await);
+    let v = mcp.read(&mut held, "read_sheet", args.clone()).await;
+    assert_eq!((&v["exact"], named(&v)), (&json!(false), BTreeSet::from([(6, 5), (6, 6)])), "{v}");
+    assert!(held.is_some(), "the cells waited all the time");
+    drop(held);
+    settled(&mut ws, p.report).await;
+    let after = mcp.tool("read_sheet", args).await;
+    assert_eq!((numbers(&after), &after["exact"]), (vec![vec![Some(1000.0), Some(500.0)]], &json!(true)), "{after}");
+    server.stop().await;
+}
+
+/// Rows of a Table whose columns read cells of a hidden sheet: one that waits itself, one behind a
+/// waiting cell of a visible sheet, and one that is plain. While the first two wait, rows that show
+/// them say so and name the cell; rows that show the plain one stay exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_rows_that_read_a_waiting_cell_of_a_hidden_sheet_are_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let calc = hidden_later(&mut ws, "=MAX(sales[amount])").await;
+    ws.ok("sheet_set", json!({ "sheet": calc, "inputs": [{ "row": 1, "column": 0, "value": "=Report!B1*2" }, { "row": 2, "column": 0, "value": "7" }] })).await;
+    ws.ok("create_table_from_query", json!({ "name": "far", "sql": "SELECT i AS id FROM range(1, 6) t(i)" })).await;
+    for (name, formula) in [("own", "=[@id]+Calc!$A$1"), ("behind", "=[@id]+Calc!$A$2"), ("plain", "=[@id]+Calc!$A$3")] {
+        ws.ok("add_formula_column", json!({ "table": "far", "name": name, "formula": formula, "language": "sheet" })).await;
+    }
+    settled(&mut ws, p.report).await;
+    ws.ok("sheet_hide", json!({ "sheet": calc })).await;
+    let of = |column: &str| json!({ "workbook": wb, "table": "far", "columns": ["id", column] });
+    let cases = [("own", "A1", 96.0, 500.0), ("behind", "A2", 192.0, 1000.0), ("plain", "A3", 7.0, 7.0)];
+    for (column, _, earlier, _) in cases {
+        let v = mcp.tool("preview_table", of(column)).await;
+        assert_eq!((numbers(&v), &v["exact"]), (offers(&[earlier]), &json!(true)), "{column}, before the change: {v}");
+    }
+    let mut held = Some(change_and_hold(&server, &wb, p.view, "amount", "500", true).await);
+    for (column, cell, earlier, _) in cases {
+        let v = mcp.read(&mut held, "preview_table", of(column)).await;
+        let why = v["details"]["outdated"].as_str().unwrap_or_default();
+        assert_eq!((numbers(&v), &v["exact"]), (offers(&[earlier]), &json!(column == "plain")), "{column}, while cells wait: {v}");
+        assert_eq!(why.contains(&format!("Calc!{cell}")), column != "plain", "{column}: {why:?}");
+    }
+    assert!(held.is_some(), "the cells waited all the time");
+    drop(held);
+    settled(&mut ws, p.report).await;
+    for (column, _, _, new) in cases {
+        let v = mcp.tool("preview_table", of(column)).await;
+        assert_eq!((numbers(&v), &v["exact"]), (offers(&[new]), &json!(true)), "{column}, afterwards: {v}");
+    }
+    server.stop().await;
+}
+
+// ------------------------------------------------------------------ #393: workbooks release 0.6.0 wrote
+
+/// A workbook in the state release 0.6.0 stored, opened by a server of this version (see the README
+/// beside the SQL). `Calc` is hidden; the total to look at is on `Report`.
+async fn from_060(dir: &std::path::Path, table: &str, sql: &str, state: &str) -> (TestServer, String, Ws, Mcp) {
+    let server = governed(dir).await;
+    let wb = server.create_workbook("Old").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": table, "sql": sql })).await;
+    ws.close().await;
+    server.stop().await;
+    let file = files_under(dir).into_iter().find(|p| p.extension().is_some_and(|e| e == "duckdb") && p.to_string_lossy().contains(&wb)).unwrap();
+    let old = duckdb::Connection::open(&file).unwrap();
+    old.execute_batch(state).unwrap();
+    drop(old);
+    let server = governed(dir).await;
+    let ws = server.ws(&wb).await;
+    let mcp = agent(&server, &wb).await;
+    (server, wb, ws, mcp)
+}
+
+fn sales_060(rows: u32) -> String {
+    format!("SELECT i AS id, CASE i%3 WHEN 0 THEN 'north' WHEN 1 THEN 'south' ELSE 'east' END AS region, (i*10)::DOUBLE AS amount FROM range(1,{}) t(i)", rows + 1)
+}
+
+/// The view everyone shares of a Table.
+async fn view_of(ws: &mut Ws, table: &str) -> Value {
+    let sheets = ws.ok("sheets", json!({})).await;
+    let view = sheets.as_array().unwrap().iter().flat_map(|s| s["tables"].as_array().cloned().unwrap_or_default()).find(|t| t["name"] == table);
+    view.unwrap_or_else(|| panic!("no Table {table}: {sheets}"))["view_id"].clone()
+}
+
+/// Read one cell of `Report` as an agent until it is `right` and exact. No answer before that may call
+/// itself exact.
+async fn told_only(mcp: &mut Mcp, wb: &str, cell: &str, right: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let v = mcp.tool("read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": format!("{cell}:{cell}") })).await;
+        let shown = text_of(&v["rows"][0][0]);
+        if shown == right {
+            return;
+        }
+        assert!(v["exact"] != true, "{cell} is told as exact with {shown:?}; right is {right}: {v}");
+        assert!(std::time::Instant::now() < deadline, "10 seconds after opening, {cell} shows {shown:?}, not {right}: {v}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Changes that have nothing to do with what is wrong, and showing the sheet, are taken.
+async fn takes_changes(ws: &mut Ws, table: &str, column: &str, value: &str, name: &str) {
+    let view = view_of(ws, table).await;
+    let mut refused = Vec::new();
+    let sheets = ws.ok("sheets", json!({})).await;
+    let report = sheets.as_array().unwrap().iter().find(|s| s["name"] == "Report").unwrap()["index"].clone();
+    for (op, params) in [
+        ("edit", json!({ "view_id": view, "view_rev": 0, "edits": [{ "row": 0, "column": column, "value": value }] })),
+        ("sheet_set", json!({ "sheet": report, "inputs": [{ "row": 9, "column": 5, "value": value }] })),
+        ("sheet_create", json!({ "name": name })),
+    ] {
+        if let Err(e) = ws.call(op, params).await {
+            refused.push(format!("{op}: {e}"));
+        }
+    }
+    assert!(refused.is_empty(), "refused: {refused:?}");
+}
+
+/// Case B2, `SUM(sales[amount])*#REF!`: the file still says which cell was lost, and it holds 2. An agent is told
+/// twice the total, and the workbook takes changes, also after the server was started again.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_a_lost_reference_of_060_is_told_and_refuses_no_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, wb, mut ws, mut mcp) = from_060(dir.path(), "sales", &sales_060(50), include_str!("../../alephgrid-core/tests/fixtures/hidden060/B2.sql")).await;
+    told_only(&mut mcp, &wb, "B2", "25500").await;
+    takes_changes(&mut ws, "sales", "amount", "20", "One").await;
+    told_only(&mut mcp, &wb, "B2", "25520").await;
+    ws.close().await;
+    server.stop().await;
+    let server = governed(dir.path()).await;
+    let mut ws = server.ws(&wb).await;
+    takes_changes(&mut ws, "sales", "amount", "30", "Two").await;
+    ws.ok("sheet_unhide", json!({ "name": "Calc" })).await;
+    told_only(&mut agent(&server, &wb).await, &wb, "B2", "25540").await;
+    server.stop().await;
+}
+
+/// Case B, `COUNTIFS(sales[region],#REF!)`: never a count of 0, or the earlier 16, as exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_a_lost_criterion_of_060_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, wb, mut ws, mut mcp) = from_060(dir.path(), "sales", &sales_060(50), include_str!("../../alephgrid-core/tests/fixtures/hidden060/B.sql")).await;
+    told_only(&mut mcp, &wb, "B2", "#REF!").await;
+    takes_changes(&mut ws, "sales", "amount", "20", "One").await;
+    server.stop().await;
+}
+
+/// Case C: the anchor is gone and a row came in above. An error, or until then an answer that is not exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_a_dropped_anchor_of_060_is_not_told_as_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, wb, mut ws, mut mcp) = from_060(dir.path(), "sales", &sales_060(50), include_str!("../../alephgrid-core/tests/fixtures/hidden060/C.sql")).await;
+    told_only(&mut mcp, &wb, "B4", "#REF!").await;
+    takes_changes(&mut ws, "sales", "amount", "20", "One").await;
+    server.stop().await;
+}
+
+/// Case D: a circle through a hidden sheet, which 0.6.0 accepted. The workbook takes every change that
+/// makes no new one, the way out of it included.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_a_circle_060_accepted_is_told_and_refuses_no_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, wb, mut ws, mut mcp) = from_060(dir.path(), "offers", "SELECT i AS id FROM range(1,6) t(i)", include_str!("../../alephgrid-core/tests/fixtures/hidden060/D.sql")).await;
+    takes_changes(&mut ws, "offers", "id", "7", "One").await;
+    told_only(&mut mcp, &wb, "B1", "#CIRC!").await;
+    ws.ok("sheet_unhide", json!({ "name": "Calc" })).await;
+    let sheets = ws.ok("sheets", json!({})).await;
+    let report = sheets.as_array().unwrap().iter().find(|s| s["name"] == "Report").unwrap()["index"].clone();
+    // The ids are 7, 2, 3, 4 and 5 now.
+    ws.ok("sheet_set", json!({ "sheet": report, "inputs": [{ "row": 0, "column": 1, "value": "2" }, { "row": 0, "column": 2, "value": "=Calc!A1" }] })).await;
+    told_only(&mut mcp, &wb, "C1", "42").await;
+    server.stop().await;
+}
+
+/// Cases E1 and E3: results 0.6.0 left behind, which nothing in the file marks.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_results_060_left_behind_are_not_told_as_exact() {
+    let mut wrong = Vec::new();
+    for (rows, cell, right, state) in [
+        (1000, "A1", "5005500", include_str!("../../alephgrid-core/tests/fixtures/hidden060/E1.sql")),
+        (50, "A2", "18", include_str!("../../alephgrid-core/tests/fixtures/hidden060/E3.sql")),
+    ] {
+        let one = tokio::spawn(async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, wb, _ws, mut mcp) = from_060(dir.path(), "sales", &sales_060(rows), state).await;
+            told_only(&mut mcp, &wb, cell, right).await;
+            server.stop().await;
+        });
+        if let Err(e) = one.await {
+            let why = e.into_panic();
+            wrong.push(format!("{cell}: {}", why.downcast_ref::<String>().cloned().unwrap_or_default()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// F7 of `Report` goes from `earlier` to `new` with the largest amount. While that waits, neither
@@ -1597,5 +1834,115 @@ async fn rows_that_read_a_cell_with_a_random_number_are_exact() {
     }
     assert!(held.is_some(), "the cell waited all the time");
     drop(held);
+    server.stop().await;
+}
+
+// ------------------------------------------------------------------ #393: data tables that are marked
+
+/// On `Plan`, in A3:B5, `A1` times ten plus `B1` for the values 1 and 2 of `A1`: the results 110 and 120
+/// are in B4:B5, and D1 adds them up. `offers[price]` is `id` (1 to 3) plus D1.
+async fn planned(ws: &mut Ws) -> u64 {
+    ws.ok("sheet_create", json!({ "name": "Plan" })).await;
+    let plan = plan_of(ws).await;
+    let cell = |row: u32, column: u32, value: &str| json!({ "row": row, "column": column, "value": value });
+    ws.ok("sheet_set", json!({ "sheet": plan, "inputs": [cell(0, 0, "7"), cell(0, 1, "100"), cell(2, 1, "=A1*10+B1"), cell(3, 0, "1"), cell(4, 0, "2")] })).await;
+    let area = json!({ "row": 2, "column": 0, "rows": 3, "columns": 2 });
+    ws.ok("sheet_data_table_set", json!({ "sheet": plan, "table": { "area": area, "column_input": { "row": 0, "column": 0 } } })).await;
+    ws.ok("sheet_set", json!({ "sheet": plan, "inputs": [cell(0, 3, "=B4+B5")] })).await;
+    plan
+}
+
+async fn plan_of(ws: &mut Ws) -> u64 {
+    let sheets = ws.ok("sheets", json!({})).await;
+    sheets.as_array().unwrap().iter().find(|s| s["name"] == "Plan").expect("the sheet Plan")["index"].as_u64().unwrap()
+}
+
+/// Close the workbook, change its file and open it again.
+async fn with_the_file(server: TestServer, dir: &std::path::Path, wb: &str, change: &str) -> TestServer {
+    server.stop().await;
+    let file = files_under(dir).into_iter().find(|p| p.extension().is_some_and(|e| e == "duckdb") && p.to_string_lossy().contains(wb)).unwrap();
+    let file = duckdb::Connection::open(&file).unwrap();
+    file.execute_batch(change).unwrap();
+    drop(file);
+    governed(dir).await
+}
+
+/// `B1` becomes 200, so D1 is 430 and the prices are 431 to 433. The results of the data table are still
+/// those of before, and marked: it is too slow to follow, or the file could not be checked. No total over
+/// a Table waits. The agent is told the same of the rows as of the cell.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_rows_that_go_by_a_marked_data_table_are_not_passed_off_as_exact() {
+    let mut failed = Vec::new();
+    for case in ["too slow to follow", "the file could not be checked"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = governed(dir.path()).await;
+        let wb = server.create_workbook("Plan").await;
+        let mut ws = server.ws(&wb).await;
+        planned(&mut ws).await;
+        ws.ok("create_table_from_query", json!({ "name": "offers", "sql": "SELECT i AS id FROM range(1, 4) t(i)" })).await;
+        ws.ok("add_formula_column", json!({ "table": "offers", "name": "price", "formula": "=[@id]+Plan!$D$1", "language": "sheet" })).await;
+        let (sheet, _) = placed(&mut ws, "offers").await;
+        ws.close().await;
+        // The second hides the data table from the change, then breaks a step so that the check fails.
+        let before = match case {
+            "too slow to follow" => r#"UPDATE _rf_meta SET value = replace(value, '"stale":false', '"stale":true') WHERE starts_with(key, 'sheet_data_tables:')"#,
+            _ => "UPDATE _rf_meta SET key = 'away:' || key WHERE starts_with(key, 'sheet_data_tables:')",
+        };
+        let mut server = with_the_file(server, dir.path(), &wb, before).await;
+        let mut ws = server.ws(&wb).await;
+        let plan = plan_of(&mut ws).await;
+        ws.ok("sheet_set", json!({ "sheet": plan, "inputs": [{ "row": 0, "column": 1, "value": "200" }] })).await;
+        if case != "too slow to follow" {
+            ws.close().await;
+            let broken = r#"UPDATE _rf_meta SET key = substr(key, 6) WHERE starts_with(key, 'away:');
+                DELETE FROM _rf_meta WHERE key = 'shown_rows';
+                INSERT INTO _rf_meta (key, value) VALUES ('shown_rows', '[]');
+                ALTER TABLE _rf_steps ALTER COLUMN parts DROP NOT NULL;
+                INSERT INTO _rf_steps BY NAME SELECT 1000 AS step, 'local' AS actor, 'sheet_set' AS op, 'edit' AS label, 1798689415519 AS at_ms, [1] AS flips, 1 AS last, true AS done,
+                    NULL AS parts, '{"moved":[],"settings":[],"formulas":false}' AS sheets, 0 AS rows_kept, 0 AS cells_kept"#;
+            server = with_the_file(server, dir.path(), &wb, broken).await;
+        }
+        let mut mcp = agent(&server, &wb).await;
+        let cell = mcp.read(&mut None, "read_range", json!({ "workbook": wb, "sheet": "Plan", "range": "D1:D1" })).await;
+        assert!(numbers(&cell) == [[Some(230.0)]] && says_not_final(&cell), "{case}: the cell itself is marked: {cell}");
+        let right: Vec<_> = (1..=3).map(|id| vec![Some(id as f64), Some(id as f64 + 430.0)]).collect();
+        let reads = [
+            ("preview_table", json!({ "workbook": wb, "table": "offers", "limit": 100 }), right.clone()),
+            ("run_query", json!({ "workbook": wb, "sql": "SELECT id, price FROM offers ORDER BY id" }), right.clone()),
+            ("run_query", json!({ "workbook": wb, "sql": "SELECT sum(price) AS total FROM offers" }), vec![vec![Some(1296.0)]]),
+            ("read_range", json!({ "workbook": wb, "sheet": sheet, "range": "A2:B4" }), right),
+        ];
+        for (tool, args, right) in reads {
+            let answer = mcp.read(&mut None, tool, args.clone()).await;
+            failed.extend(silent(&format!("{case}: {tool} {args}"), &answer, &right));
+        }
+        server.stop().await;
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// More formulas than are looked at to tell what reads what, and one small data table. What an agent reads
+/// of the other formulas is exact, after a change and in a file that arrives with the data table marked.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_393_one_data_table_does_not_make_a_large_workbook_inexact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let wb = server.create_workbook("Large").await;
+    let mut ws = server.ws(&wb).await;
+    let plan = planned(&mut ws).await;
+    // F1 to F300100, each its row and H1.
+    ws.ok("sheet_set", json!({ "sheet": plan, "inputs": [{ "row": 0, "column": 7, "value": "1000" }, { "row": 0, "column": 5, "value": "=ROW()+$H$1" }] })).await;
+    ws.ok("sheet_fill", json!({ "sheet": plan, "area": { "row": 0, "column": 5, "rows": 300_100, "columns": 1 }, "direction": "down" })).await;
+    ws.ok("sheet_set", json!({ "sheet": plan, "inputs": [{ "row": 0, "column": 7, "value": "2000" }] })).await;
+    let mut mcp = agent(&server, &wb).await;
+    let args = json!({ "workbook": wb, "sheet": "Plan", "range": "F1:F3" });
+    let right = json!([["2001"], ["2002"], ["2003"]]);
+    let changed = mcp.read(&mut None, "read_range", args.clone()).await;
+    assert_eq!(numbers(&changed), numbers(&json!({ "rows": right })), "{changed}");
+    ws.close().await;
+    let server = with_the_file(server, dir.path(), &wb, r#"UPDATE _rf_meta SET value = replace(value, '"stale":false', '"stale":true') WHERE starts_with(key, 'sheet_data_tables:')"#).await;
+    let opened = agent(&server, &wb).await.read(&mut None, "read_range", args).await;
+    assert_eq!(numbers(&opened), numbers(&json!({ "rows": right })), "{opened}");
+    assert_eq!([&changed["exact"], &opened["exact"]], [&json!(true), &json!(true)], "after a change, and in a file that arrives so: {changed} {opened}");
     server.stop().await;
 }
