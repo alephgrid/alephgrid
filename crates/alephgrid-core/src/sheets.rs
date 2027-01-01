@@ -815,9 +815,12 @@ impl Sheets {
                 0
             }
             Some(m) => {
-                m.new_sheet().map_err(|e| anyhow!(e))?;
+                let index = m.get_worksheets_properties().len() as u32;
+                let unique = self.unique_name(name, index);
+                let m = self.model_mut()?;
+                if name.is_empty() { m.new_sheet() } else { m.new_sheet_called(&unique) }.map_err(|e| anyhow!(e))?;
                 entries += 1;
-                m.get_worksheets_properties().len() as u32 - 1
+                index
             }
         };
         if !name.is_empty() {

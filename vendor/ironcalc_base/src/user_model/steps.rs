@@ -608,12 +608,6 @@ impl<'a> UserModel<'a> {
             if undo {
                 for list in step.lists.iter().rev() {
                     for diff in list.iter().rev() {
-                        // A sheet that the step added goes as it is called now. With its first name,
-                        // formulas and names would follow it there, also those that read another
-                        // sheet with this name, which was deleted before.
-                        if matches!(diff, Diff::RenameSheet { index, .. } if step.created.contains(&sheets.id(*index)?)) {
-                            continue;
-                        }
                         let diff = sheets.translate(diff, true)?;
                         emptied.extend(self.style_before_emptying(&diff));
                         self.apply_undo_diff_list(&vec![diff])?;

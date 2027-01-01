@@ -731,7 +731,7 @@ impl Workbook {
         Ok(())
     }
 
-    /// Up to 0.7.0 a step that moved cells and brought or took a calculated column kept one text of its
+    /// Before 0.8.0 a step that moved cells and brought or took a calculated column kept one text of its
     /// formula, and nothing says whether that is from before or after the cells moved. The steps of now keep
     /// both ([`Self::texts_to_keep`]).
     fn expect_own_moves_known(&self, foot: Option<&Footprint>, kept: &[StepText], parts: &[Part], undo: bool, what: &str) -> Result<()> {

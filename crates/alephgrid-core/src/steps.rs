@@ -208,9 +208,9 @@ pub(crate) enum Part {
 
 /// What a step did in the sheet engine, by stable sheet id.
 ///
-/// Since 0.7.1 it also keeps what undo needs to bring everything back as it was. These fields are at the
+/// Since 0.8.0 it also keeps what undo needs to bring everything back as it was. These fields are at the
 /// end (`sheet_ids_used` in `workbook.rs` reads the first `tabs`), and left out when they say nothing.
-/// 0.7.0 passes over them, and leaves them as they are when it undoes or redoes the step. So whoever reads
+/// An earlier version passes over them, and leaves them as they are when it undoes or redoes the step. So whoever reads
 /// them looks whether they still hold.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

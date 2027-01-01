@@ -727,6 +727,17 @@ impl<'a> UserModel<'a> {
         Ok(())
     }
 
+    /// Adds a sheet with this name (Alephgrid patch). [`UserModel::new_sheet`] and a rename would
+    /// give it another one first, and a formula that names a deleted sheet of that name would go
+    /// over to this one.
+    pub fn new_sheet_called(&mut self, name: &str) -> Result<(), String> {
+        let index = self.model.workbook.worksheets.len() as u32;
+        self.model.insert_sheet(name, index, None)?;
+        self.set_selected_sheet(index)?;
+        self.push_diff_list(vec![Diff::NewSheet { index, name: name.to_string() }]);
+        Ok(())
+    }
+
     /// Duplicates a sheet by index, placing the copy right after it and
     /// selecting it.
     ///

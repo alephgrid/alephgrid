@@ -2552,3 +2552,27 @@ fn grouped(n: u64) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_follow_their_tracker() {
+        const FORMULA: &str = "=SUM(Goods[x],Plan!$A$3:A5)+SUM('a+b'!C1:C4)";
+        const LAST: &str = "ROWS('a+b'!$C$1:$C$4)";
+        let now = |tracker: &str| -> Option<Vec<String>> {
+            let now = tracked(FORMULA, tracker)?;
+            Some(now.into_iter().map(|r| r.map_or_else(|| "gone".into(), |r| r.text())).collect())
+        };
+        assert_eq!(tracker(FORMULA).unwrap(), format!("=ROWS(Plan!$A$3:$A$5)+{LAST}"));
+        assert_eq!(now(&format!("=ROWS(Plan!$A$4:$A$6)+{LAST}")).unwrap(), ["Plan!$A$4:A6", "'a+b'!C1:C4"]);
+        // All of it was deleted, or one edge. The other one does not say where the range is then.
+        for lost in ["ROWS(#REF!)", "ROWS(#REF!:$A$3)", "ROWS(Plan!$A$3:#REF!)"] {
+            assert_eq!(now(&format!("={lost}+{LAST}")).unwrap(), ["gone", "'a+b'!C1:C4"], "{lost}");
+        }
+        // The tracker of another formula.
+        assert_eq!(now("=ROWS(Plan!$A$4:$A$6)"), None);
+        assert_eq!(now(""), None);
+    }
+}
