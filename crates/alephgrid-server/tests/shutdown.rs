@@ -423,7 +423,7 @@ fn folder(root: &Path, path: &str) -> PathBuf {
     dir
 }
 
-/// A link to the folder `to`, as Scoop makes it: on Windows a junction, which needs no rights.
+/// A link to the folder `to`. On Windows a junction, which needs no rights.
 fn link(to: &Path, at: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(to, at).unwrap();
@@ -480,7 +480,26 @@ async fn new_workbooks_are_not_kept_in_a_folder_that_scoop_deletes() {
     assert!(rights(&data), "other accounts can open it");
 }
 
-/// Workbooks that an earlier version left there stay in sight, and what the warning says to do works.
+/// Scoop and winget can be set to keep programs in any folder. Each finds the same home folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn scoop_and_winget_are_known_in_any_folder() {
+    let c = Computer::new();
+    let data = c.home.join("alephgrid-data");
+    folder(&c.root, "tools/shims");
+    let mut made = Vec::new();
+    for (place, who) in [("tools/apps/alephgrid/0.7.1", "Scoop"), ("programs/Alephgrid.Alephgrid_Microsoft.Winget.Source_8wekyb3d8bbwe", "winget")] {
+        let p = start(c.server(&folder(&c.root, place))).await;
+        assert_eq!(workbooks(&p).await, made, "{who}");
+        let wb = create(&p, who).await;
+        assert!(data.join(&wb).join("workbook.json").is_file(), "{who}: the workbook is not in the home folder");
+        made.push(wb);
+        let (used, told) = said(p).await;
+        assert_eq!(used, data.display().to_string(), "{who}");
+        assert!(told.contains(&format!("belongs to {who}, which can delete it")), "{told}");
+    }
+}
+
+/// Workbooks that are there already stay in sight, and what the warning says to do works.
 #[tokio::test(flavor = "multi_thread")]
 async fn workbooks_in_scoops_folder_are_used_with_a_warning_until_somebody_moves_them() {
     let c = Computer::new();
@@ -506,12 +525,11 @@ async fn workbooks_in_scoops_folder_are_used_with_a_warning_until_somebody_moves
     assert_eq!(said(p).await.0, home.display().to_string());
 }
 
-/// Scoop makes the folder under `persist` when it installs Alephgrid, and links it into the folder of the
-/// program before Alephgrid runs for the first time. The next version gets the same link.
+/// Somebody linked a folder of their own into the folder of the program, to keep their workbooks.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_folder_that_scoop_links_is_used_as_it_is_and_the_next_version_finds_it() {
+async fn a_link_to_a_safe_folder_is_used_as_it_is() {
     let c = Computer::new();
-    let kept = folder(&c.root, "scoop/persist/alephgrid/alephgrid-data");
+    let kept = folder(&c.home, "Documents/workbooks");
     #[cfg(unix)]
     std::fs::set_permissions(&kept, std::os::unix::fs::PermissionsExt::from_mode(0o750)).unwrap();
     let before = rights(&kept);
@@ -521,15 +539,14 @@ async fn the_folder_that_scoop_links_is_used_as_it_is_and_the_next_version_finds
     assert!(kept.join(&wb).join("workbook.json").is_file(), "the workbook is not behind the link");
     assert_eq!(said(p).await, ("./alephgrid-data".to_string(), String::new()));
 
-    let next = folder(&c.root, "scoop/apps/alephgrid/0.7.2");
-    link(&kept, &next.join("alephgrid-data"));
-    let current = next.with_file_name("current");
-    link(&next, &current);
+    // Scoop's own link to the version in use is another way to the same place.
+    let current = c.scoop.with_file_name("current");
+    link(&c.scoop, &current);
     let p = start(c.server(&current)).await;
     assert_eq!(workbooks(&p).await, [wb]);
     assert_eq!(said(p).await, ("./alephgrid-data".to_string(), String::new()));
     assert!(!c.home.join("alephgrid-data").exists());
-    assert_eq!(rights(&kept), before, "Scoop made this folder, so Alephgrid leaves its rights as they are");
+    assert_eq!(rights(&kept), before, "Alephgrid did not make this folder, so it leaves its rights as they are");
 }
 
 /// Everywhere else nothing changes, also where somebody unpacked the zip by hand.

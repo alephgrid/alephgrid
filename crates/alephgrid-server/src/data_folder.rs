@@ -116,7 +116,7 @@ mod tests {
         dir
     }
 
-    /// A link to the folder `to`, as Scoop makes it: on Windows a junction, which needs no rights.
+    /// A link to the folder `to`. On Windows a junction, which needs no rights.
     fn link(to: &Path, at: &Path) {
         #[cfg(unix)]
         std::os::unix::fs::symlink(to, at).unwrap();
@@ -139,6 +139,43 @@ mod tests {
             // Not there yet, so there is no real path to ask for: what is written decides.
             assert_eq!(owner(&at(&dir.path().join("later"), path)), Some(who), "{path}, not made");
         }
+    }
+
+    /// Scoop and winget can be set to keep programs in any folder, such as D:\tools. Scoop always has
+    /// `shims` beside `apps`, and winget names the folder after the package.
+    #[test]
+    fn scoop_and_winget_are_known_in_any_folder() {
+        for (path, who) in [
+            ("apps/alephgrid/0.7.1", "Scoop"),
+            ("apps/alephgrid/current", "Scoop"),
+            ("apps/alephgrid/0.7.1/alephgrid-data", "Scoop"),
+            ("Alephgrid.Alephgrid_Microsoft.Winget.Source_8wekyb3d8bbwe", "winget"),
+            ("Alephgrid.Alephgrid/bin", "winget"),
+        ] {
+            for path in [path.to_string(), path.to_lowercase(), path.to_uppercase()] {
+                let tools = tempfile::tempdir().unwrap();
+                made(tools.path(), "shims");
+                assert_eq!(owner(&made(tools.path(), &path)), Some(who), "{path}");
+            }
+        }
+    }
+
+    /// Many people have a folder called `apps`.
+    #[test]
+    fn without_shims_beside_it_a_folder_called_apps_belongs_to_nobody() {
+        let home = tempfile::tempdir().unwrap();
+        let mine = ["apps/mine/2026", "apps/alephgrid/0.7.1", "apps/alephgrid/current/alephgrid-data"].map(|path| made(home.path(), path));
+        let nobodys = |when: &str| {
+            for place in &mine {
+                assert_eq!(owner(place), None, "{when}: {}", place.display());
+            }
+        };
+        nobodys("no shims");
+        made(home.path(), "apps/shims");
+        made(home.path(), "apps/mine/shims");
+        nobodys("shims elsewhere");
+        std::fs::write(home.path().join("shims"), "").unwrap();
+        nobodys("a file called shims");
     }
 
     /// Windows parts folders with both strokes, and gives real paths in a form of their own.
@@ -189,6 +226,12 @@ mod tests {
             "wine-cellar",
             "node_modules.old/alephgrid",
             "my-site-packages",
+            "Alephgrid.AlephgridNotes",
+            "my Alephgrid.Alephgrid_notes",
+            // Beside `shims`, but not a version of a program in `apps`.
+            "tools/shims",
+            "tools/persist/alephgrid/alephgrid-data",
+            "tools/my-apps/alephgrid/0.7.1",
             // A zip that somebody unpacked.
             "Downloads/alephgrid-0.7.1-x86_64-pc-windows-msvc",
         ] {
@@ -200,8 +243,10 @@ mod tests {
     #[test]
     fn the_nearest_package_manager_is_named() {
         let dir = tempfile::tempdir().unwrap();
+        made(dir.path(), "tools/shims");
         for (path, who) in [
             ("scoop/apps/nodejs/22.1.0/node_modules/alephgrid", "npm"),
+            ("tools/apps/nodejs/22.1.0/node_modules/alephgrid", "npm"),
             ("opt/homebrew/Cellar/python@3.13/3.13.1/lib/python3.13/site-packages/alephgrid", "your Python package manager"),
             ("lib/node_modules/scoop/apps/alephgrid", "Scoop"),
         ] {
@@ -281,7 +326,7 @@ mod tests {
         );
     }
 
-    /// Scoop makes the folder and the link before the first start, so there can be nothing in it yet.
+    /// Somebody made the link to keep their workbooks. There can be nothing in the folder behind it yet.
     #[test]
     fn a_link_to_a_safe_place_is_used_as_it_is() {
         let dir = tempfile::tempdir().unwrap();
