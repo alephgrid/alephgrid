@@ -20,6 +20,10 @@
 #            release, on a branch: release build, zip, SBOM, installing the npm package, the
 #            wheel and tools/install.ps1 from the files it built, and the Windows tests as a
 #            release runs them. Publishes nothing.
+#   sign-check  run_sign_check = true (tools/ci.sh sign-check): sign and verify a throwaway file and
+#            image the way a release does. Publishes nothing, needs no context.
+#   tap-check  run_tap_check = true (tools/ci.sh tap-check): install the public Homebrew formula on a
+#            Mac and test it. Publishes nothing, needs no context.
 #
 # A failing test fails its job in every tier: no retries, no "|| true" (tools/test_gate.py checks).
 
@@ -51,6 +55,12 @@ parameters:
     type: boolean
     default: false
   run_windows_release:
+    type: boolean
+    default: false
+  run_sign_check:
+    type: boolean
+    default: false
+  run_tap_check:
     type: boolean
     default: false
 
@@ -156,6 +166,20 @@ commands:
             echo "$sha256  $f" | sha256sum -c -
             sudo tar -xzf "$f" -C /usr/local/bin cargo-nextest
             cargo-nextest nextest --version
+  # The signing tool, by version and SHA-256. To update it, change both in their own pull request,
+  # then run tools/ci.sh sign-check (docs/CI.md, "Release safety").
+  cosign-setup:
+    steps:
+      - run:
+          name: cosign (pinned, checked against its SHA-256)
+          command: |
+            v=3.1.7
+            sha256=51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
+            f="$(mktemp -d)/cosign"
+            curl -fsSL -o "$f" "https://github.com/sigstore/cosign/releases/download/v$v/cosign-linux-amd64"
+            echo "$sha256  $f" | sha256sum -c -
+            sudo install -m 755 "$f" /usr/local/bin/cosign
+            cosign version
   python-sandbox:
     steps:
       - run:
@@ -788,6 +812,10 @@ jobs:
             [ "${CIRCLE_TAG:-}" = "v$v" ] || { echo "run the release on tag v$v (this is '${CIRCLE_TAG:-no tag}')"; exit 1; }
             # The whole version: "## 1.2.0-rc.1" is not the section of 1.2.0.
             awk -v h="## $v" '$0 == h || index($0, h " ") == 1 { found = 1 } END { exit !found }' CHANGELOG.md || { echo "CHANGELOG.md has no '## $v' section"; exit 1; }
+      # Here too, so that a release that cannot be signed stops before the long builds.
+      - run:
+          name: The signer is filled in, and the documents name the same one
+          command: tools/release/sign.sh identity
       - run:
           name: The tagged commit is on main
           command: |
@@ -1021,8 +1049,7 @@ jobs:
   # Software bills of materials (CycloneDX JSON), uploaded next to the archives and listed in
   # SHA256SUMS: one per release target for the Rust dependencies linked into that binary, and
   # one for the web bundle's production npm dependencies. The C/C++ libraries bundled in DuckDB
-  # are not in cargo's graph; they are listed in THIRD-PARTY-NOTICES.md. Signatures for the
-  # archives and SBOMs are not produced yet (9.11).
+  # are not in cargo's graph; they are listed in THIRD-PARTY-NOTICES.md.
   release-sbom:
     executor: vm
     steps:
@@ -1069,6 +1096,28 @@ jobs:
             v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
             tools/release/verify.sh "$v" dist << parameters.targets >>
 
+  # Signs SHA256SUMS, which covers every published file, and each archive (docs/RELEASING.md,
+  # "Signatures"). It has no context, so no publishing token is near the signing tool. It hands on
+  # only the folder signatures/: the files in dist/ reach release-draft from the jobs that built them.
+  release-sign:
+    executor: node
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - cosign-setup
+      - run:
+          name: Sign the checksums and the archives, without a stored key (tools/release/sign.sh)
+          command: |
+            mkdir signatures
+            cat dist/*.sha256 > signatures/SHA256SUMS
+            (cd dist && sha256sum --strict -c ../signatures/SHA256SUMS)
+            tools/release/sign.sh files signatures signatures/SHA256SUMS dist/*.tar.gz dist/*.zip
+      - persist_to_workspace:
+          root: .
+          paths:
+            - signatures
+
   release-draft:
     executor: node
     steps:
@@ -1076,16 +1125,34 @@ jobs:
       - attach_workspace:
           at: .
       - run:
-          name: Private draft GitHub release with every archive, SBOM and the checksums
+          name: The files are the ones that were signed
           command: |
             cat dist/*.sha256 > dist/SHA256SUMS
+            cmp dist/SHA256SUMS signatures/SHA256SUMS
+            (cd dist && sha256sum --strict -c SHA256SUMS)
+            # Everything in dist/ is published, so a file that no checksum covers stops the release.
+            diff <(cd dist && find . -mindepth 1 ! -name '*.sha256' ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort) \
+                 <(awk '{print $2}' dist/SHA256SUMS | LC_ALL=C sort) || { echo "dist/ and SHA256SUMS name different files" >&2; exit 1; }
+            for f in dist/SHA256SUMS dist/*.tar.gz dist/*.zip; do
+              s="signatures/$(basename "$f").sigstore.json"
+              [ -s "$s" ] || { echo "$f has no signature: not making a draft" >&2; exit 1; }
+              cp "$s" dist/
+            done
+      - run:
+          name: Private draft GitHub release with every archive, SBOM, the checksums and the signatures
+          command: |
             tools/release/github.sh draft "<< pipeline.parameters.release_version >>" dist
 
   release-publish-github:
     executor: node
     steps:
       - checkout
-      - run: tools/release/github.sh publish "<< pipeline.parameters.release_version >>"
+      # For signatures/, the list that the draft is compared with.
+      - attach_workspace:
+          at: .
+      - run:
+          name: Publish the draft, if it still holds exactly the signed files
+          command: tools/release/github.sh publish "<< pipeline.parameters.release_version >>" signatures
 
   release-docker:
     executor: vm
@@ -1093,8 +1160,9 @@ jobs:
       - checkout
       - attach_workspace:
           at: .
+      - cosign-setup
       - run:
-          name: Multi-architecture image from the tested binaries, to ghcr.io
+          name: Multi-architecture image from the tested binaries, signed, to ghcr.io
           command: |
             v="<< pipeline.parameters.release_version >>"
             # Third-party images run here by digest, never by a tag someone can move, and
@@ -1102,6 +1170,7 @@ jobs:
             # (docs/CI.md, "Release safety").
             docker run --privileged --rm tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
             docker buildx create --use --name release --driver-opt image=moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+            (cd dist && sha256sum --strict -c ../signatures/SHA256SUMS)   # the signed files, nothing else
             # The build context (Dockerfile.release): each architecture's tested binary, taken from
             # its release archive, and the notices.
             ctx=dist/docker
@@ -1113,15 +1182,16 @@ jobs:
             cp LICENSE NOTICE THIRD-PARTY-NOTICES.md "$ctx/"
             echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${GITHUB_USER:?set GITHUB_USER in the release context}" --password-stdin
             # People who name no tag get "latest". A pre-release must not move it.
-            tags=(-t ghcr.io/alephgrid/alephgrid:"$v" -t ghcr.io/alephgrid/alephgrid:latest)
+            tags=("$v" latest)
             case "$v" in *-*)
-              tags=(-t ghcr.io/alephgrid/alephgrid:"$v")
+              tags=("$v")
               echo "$v is a pre-release: the image gets only its version tag, and latest stays where it is" ;;
             esac
-            docker buildx build -f Dockerfile.release --platform linux/amd64,linux/arm64 \
+            # Pushes, signs, and only then sets the tags. The source label links the package to the
+            # repository on GitHub. What runs there needs the login above and none of these tokens.
+            env -u GITHUB_TOKEN -u PYPI_TOKEN -u NPM_TOKEN tools/release/image.sh ghcr.io/alephgrid/alephgrid Dockerfile.release "$ctx" "${tags[@]}" -- \
               --label org.opencontainers.image.source=https://github.com/alephgrid/alephgrid \
-              --label org.opencontainers.image.version="$v" --label org.opencontainers.image.licenses=Apache-2.0 \
-              "${tags[@]}" --push "$ctx"
+              --label org.opencontainers.image.version="$v" --label org.opencontainers.image.licenses=Apache-2.0
 
   # Publishes with npm trusted publishing (a short-lived token from CircleCI, nothing stored), or with
   # NPM_TOKEN while the release context still has one (docs/RELEASING.md, "npm: trusted publishing").
@@ -1163,6 +1233,7 @@ jobs:
           no_output_timeout: 20m
           command: |
             v="<< pipeline.parameters.release_version >>"
+            (cd dist && sha256sum --strict -c ../signatures/SHA256SUMS)   # the signed files, nothing else
             node tools/release/npm.mjs "$v" dist npm-out
             # Never print a token here, or a part of one.
             oidc_token() {
@@ -1232,6 +1303,7 @@ jobs:
           command: |
             v="<< pipeline.parameters.release_version >>"
             export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)   # same commit, same wheel bytes
+            (cd dist && sha256sum --strict -c ../signatures/SHA256SUMS)   # the signed files, nothing else
             python3 tools/release/pypi.py "$v" dist pypi-out
             # twine and all it depends on, by hash; update in its own pull request (docs/CI.md, "Release safety").
             python3 -m pip install -q --require-hashes --only-binary :all: -r tools/release/pypi-requirements.txt
@@ -1260,7 +1332,120 @@ jobs:
             TWINE_USERNAME=__token__ TWINE_PASSWORD="${PYPI_TOKEN:?set PYPI_TOKEN in the release context}" \
               python3 -m twine upload --non-interactive "${upload[@]}"
 
+  # ------------------------------------------------- checks of the release's surroundings, by hand
+  # Signs a throwaway file and image with the scripts of a release and verifies them
+  # (tools/ci.sh sign-check; docs/RELEASING.md, "Signatures"). The image goes to a registry inside this
+  # machine. Sigstore's public log keeps an entry for each signature, as it does for a release.
+  sign-check:
+    executor: vm
+    environment:
+      SIGN_CHECK: "1"
+    steps:
+      - checkout
+      - cosign-setup
+      - run:
+          name: Sign and verify a file
+          command: |
+            mkdir throwaway
+            echo "Alephgrid signing check, not a release. $CIRCLE_BUILD_URL" > throwaway/not-a-release.txt
+            tools/release/sign.sh files throwaway throwaway/not-a-release.txt
+      - run:
+          name: A changed file and another signer are refused
+          command: |
+            cd throwaway
+            b=not-a-release.txt.sigstore.json
+            verify() { cosign verify-blob --bundle "$b" --certificate-identity-regexp "$1" --certificate-oidc-issuer-regexp '^https://oidc\.circleci\.com/org/' "$2"; }
+            # The same command must pass first; otherwise the refusals below show nothing.
+            verify '^https://circleci\.com/api/v2/projects/' not-a-release.txt
+            { cat not-a-release.txt; echo changed; } > changed.txt
+            if verify '^https://circleci\.com/api/v2/projects/' changed.txt; then echo "a changed file was accepted" >&2; exit 1; fi
+            if verify '^https://example\.com/' not-a-release.txt; then echo "another signer was accepted" >&2; exit 1; fi
+            echo "both were refused"
+      - run:
+          name: Push, sign, tag and verify an image, in a registry on this machine
+          command: |
+            # By digest, as in release-docker. This is registry 2.8.3; like ghcr.io it keeps signatures under a tag.
+            docker run -d --name registry -p 127.0.0.1:5000:5000 registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+            curl -fsS --retry 30 --retry-delay 1 --retry-all-errors -o /dev/null http://localhost:5000/v2/
+            docker buildx create --use --name check --driver-opt network=host --driver-opt image=moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+            printf 'FROM scratch\nCOPY not-a-release.txt /\n' > throwaway/Dockerfile
+            tools/release/image.sh localhost:5000/not-a-release throwaway/Dockerfile throwaway check latest -- --label check=1
+      - run:
+          name: When a tag gets another digest, the tags after it are not set
+          command: |
+            # A docker that reports another digest for every tag, and is the real one otherwise.
+            mkdir other-digest
+            printf '%s\n' '#!/bin/bash' "if [[ \"\$*\" == *'imagetools inspect'* ]]; then echo sha256:another; else exec $(command -v docker) \"\$@\"; fi" > other-digest/docker
+            chmod +x other-digest/docker
+            if PATH="$PWD/other-digest:$PATH" tools/release/image.sh localhost:5000/not-a-release throwaway/Dockerfile throwaway first second 2> refused.txt; then
+              echo "another digest was accepted" >&2; exit 1
+            fi
+            cat refused.txt
+            grep -q 'not-a-release:first is sha256:another, not the signed' refused.txt
+            curl -fsS http://localhost:5000/v2/not-a-release/tags/list | tee tags.json
+            jq -e '.tags | contains(["first"]) and (index("second") == null)' tags.json
+      - run:
+          name: Do the documents name this signer?
+          command: |
+            tools/release/sign.sh identity || echo "Not yet: put the issuer and the identity printed above into the files that docs/RELEASING.md names (Signatures)."
+
+  # The public Homebrew formula on a real Mac (tools/ci.sh tap-check; docs/RELEASING.md, "Homebrew").
+  tap-check:
+    macos:
+      xcode: "26.6.0"
+    resource_class: m4pro.medium
+    environment:
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - checkout
+      - run:
+          name: brew update
+          command: brew update && brew --version
+      - run:
+          name: Install from the public tap
+          command: |
+            export HOMEBREW_NO_AUTO_UPDATE=1
+            brew install alephgrid/tap/alephgrid
+            brew list --versions alephgrid
+      - run:
+          name: The formula's own test
+          command: HOMEBREW_NO_AUTO_UPDATE=1 brew test alephgrid/tap/alephgrid
+      - run:
+          name: The installed program, and the version the tap should have
+          command: |
+            bin="$(brew --prefix)/bin/alephgrid"
+            installed=$("$bin" --version)
+            echo "installed: $installed"
+            echo "extended attributes (com.apple.quarantine would mean a warning at the first start):"
+            xattr -l "$bin"
+            here=$(sed -n 's|.*/releases/download/v\([^/]*\)/.*|\1|p' packaging/homebrew/Formula/alephgrid.rb | sort -u)
+            [ "$installed" = "alephgrid $here" ] || { echo "packaging/homebrew/ here has $here: the tap and this branch differ" >&2; exit 1; }
+      - run:
+          name: brew audit (findings are shown and do not fail the job; an audit that did not run does)
+          command: |
+            status=0
+            HOMEBREW_NO_AUTO_UPDATE=1 brew audit --strict --formula alephgrid/tap/alephgrid > audit.txt 2>&1 || status=$?
+            cat audit.txt
+            if [ "$status" -eq 0 ]; then
+              echo "no findings"
+            elif grep -Eq '[0-9]+ problems? in [0-9]+ formula' audit.txt; then
+              echo "findings above: fix them in tools/release/homebrew.sh"
+            else
+              echo "brew audit did not finish (exit $status)" >&2; exit 1
+            fi
+
 workflows:
+  sign-check:
+    when: << pipeline.parameters.run_sign_check >>
+    jobs:
+      - sign-check
+
+  tap-check:
+    when: << pipeline.parameters.run_tap_check >>
+    jobs:
+      - tap-check
+
   windows:
     when: << pipeline.parameters.run_windows >>
     jobs:
@@ -1540,8 +1725,9 @@ workflows:
       - release-verify:
           requires: [release-linux-amd64, release-linux-arm64, release-macos, release-windows, release-sbom]
           filters: *on-tags
-      - release-draft:
-          context: release
+      # After every check, so that only a commit that passed them all gets a signature. No context:
+      # see the job.
+      - release-sign:
           requires:
             - release-verify
             - release-windows-install
@@ -1559,6 +1745,11 @@ workflows:
             - long-server
             - mutation
           filters: *on-tags
+      # Behind release-sign, and so behind everything that one waits for.
+      - release-draft:
+          context: release
+          requires: [release-sign]
+          filters: *on-tags
       - approve-publish:
           type: approval
           requires: [release-draft]
@@ -1569,13 +1760,13 @@ workflows:
           filters: *on-tags
       - release-docker:
           context: release
-          requires: [approve-publish]
+          requires: [release-publish-github]
           filters: *on-tags
       - release-npm:
           context: release
-          requires: [approve-publish]
+          requires: [release-publish-github]
           filters: *on-tags
       - release-pypi:
           context: release
-          requires: [approve-publish]
+          requires: [release-publish-github]
           filters: *on-tags

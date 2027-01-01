@@ -291,7 +291,8 @@ type alephgrid-X.Y.Z-x86_64-pc-windows-msvc.zip.sha256
 ```
 
 Take the `.sha256` file from the [release page](https://github.com/alephgrid/alephgrid/releases). A
-match shows that you have the file that is on that page. It does not show who built it.
+match shows that you have the file that is on that page. It does not show who built it:
+[Check who built a download](#check-who-built-a-download) does.
 
 **What is different on Windows:**
 
@@ -310,6 +311,53 @@ match shows that you have the file that is on that page. It does not show who bu
   scanner or a backup program. Try again when it is done.
 - When the database reports a full disk, the server recognizes that only on English Windows.
 - It was tested only on Windows Server 2022, not on Windows 10 or 11.
+
+## Check who built a download
+
+Releases after 0.7.0 are signed with [Sigstore](https://www.sigstore.dev). A signature shows that
+this project's builds on CircleCI made the file, and that nobody changed it since. The check is free
+and needs no account. It needs [cosign](https://github.com/sigstore/cosign/releases) 3 or later.
+
+**It does not remove warnings.** macOS and Windows do not look at these signatures. They warn about a
+file from a browser as before.
+
+An archive has its signature beside it on the
+[release page](https://github.com/alephgrid/alephgrid/releases), in a file of the same name with
+`.sigstore.json` at the end. Download both and type, on one line:
+
+```sh
+cosign verify-blob --bundle alephgrid-X.Y.Z-TARGET.tar.gz.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/c4504935-cf49-492d-b833-4af3ee0f2dde/pipeline-definitions/266aeef3-3829-5fe0-adeb-65a667c49bf3 --certificate-oidc-issuer https://oidc.circleci.com/org/88c3dc48-7d14-428d-9f5d-0e4a1c7c2a39 alephgrid-X.Y.Z-TARGET.tar.gz
+```
+
+It must print `Verified OK`. For Windows the file is `alephgrid-X.Y.Z-x86_64-pc-windows-msvc.zip`.
+
+Every archive and SBOM is in the signed list of checksums. Check the list, then the files that you have:
+
+```sh
+cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/c4504935-cf49-492d-b833-4af3ee0f2dde/pipeline-definitions/266aeef3-3829-5fe0-adeb-65a667c49bf3 --certificate-oidc-issuer https://oidc.circleci.com/org/88c3dc48-7d14-428d-9f5d-0e4a1c7c2a39 SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS      # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
+```
+
+The Docker image:
+
+```sh
+cosign verify --certificate-identity https://circleci.com/api/v2/projects/c4504935-cf49-492d-b833-4af3ee0f2dde/pipeline-definitions/266aeef3-3829-5fe0-adeb-65a667c49bf3 --certificate-oidc-issuer https://oidc.circleci.com/org/88c3dc48-7d14-428d-9f5d-0e4a1c7c2a39 ghcr.io/alephgrid/alephgrid:X.Y.Z
+```
+
+**What it does not show.** The two long values name the project on CircleCI, not a release. Anyone who
+may start a build of this project, and any code that runs in one, can get a signature with the same
+values. You can read more in the certificate. For a release, the line after `.1.14` must end in
+`refs/tags/vX.Y.Z`, and the line after `.1.11` must end in `""`, not in `ssh-rerun`:
+
+```sh
+jq -r .verificationMaterial.certificate.rawBytes SHA256SUMS.sigstore.json | base64 -d | openssl x509 -inform DER -noout -text | grep -E -A1 '57264\.1\.(11|14):'
+```
+
+Do this after `cosign` printed `Verified OK` for the same file. It finds a signature made from a branch in
+the ordinary way. It does not stop a person who has access to our builds and wants to deceive you. For
+the Docker image we have no such command yet.
+
+The npm packages and the PyPI wheels have no such signature.
 
 ## Docker
 

@@ -10,8 +10,17 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 - **Back up first.** The storage format of workbooks stays at 14, so no copy is made at the first open. To go
   back to 0.7.0 or earlier, restore that backup.
-- **Do not open a workbook in 0.7.0 or earlier after this version has opened it.** If a sheet is hidden, that
-  alone can damage formulas and leave old totals with no mark.
+- **Do not work on a workbook in 0.7.0 or earlier after this version has opened it.** Earlier versions do not
+  follow Tables on a hidden sheet. A total there can keep an old number with no mark, and 0.6.0 can damage the
+  formulas. Where this version shows `#REF!` because the cell cannot be told, an earlier version can show a
+  wrong number again.
+
+### Security
+
+- **Release files and the Docker image are signed.** With one `cosign` command you can check that this
+  project's builds on CircleCI made an archive, the Windows zip, the list of checksums or the image
+  ([how](docs/OPERATIONS.md#check-who-built-a-download)). This does not remove the warnings that macOS and
+  Windows show for a file from a browser.
 
 ### Fixed
 
