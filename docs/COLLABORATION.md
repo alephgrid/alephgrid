@@ -39,7 +39,8 @@ A refusal is a `conflict` error and changes nothing: a request is all or nothing
 `moved: true` when what it addressed moved or is gone, so there is nothing to overwrite, only to
 refresh. Without `moved`, cells hold values the user did not see. The browser then refreshes,
 shows the other person's value and offers **Overwrite**, which resends the same change without
-its bases.
+its bases. It is still for the same rows: when rows or columns of the sheet were moved since, also by
+the same person, it is not saved, and a note says so.
 
 **Different cells never conflict**, even in the same row. **Area changes** (paste, fill, moving
 cells, find and replace, SQL `UPDATE`/`DELETE`) replace what is in their area when they run.
@@ -59,8 +60,10 @@ replaced.
   harmless).
 * A client that reads too slowly has its events dropped from that point until it catches up, then
   gets one `resync` naming the latest revision announced meanwhile. Replies are never dropped.
-* The browser sends one table's or sheet's edits one after another, in the user's order, and
-  remembers the values it wrote until a fetch started after they committed replaces them. A
+* The browser sends one table's or sheet's edits one after another, in the user's order. Fills,
+  pastes, Undo and Redo, and rows and columns that are put in or deleted wait in the same line.
+  Other changes, such as a sort, a merge or a format, are sent at once.
+* It remembers the values it wrote until a fetch started after they committed replaces them. A
   quick second edit of the same cell is therefore based on the user's own value, not taken for
   someone else's change. Rows it just appended are edited by record (`first_appended`).
 * Reads see committed changes only. The writer changes the sheet model in memory before it
@@ -81,14 +84,31 @@ replaced.
   computer. The page connects again by itself to send it, also when the workbook was closed for being
   idle. After that time the page gives the change up and says "Not saved". It does not wait longer,
   because a fill, a paste or a format has no bases to check: a late one could replace newer work.
-  The time goes on while the computer sleeps.
+* The time begins when the page notices that the connection is gone. From then on it goes on while the
+  computer sleeps, and also when the clock of the computer is changed. A change that is on its way when the
+  computer goes to sleep is not kept yet. The page sends it again when the computer is awake, however long
+  that was, with its original `mutation_id`. If it had not arrived the first time, it arrives late.
 * After an idle closing on a team server it is 90 seconds. A full server makes room only once another
-  workbook was not used for 30 seconds, and a start waits in line for up to 60. Waiting longer is safe
-  here: when somebody opens the workbook, this page is back within seconds.
+  workbook was not used for 30 seconds, and a start waits in line for up to 60. While this page can reach
+  the server, waiting longer does no harm: when somebody opens the workbook, this page is back within
+  seconds. When the page itself has no network, others can change the workbook in all of that time.
+* **A change that is given up takes others with it.** The page knows when the person made each change. What
+  they made after the lost one, and before it was given up, they made on top of something that is not there.
+  Of these the page gives up all that the server would not check: a fill, a paste of copied cells or over the
+  edge of a table, an **Overwrite**, a format, rows and columns put in or deleted, a change of the sheets,
+  Undo and Redo. A late fill would copy the cell without its value over what somebody else entered. Typed
+  values, pasted text and edits of records go on in their order, because each has its bases. A typed value
+  whose base is not known comes back to the person in a note.
+* The page names every change that was lost. It says "Not saved" until a change is saved that was made after
+  the loss. One that was made before the loss and is saved later does not end that.
 * An edit that waits in the page for the one before it has no time of its own yet. Its time begins when
   that one is saved or given up.
 * The check of a formula is kept like the change that depends on it, and asked again first. So no
   formula is saved unchecked because the connection was lost.
+* An entry can come back to the person: the server refused it, or could not check it in time. It keeps the
+  base and the place it had when it was typed. So when it is entered again, a value of somebody else is a
+  conflict as always. When rows or columns were moved since, also by the same person, it is not saved, and a
+  note asks where it belongs. An edit of a table's record goes to that record, in whichever row it is now.
 
 ## Undo
 

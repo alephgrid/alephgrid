@@ -86,14 +86,29 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   "Everything is saved". Now the page opens the workbook again by itself and saves the change. If somebody
   else changed the cell of a value you typed meanwhile, the page says so and offers *Overwrite*. If the page
   cannot connect for 90 seconds (60 minutes on your own computer), also because the computer slept, it says
-  "Not saved", and the panel no longer says that everything is saved. With nothing to save, the workbook
-  stays closed until you use it, as before.
+  "Not saved" and what was lost, and the panel no longer says that everything is saved. With nothing to save,
+  the workbook stays closed until you use it, as before.
   - What you typed in a cell and did not finish stays there. The panel says that it is not saved yet, and after
     *Open again* you go on in the same cell. Before, it could be lost, and the panel said "Everything is
     saved".
   - A formula that was still being checked when the connection was lost, for any reason, is now checked again
     when the page is connected, and then saved. One that cannot be read is not saved: it is back in its cell,
     with the reason. Before, a message appeared and the formula was gone.
+  - An entry that comes back to you to be corrected remembers what its cell showed when you typed it, and
+    where the cell was. If somebody else changed the cell since, the page asks before it replaces that. If rows
+    or columns were moved since, a note says so. Before, the corrected entry could replace their value or land
+    in another row, also when the connection was never lost.
+- **What waited behind a lost change no longer replaces what somebody else entered** (#449).
+  A change that cannot be sent in time is lost, as before. But what you did after it was still done: a fill
+  copied the cell without your value over what somebody else had entered meanwhile, a row was deleted together
+  with their new value, and Undo took back an older step. Then the page said "Saved". Now a fill, a paste of
+  copied cells, a format, rows and columns that you put in or delete, a change of the sheets, Undo and Redo are
+  lost together with the change before them. Values that you typed are still saved, unless somebody else
+  changed their cells.
+  - The message, the status and the panel name everything that was lost. The page says "Not saved" until
+    something is saved that you changed after the loss.
+  - Rows and columns that you put in or delete wait until the values that you typed before are saved. Before,
+    such a value could land in another row.
 
 ### Known issues
 

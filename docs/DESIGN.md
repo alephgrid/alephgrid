@@ -399,7 +399,7 @@ The save state by the workbook name, first match wins:
 
 | Text | Meaning |
 |---|---|
-| **Not saved** | A change was lost while the connection was down |
+| **Not saved** | A change was lost while the connection was down, and none waits for the connection now. The tooltip names what was lost. It stays until a change is saved that was made after the loss |
 | **Not saved: open Alephgrid again** | The server restarted; changes are kept in this window |
 | **Not saved yet: reconnecting** | Changes are kept and sent again |
 | **Paused** | The workbook's compute sleeps, and no change waits to be sent |

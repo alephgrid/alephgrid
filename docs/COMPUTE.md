@@ -107,7 +107,8 @@ which was not acknowledged connects again by itself and sends it. So does a page
 and the user pressed a key or clicked in the last minute. With nothing to send, the page shows the
 workbook as paused and reconnects when the user acts (Open again, or any key or click), so a forgotten
 tab keeps no workbook open. The page never finishes an entry by itself. One that was left open, or was
-refused, stays open under the paused screen, which says that it is not saved yet.
+refused, stays open under the paused screen, which says that it is not saved yet. If a change was lost,
+the screen names it.
 
 ## Limits
 
