@@ -47,7 +47,7 @@ Files can be CSV, TSV, Parquet, JSON, JSONL or XLSX. They are imported into one 
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--data-dir DIR` | `./alephgrid-data` | Where workbooks are stored |
+| `--data-dir DIR` | `./alephgrid-data` | Where workbooks are stored. If you start Alephgrid in the folder of a package manager, the default is [another folder](OPERATIONS.md#where-workbooks-are-kept) |
 | `--host ADDRESS` | `127.0.0.1` | Network interface to listen on. `0.0.0.0` serves your team; use it with `--auth accounts` |
 | `--port PORT` | `7878` | Port to listen on |
 | `--auth local\|accounts` | `local` | `local` has no sign-in and is for your own computer. `accounts` asks people to sign in, and roles apply |
@@ -57,7 +57,7 @@ Files can be CSV, TSV, Parquet, JSON, JSONL or XLSX. They are imported into one 
 | `--features LIST` | none | More groups of screens to show, with commas between: `review`, `governance`, `warehouses`, `teams` or `all`. This only shows and hides; rights are checked either way |
 | `--disable-sql` | off | Refuse everything that runs SQL a person wrote: the SQL console, saved queries, tables from queries, SQL columns and SQL functions. Formulas, analysis and Python functions still work |
 | `--web-dir DIR` | built in | Serve the web client from this folder |
-| `--log-format text\|json` | `text` | `json` writes one object per line, for log collectors. `RUST_LOG` sets the levels |
+| `--log-format text\|json` | `text` | `json` writes one object per line, for log collectors. `RUST_LOG` sets the levels. On your own computer the text shows warnings and few other lines ([more](OPERATIONS.md#logs)) |
 | `--metrics-token TOKEN` | none | At least 16 characters. Lets a scraper read `GET /metrics`. Without it, only instance administrators can |
 
 ### Sign-in
@@ -240,7 +240,7 @@ browser can then change data.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--data-dir DIR` | `./alephgrid-data` | The data folder of the running server |
+| `--data-dir DIR` | as for the server | The data folder of the running server |
 | `--print` | off | Print the path of the page to open instead of opening it |
 
 ## mcp
@@ -325,7 +325,7 @@ Stop the server first. [OPERATIONS.md](OPERATIONS.md) has the steps.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--data-dir DIR` | `./alephgrid-data` | The data folder |
+| `--data-dir DIR` | as for the server | The data folder |
 | `--master-key-file`, `--master-key-keychain`, `--master-key-kms`, `--master-key-kms-region` | as for the server | Where the master key is |
 | `--yes` | off | Do not ask first |
 
@@ -345,7 +345,7 @@ Stop the server first. [OPERATIONS.md](OPERATIONS.md) has the steps.
 | `--log-key KEY` | `verify`, `verify-proof` | The log's key, as text or a file |
 | `--witness-key KEY` | `verify-proof` | A witness's key. Can be repeated |
 | `--json` | `verify-proof` | Print JSON |
-| `--data-dir DIR` | `export` | The data folder. Default `./alephgrid-data` |
+| `--data-dir DIR` | `export` | The data folder. Default: as for the server |
 | `--format jsonl\|openlineage` | `export` | Default `jsonl` |
 | `--out FILE` | `export` | Default: standard output |
 
@@ -398,7 +398,7 @@ A witness checks that another server's receipt log only grows, and signs what it
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--dir DIR` | `./alephgrid-data/extensions` | Where to put them |
+| `--dir DIR` | `extensions` in the server's default data folder | Where to put them. If you name a data folder for the server, name the folder `extensions` in it here |
 
 ## python-runtime
 

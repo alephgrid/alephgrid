@@ -1,5 +1,6 @@
 # Builds the image from this checkout: docker compose up -d; the log shows the one-time setup
-# code for http://localhost:7878/setup. Ready-made setups with the published image:
+# code for http://localhost:7878/setup. Only this computer can open it: there is no HTTPS here,
+# so people on other computers need a proxy in front. Ready-made setups with the published image:
 # deploy/localhost (one person, loopback only) and deploy/team (accounts, HTTPS through Caddy).
 services:
   alephgrid:
@@ -7,7 +8,7 @@ services:
     image: alephgrid:latest
     restart: unless-stopped
     ports:
-      - "7878:7878"
+      - "127.0.0.1:7878:7878"
     environment:
       ALEPHGRID_AUTH: accounts            # people sign in; the first start logs a one-time setup code
       # ALEPHGRID_PUBLIC_URL: https://grid.example.com   # how people reach it (needed for SSO)
