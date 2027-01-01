@@ -123,7 +123,8 @@ cannot do this. It should tell the person which cells are marked.
 
 **A data table that depends on its input cell through a Table is marked in the same way.** *Recalculate* does not
 help there. The marks go when somebody changes the formulas so that it can be worked out
-([why](SHEET_TOOLS.md#what-if-tools-and-tables)). Until then `exact` is false for its results and for what reads them.
+([why](SHEET_TOOLS.md#what-if-tools-and-tables)). Until then `exact` is false for its results and for what reads them,
+formulas over Tables and pivot tables included.
 
 `exact` is true when no cell waited, the result was not cut short (`truncated`), no Table in it was
 sorted or filtered by formula results that are out of date, and no column in it reads a cell that waits. In

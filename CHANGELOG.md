@@ -87,8 +87,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   Now goal seek, the solver and a new data table refuse such a result and name the cell. A scenario report says
   `not worked out` and why. A data table that you already have keeps its numbers, marked as out of date, and the list of
   data tables gives the reason. This version also marks such data tables of earlier versions when you open the workbook.
-  The same goes for results of another data table. The advanced filter refuses a criteria formula that reads a
-  Table: it compared with an error or with empty cells.
+  The same goes for results of another data table and for the cells of a pivot table. A formula over a Table and a
+  pivot table that go by a marked result of a data table are marked now too, and so is what reads them. The
+  advanced filter refuses a criteria formula that reads a Table: it compared with an error or with empty cells.
+- **A pivot table over the results of a data table follows them at once.** It showed the numbers from before the last
+  change, with no mark, until something else changed.
 - **A SQL function or query that needs something Alephgrid does not have says so.** It told you to install an
   extension of the database, which nobody can do here.
 

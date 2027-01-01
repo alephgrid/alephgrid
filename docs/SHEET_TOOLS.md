@@ -574,7 +574,8 @@ depends on the cell [through a Table](#what-if-tools-and-tables).
 Goal seek, data tables, scenario reports and the solver try values on a copy of the sheets. What a formula takes
 from a Table keeps its present value there. So these tools refuse, or say so in place of a number, when the
 result depends on a tried cell through a Table. The tried cell is then a condition or a lookup value of a formula
-over the Table, or a calculated column reads it. The results of another data table count in the same way.
+over the Table, or a calculated column reads it. The results of another data table and the cells of a pivot table
+count in the same way: they are numbers that the copy does not work out again.
 
 - `=A1*2+SUM(big[amount])` works: what it takes from the Table does not depend on `A1`.
 - `=SUMIFS(big[amount],big[k],">"&A1)` is refused for other values of `A1`. This also goes for a condition that
@@ -583,8 +584,11 @@ over the Table, or a calculated column reads it. The results of another data tab
   the Table, at most 100,000 cells for one formula. Those work. When the Table grows past that, they do not.
 - A formula on the way with `INDIRECT` or `OFFSET` is refused when a formula over a Table, or a data table, could be
   behind it.
+- A calculated column counts only when the formula takes that column. Where a formula reads a Table by address, such
+  as `big!B2:B100`, and the Table is sorted or filtered, every column counts, because each can decide which rows
+  are there.
 - In a very large workbook, with more than 300,000 formulas, a result can be refused although it does not depend on
-  the cell through a Table, because not every formula is followed.
+  the cell through a Table, because not every formula is followed. Below that number a plan can have any length.
 
 ## Data tables
 
@@ -603,7 +607,8 @@ Limits: the input cells are on the sheet of the table and hold values. A table t
 and holds at most 10,000 results; a sheet holds 50 tables. When the tables need more than 1.5 seconds, they
 keep their older results and a message offers *Recalculate*. A data table is not made when its formulas depend on
 an input cell [through a Table](#what-if-tools-and-tables). When that begins later, the results stay as they were
-and are marked, and the list under *Data table…* gives the reason. *Recalculate* does not help then. The table
+and are marked, with every cell that is made from them, also through a formula over a Table or a pivot table.
+The list under *Data table…* gives the reason. *Recalculate* does not help then. The table
 follows again when the formulas allow it. `NOW` and `RAND` alone do not start a new calculation of a table. An XLSX
 file gets the results as values.
 
