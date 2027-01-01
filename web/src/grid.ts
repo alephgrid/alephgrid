@@ -1348,8 +1348,8 @@ export class Grid {
     if (s.y) ctx.fillRect(0, HEADER_H + s.y, this.fullW, BAR);
   }
 
-  /** The cells of the pane worked in, to be loaded. Only a split sheet asks for them here. */
-  private inView(): Range[] {
+  /** The cells of the pane worked in that are on the screen. Only a split sheet asks here for what is to be loaded. */
+  inView(): Range[] {
     const last = Math.min(this.displayRows() - 1, this.rowAtContent(this.scrollY + this.bodyHeight()), this.model.rowCount() - 1);
     const c0 = Math.max(0, this.colAt(this.rowHeaderWidth() + 1)), c1 = this.colAt(this.width - 1);
     const g = { r0: this.rowAtContent(this.scrollY), r1: last, c0, c1: c1 < 0 ? this.widths.length - 1 : c1 };
