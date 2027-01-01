@@ -168,6 +168,9 @@ function told(value: CellValue | undefined): CellValue | undefined {
   return typeof value !== "string" || (/^(-?\d+(\.\d+)?|[^\d=+\-'$€£¥₹(.%][^\d]*)?$/.test(value) && !/^(true|false)$/i.test(value)) ? value : undefined;
 }
 
+/** An entry that goes on from `base`, in the place it had. */
+const afresh = (e: GridEdit, base: CellValue | undefined): GridEdit => ({ ...e, base, over: undefined, began: e.began && { ...e.began, over: undefined } });
+
 /** No workbook has this many sheets. */
 const NO_SHEET = 4_000_000_000;
 
@@ -3909,17 +3912,20 @@ export class WorkbookScreen {
       return since.length < 1000 && unsure.every(({ e, at }) => since.every((h) => h.revision <= at || this.rpc.ours.has(h.revision) || spares(e, h))) ? out : lost;
     } catch { return lost; }
   }
-  private readonly checkedCells = (id: number, edits: GridEdit[]) => this.checked(edits, async (e) => {
+  /** What the server has now in an ordinary cell of sheet `id`, or in a record. */
+  private async cellNow(id: number, e: GridEdit): Promise<CellValue | undefined> {
     const sheet = this.indexOf(id);
     if (sheet === undefined) return undefined;
     const cell = (await this.rpc.call("sheet_fetch", { sheet, row_start: e.r, row_count: 1, column_start: e.c, column_count: 1 })).rows[0]?.[0];
     return cell ? cell[2] ?? cell[0] : "";
-  }, (e, h) => h.op === "edit" || (h.op === "sheet_set" && /^Changed cell [A-Z]+\d+$/.test(h.summary) && h.summary !== `Changed cell ${columnLetter(e.c)}${e.r + 1}`));
-  private readonly checkedRows = (area: TableArea, edits: GridEdit[]) => this.checked(edits, async (e) => {
+  }
+  private async recordNow(area: TableArea, e: GridEdit): Promise<CellValue | undefined> {
     const record = e.record ?? area.record(e.r - 1);
     const got = await this.rpc.call("fetch", { view_id: area.info.view_id, row_start: e.r - 1, row_count: 1, column_start: e.c - area.c0, column_count: 1 });
     return got.rows.length && (record === undefined || got.ids[0] === record) ? got.rows[0][0] : undefined;
-  }, (_, h) => h.op === "sheet_set");
+  }
+  private readonly checkedCells = (id: number, edits: GridEdit[]) => this.checked(edits, (e) => this.cellNow(id, e), (e, h) => h.op === "edit" || (h.op === "sheet_set" && /^Changed cell [A-Z]+\d+$/.test(h.summary) && h.summary !== `Changed cell ${columnLetter(e.c)}${e.r + 1}`));
+  private readonly checkedRows = (area: TableArea, edits: GridEdit[]) => this.checked(edits, (e) => this.recordNow(area, e), (_, h) => h.op === "sheet_set");
   /** The answer to changes of ours: the ones made over them are checked by it. */
   private wrote(writes: (Write | undefined)[], state: Write["state"]): void {
     for (const w of writes) if (w && !w.state) { w.state = state; if (state === "saved") { w.at = this.rpc.savedAt; w.over = undefined; } }
@@ -4007,8 +4013,9 @@ export class WorkbookScreen {
     if (record !== undefined) {
       const r = this.rowOf(area, record, e.r);
       if (r !== undefined) return { ...e, r, c, record };
-      // It was shown before the sheet was opened, and the rows are still not read: the record is named.
-      return area.record(e.r - 1) === undefined && began.generation === undefined && began.order === area.order ? { ...e, c, record } : null;
+      // It was shown before the sheet was opened again, and the rows are still not read: the record is named by
+      // its id.
+      return area.record(e.r - 1) === undefined && (began.generation === undefined || area.generation === undefined) && began.order === area.order ? { ...e, c, record } : null;
     }
     if (!added) return (began.generation === undefined ? began.order === area.order : began.generation === area.generation) ? { ...e, c } : null;
     if (added.refused || !area.canAppend) return null;
@@ -4050,6 +4057,14 @@ export class WorkbookScreen {
     if (edits.length !== 1 || !e.typed || e.value === null) return false;
     this.keepDraft(placeOf(sheet, e), e.value, e.value.length, `Not saved: ${clause(why)} Correct it, or press Escape to discard it.`);
     return true;
+  }
+
+  /** An entry that was refused because somebody else had changed its cell. The person is told that, so it goes
+   *  on from what the cell has now: the same question is not asked twice. A value that comes after this one is a
+   *  conflict again. */
+  private async fromNow(e: GridEdit, read: Promise<CellValue | undefined>): Promise<GridEdit> {
+    const base = await read.catch(() => undefined);
+    return base === undefined ? e : afresh(e, base);
   }
 
   /** What an entry is called when it is lost with the connection. */
@@ -4217,7 +4232,10 @@ export class WorkbookScreen {
       await this.refreshSheet(true);
       if (err.moved && !whole && sheet !== undefined && this.lost(sheet, edits, "rows of the table were added, deleted or moved before it was saved.")) return false;
       // Lost with the connection, or changed by somebody else: said as before.
-      if ((away() || (err.code !== "conflict" && err.code !== "unavailable")) && !whole && sheet !== undefined && this.keepTyped(sheet, edits, err.message)) return false;
+      if ((away() || (err.code !== "conflict" && err.code !== "unavailable")) && !whole && sheet !== undefined) {
+        if (err.code === "conflict" && edits.length === 1) edits = [await this.fromNow(edits[0], this.recordNow(area, edits[0]))];
+        if (this.keepTyped(sheet, edits, err.message)) return false;
+      }
       this.reportConflict(e, () => void this.overwrite(area.name, edits, whole), whole);
       return false;
     }
@@ -4297,7 +4315,10 @@ export class WorkbookScreen {
         // Another cell is at that address now, so what it holds is no change that somebody made to it.
         const elsewhere = moved || (code === "conflict" && lay && this.sheets.find((s) => s.id === id)?.layout !== lay.layout);
         if (elsewhere && this.lost(id, edits, MOVED)) return false;
-        if ((this.active?.id !== id || (code !== "conflict" && code !== "unavailable")) && this.keepTyped(id, edits, (e as Error).message)) return false;
+        if (this.active?.id !== id || (code !== "conflict" && code !== "unavailable")) {
+          if (code === "conflict" && edits.length === 1) edits = [await this.fromNow(edits[0], this.cellNow(id, edits[0]))];
+          if (this.keepTyped(id, edits, (e as Error).message)) return false;
+        }
         this.reportConflict(e, () => {
           const again = this.active?.id === id ? this.showCells(edits) : edits;
           void this.inSheetOrder((made) => this.commitSheetEdits(id, again, true, lay && { ...lay, own: true }, made));
@@ -4342,6 +4363,7 @@ export class WorkbookScreen {
         if ((err as RpcError).moved && this.lost(id, [{ ...e, value: typed }], MOVED)) return false;
         // A formula that was refused stays where it was typed, as in any cell.
         if ((err as RpcError).code !== "conflict" || this.active?.id !== id) {
+          if (beside && (err as RpcError).code === "conflict") e = await this.fromNow(e, this.cellNow(id, e));
           this.keepDraft(placeOf(id, e), typed, typed.length, `Formula not saved: ${(err as Error).message.replace(/\.$/, "")}. Correct it, or press Escape to discard it.`);
         } else this.reportConflict(err, beside ? () => void this.commitCalculated(id, e, true) : undefined);
         return false;
