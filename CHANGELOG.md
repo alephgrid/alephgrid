@@ -6,6 +6,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+## 0.7.1-rc.1 - 2027-01-02
+
 ### Read before upgrading
 
 - **Back up first.** The storage format of workbooks stays at 14, so no copy is made at the first open. To go
