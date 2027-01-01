@@ -1533,6 +1533,10 @@ impl Db<'_> {
     /// the time it took, the revision it read and the tables it read.
     /// The engine's plan of a checked user query, as text (M.01). The query is not run.
     pub fn explain_query(&self, sql: &str) -> Result<String> {
+        self.explain_query_checked(sql).map_err(crate::sql::without_extensions)
+    }
+
+    fn explain_query_checked(&self, sql: &str) -> Result<String> {
         let checked = self.check(sql)?;
         if !checked.params.is_empty() {
             anyhow::bail!("explain takes a query without $parameters: write their values in");
@@ -1546,6 +1550,10 @@ impl Db<'_> {
     }
 
     pub fn run_query(&self, sql: &str, params: &[QueryParam], limit: usize) -> Result<QueryResult> {
+        self.run_query_checked(sql, params, limit).map_err(crate::sql::without_extensions)
+    }
+
+    fn run_query_checked(&self, sql: &str, params: &[QueryParam], limit: usize) -> Result<QueryResult> {
         let checked = self.check(sql)?;
         sqlpolicy::validate_params(&checked.params, params)?;
         let started = std::time::Instant::now();
@@ -1634,6 +1642,10 @@ impl Db<'_> {
     /// Write the complete result of a user query to `path`, from one snapshot, streamed by
     /// DuckDB. Returns the rows written and the revision read.
     pub fn export_query(&self, sql: &str, params: &[QueryParam], path: &Path, format: ExportFormat) -> Result<(u64, u64)> {
+        self.export_query_checked(sql, params, path, format).map_err(crate::sql::without_extensions)
+    }
+
+    fn export_query_checked(&self, sql: &str, params: &[QueryParam], path: &Path, format: ExportFormat) -> Result<(u64, u64)> {
         let checked = self.check(sql)?;
         sqlpolicy::validate_params(&checked.params, params)?;
         self.snapshot(|| {

@@ -1221,6 +1221,10 @@ fn cache_suffix(cache: &crate::external::ResultCache, volatile: bool) -> String 
 }
 
 pub(crate) fn test_definition(source_conn: &Connection, definition: &FunctionDefinition, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<FunctionTestResult>> {
+    test_as_defined(source_conn, definition, cancel).map_err(crate::sql::without_extensions)
+}
+
+fn test_as_defined(source_conn: &Connection, definition: &FunctionDefinition, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<FunctionTestResult>> {
     let mut definition = definition.clone();
     definition.name = definition.name.to_uppercase();
     let definition = &definition;
@@ -1354,6 +1358,10 @@ const SQL_BATCH_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 /// for each call, in order. They run in a database of their own that holds no data of the
 /// workbook, so this needs no lock and a call can read nothing but its arguments.
 pub fn run_sql_calls(items: &[WorkbookFunction], name: &str, calls: &[PendingCall], cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Vec<CallResult>> {
+    sql_calls_run(items, name, calls, cancel).map_err(crate::sql::without_extensions)
+}
+
+fn sql_calls_run(items: &[WorkbookFunction], name: &str, calls: &[PendingCall], cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Vec<CallResult>> {
     let conn = scratch_database()?;
     for v in ordered(items)?.iter().filter(|v| v.definition.kind == FunctionKind::Sql) {
         check_sql_definition(&conn, &v.definition)?;
@@ -1394,7 +1402,7 @@ pub fn run_sql_calls(items: &[WorkbookFunction], name: &str, calls: &[PendingCal
             out[i] = Some(match r {
                 Ok(v) => sql_result(v),
                 Err(_) if late() => slow(),
-                Err(e) => CallResult::error("#VALUE!", e.to_string().lines().next().unwrap_or_default().chars().take(300).collect::<String>(), false),
+                Err(e) => CallResult::error("#VALUE!", crate::sql::without_extensions(e.into()).to_string().lines().next().unwrap_or_default().chars().take(300).collect::<String>(), false),
             });
         }
     }
