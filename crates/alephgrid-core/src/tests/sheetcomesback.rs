@@ -13,9 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 // ---- What a workbook holds ----
 
 /// The text in each filled cell and what the cell shows, by its place. Names and calculated columns are in it too.
-type Places = BTreeMap<String, (String, String)>;
+pub(super) type Places = BTreeMap<String, (String, String)>;
 
-fn all(wb: &mut Workbook) -> Places {
+pub(super) fn all(wb: &mut Workbook) -> Places {
     settle(wb);
     let mut out = Places::new();
     {
@@ -53,7 +53,7 @@ fn all(wb: &mut Workbook) -> Places {
 }
 
 /// What is not as it should be, of the places that start with one of these.
-fn differ(right: &Places, now: &Places, places: &[&str]) -> Vec<String> {
+pub(super) fn differ(right: &Places, now: &Places, places: &[&str]) -> Vec<String> {
     let names: BTreeSet<&String> = right.keys().chain(now.keys()).filter(|name| places.iter().any(|start| name.starts_with(start))).collect();
     let told = |held: Option<&(String, String)>| match held {
         None => "nothing".to_string(),
@@ -65,7 +65,7 @@ fn differ(right: &Places, now: &Places, places: &[&str]) -> Vec<String> {
 }
 
 /// Nothing is lost at the start: otherwise a story would compare one error with another.
-fn sound(places: Places) -> Places {
+pub(super) fn sound(places: Places) -> Places {
     let errors: Vec<_> = places.iter().filter(|(_, (text, shows))| text.contains("#REF!") || shows.starts_with('#')).collect();
     assert!(errors.is_empty(), "there are errors at the start: {errors:?}");
     places
@@ -77,12 +77,12 @@ fn index_of(wb: &Workbook, name: &str) -> u32 {
 }
 
 /// 50 records of r1 with amounts that add up to 1225, 30 of r2 (1935) and 20 of r3 (1790): 4950 in all.
-fn sales(wb: &mut Workbook) {
+pub(super) fn sales(wb: &mut Workbook) {
     wb.create_table_from_query("sales", "SELECT CASE WHEN i < 50 THEN 'r1' WHEN i < 80 THEN 'r2' ELSE 'r3' END AS region, i AS amount FROM range(100) r(i)").unwrap();
 }
 
 /// A Table of three records: n = 1, 2, 3.
-fn small(wb: &mut Workbook, table: &str) {
+pub(super) fn small(wb: &mut Workbook, table: &str) {
     wb.create_table_from_query(table, "SELECT i::INTEGER AS n FROM range(1, 4) r(i)").unwrap();
 }
 
@@ -135,7 +135,7 @@ const CELLS_OUT: Change = Change("", |wb| wb.shift_sheet_cells(SUMMARY, area("A2
 
 /// Ana makes the change, undoes it, redoes it and undoes it once more, and then the same with the workbook opened
 /// again before each of these. Tells what is not as it was before the change, or after it.
-fn there_and_back(way: &str, book: fn() -> TempWb, change: Change) -> Vec<String> {
+pub(super) fn there_and_back(way: &str, book: fn() -> TempWb, change: Change) -> Vec<String> {
     let mut wrong = Vec::new();
     for opens in ["", " in the workbook opened again"] {
         let mut t = book();

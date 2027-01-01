@@ -168,6 +168,88 @@ fn locks_stop_the_undo_and_redo_of_a_conversion() {
     assert!(t.wb.list_tables().unwrap().is_empty());
 }
 
+/// What is done with a Table one after the other, for the tests of locks below.
+type Act = (&'static str, fn(&mut Workbook) -> anyhow::Result<()>);
+
+const ACTS: [Act; 5] = [
+    ("format as table", |wb| wb.range_to_table(0, AREA, "Things", true).map(|_| ())),
+    ("a value", |wb| {
+        let view = wb.open_view(spec("Things"))?.view_id;
+        wb.edit(view, &[edit(0, "item", "marker")]).map(|_| ())
+    }),
+    ("a sort", |wb| wb.set_table_view("Things", ViewSpec { sort: vec![SortKey { column: "price".into(), desc: true }], ..spec("Things") }).map(|_| ())),
+    ("a column", |wb| wb.add_formula_column("Things", "gross", "price * 1.2")),
+    ("convert to range", |wb| wb.table_to_range("Things").map(|_| ())),
+];
+
+/// A lock holds as well when the sheet of the Table is hidden: everybody who edits may hide it. Undo and redo of all
+/// that was done with the Table are refused in the same words as on a shown sheet, and change nothing. Once the lock
+/// is off they go through.
+#[test]
+fn locks_stop_undo_and_redo_alike_when_the_sheet_of_the_table_is_hidden() {
+    fn answers(hides: bool) -> Vec<String> {
+        let everything = |t: &TempWb| {
+            let _hidden = crate::sheets::HiddenToo::new();
+            (all(t), fingerprint(&t.wb))
+        };
+        let mut t = things();
+        t.wb.with_sheets(|s| s.create("Front")).unwrap();
+        let mut said = Vec::new();
+        for (what, act) in ACTS {
+            act(&mut t.wb).unwrap_or_else(|e| panic!("{what}: {e:#}"));
+            let step = t.wb.revision().unwrap();
+            for redo in [false, true] {
+                let allow = crate::SheetAllowed { sort: false, ..Default::default() };
+                t.wb.set_sheet_locks(0, crate::SheetLocks { sheet: true, allow, ..Default::default() }).unwrap();
+                if hides {
+                    t.wb.with_sheets(|s| s.hide_sheet(0)).unwrap();
+                }
+                let before = everything(&t);
+                let answer = t.wb.undo_step(Some(step), redo).map_or_else(|e| format!("{e:#}"), |done| format!("it is done: {done:?}"));
+                assert!(everything(&t) == before, "{what}, hidden {hides}, redo {redo}: something changed: {answer}");
+                said.push(format!("{what}, redo {redo}: {answer}"));
+                if hides {
+                    t.wb.with_sheets(|s| s.unhide_sheet("Data")).unwrap();
+                }
+                t.wb.set_sheet_locks(0, crate::SheetLocks::default()).unwrap();
+                t.wb.undo_step(Some(step), redo).unwrap_or_else(|e| panic!("{what}, hidden {hides}, redo {redo}, without the lock: {e:#}")).unwrap();
+            }
+        }
+        said
+    }
+    let shown = answers(false);
+    assert_eq!(shown.len(), 2 * ACTS.len());
+    assert!(shown.iter().all(|s| s.contains("lock") && s.contains("nothing was changed")), "{shown:#?}");
+    assert_eq!(answers(true), shown);
+}
+
+/// When a workbook has locks and the sheet of a Table cannot be found in it, nobody knows whether they stand in the
+/// way. Undo is refused then, and does not pass for want of a lock.
+#[test]
+fn undo_is_refused_when_the_sheet_of_the_table_is_not_found() {
+    let mut t = things();
+    let front = t.wb.with_sheets(|s| s.create("Front")).unwrap().index;
+    let mut steps = Vec::new();
+    ACTS[0].1(&mut t.wb).unwrap();
+    for (what, act) in &ACTS[1..4] {
+        act(&mut t.wb).unwrap();
+        steps.push((what, t.wb.revision().unwrap()));
+    }
+    t.wb.set_sheet_locks(front, crate::SheetLocks { sheet: true, ..Default::default() }).unwrap();
+    let home: i64 = t.wb.conn.query_row("SELECT sheet_id FROM _rf_sheet_tables", [], |r| r.get(0)).unwrap();
+    t.wb.conn.execute("UPDATE _rf_sheet_tables SET sheet_id = 4711", []).unwrap();
+    let before = fingerprint(&t.wb);
+    for (what, step) in steps.iter().rev() {
+        let e = t.wb.undo_step(Some(*step), false).expect_err(what);
+        assert!(format!("{e:#}").contains("was not found, so its locks are not known; nothing was changed"), "{what}: {e:#}");
+        assert_eq!(fingerprint(&t.wb), before, "{what}");
+    }
+    t.wb.conn.execute("UPDATE _rf_sheet_tables SET sheet_id = ?", [home]).unwrap();
+    for (what, step) in steps.iter().rev() {
+        t.wb.undo_step(Some(*step), false).unwrap_or_else(|e| panic!("{what}: {e:#}")).unwrap();
+    }
+}
+
 /// Nothing hidden stays behind once no step needs it.
 #[test]
 fn a_kept_table_goes_with_its_step() {
