@@ -273,11 +273,13 @@ fn every_way(ways: &'static [Way], check: fn(&mut Book, &Way)) {
 /// Making the data table is refused with these words, and the workbook is as it was.
 fn refuses(b: &mut Book, table: DataTable) -> String {
     let (before, steps) = (fingerprint(&b.t.wb), b.t.wb.steps(1000).unwrap().steps.len());
+    // Some ways have a data table of their own.
+    let tables = b.t.wb.data_tables(b.calc).unwrap();
     let Err(e) = b.t.wb.set_data_table(b.calc, table) else { panic!("it was made, with the results {:?}", b.results()) };
     assert_eq!(fingerprint(&b.t.wb), before, "a refused data table leaves nothing behind");
     assert_eq!(b.t.wb.steps(1000).unwrap().steps.len(), steps, "no step to undo");
     assert_eq!(b.results(), plain(["", ""]));
-    assert!(b.t.wb.data_tables(b.calc).unwrap().is_empty());
+    assert_eq!(b.t.wb.data_tables(b.calc).unwrap(), tables, "the list of data tables is as it was");
     e.to_string()
 }
 
