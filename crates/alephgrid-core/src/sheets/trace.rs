@@ -159,7 +159,7 @@ pub(crate) struct DataTableCells {
 
 impl DataTableCells {
     /// Everything the results come from, when the table is on the sheet with this place.
-    fn reads(&self, sheet: u32) -> Vec<Block> {
+    pub(super) fn reads(&self, sheet: u32) -> Vec<Block> {
         std::iter::once(&self.formulas).chain(&self.values).map(|b| Block { sheet, ..*b }).collect()
     }
 }

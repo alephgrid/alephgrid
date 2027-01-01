@@ -659,12 +659,26 @@ impl Workbook {
     /// The data tables, and the pivots that go by their results: those were written before the results were.
     pub(crate) fn settle_data_tables_and_pivots(&mut self) -> Result<()> {
         let until = Instant::now() + FOLLOW_TIME;
-        // A data table may read a pivot in turn: after as many rounds as there are of both, all are right,
-        // unless one goes by itself.
+        // A data table may read a pivot in turn: after as many rounds as there are such data tables all are
+        // right, unless one goes by itself. A few rounds are made without counting.
+        let mut circle_seen = 0;
         for round in 0.. {
+            let mut patience = Patience::Full;
+            if round > 3 {
+                let judge = Judge::of(&self.db())?;
+                let (over, circles) = judge.tables_over_pivots(&self.sheets());
+                if circles {
+                    circle_seen = round;
+                } else if round > circle_seen + over + 1 {
+                    // Only cells that change by themselves, such as RAND, are left: no round would be the last.
+                    break;
+                }
+                if round > over + 1 {
+                    patience = if round > 2 * over + 3 { Patience::None } else { Patience::Little };
+                }
+            }
             let before = self.sheet_epoch;
-            let most = if round == 0 { 0 } else { cells_of(&self.conn)?.len() + crate::sheetpivots::cells_of(&self.conn)?.len() };
-            self.settle_data_tables(until, if round > 2 * most + 1 { Patience::None } else if round > most { Patience::Little } else { Patience::Full })?;
+            self.settle_data_tables(until, patience)?;
             let settled = self.sheet_epoch;
             if settled == before || !crate::sheetpivots::any_pivots(&self.conn)? {
                 break;

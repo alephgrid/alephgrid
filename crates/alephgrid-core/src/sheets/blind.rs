@@ -283,6 +283,19 @@ impl Judge {
         self.comes_back(s, &from, &own) != Some(false)
     }
 
+    /// Of the data tables and pivots that are still worked out: how many of the data tables may go by a pivot, and
+    /// whether anything may go by itself.
+    pub(crate) fn tables_over_pivots(&self, s: &Sheets) -> (usize, bool) {
+        let tables: Vec<(Block, Vec<Block>)> = self.tables.iter().filter(|t| !t.behind).filter_map(|t| {
+            let sheet = s.place_of(t.sheet)?;
+            Some((Block { sheet, ..t.results }, t.reads(sheet)))
+        }).collect();
+        let pivots: Vec<(Block, Vec<Block>)> = self.through.pivots.iter().filter(|p| !p.restless).filter_map(|p| p.fixed(s)).map(|p| (p.area, p.reads)).collect();
+        let areas: Vec<Block> = pivots.iter().map(|(area, _)| *area).collect();
+        let over = tables.iter().filter(|(_, reads)| self.comes_back(s, reads, &areas) != Some(false)).count();
+        (over, tables.iter().chain(&pivots).any(|(area, reads)| self.comes_back(s, reads, &[*area]) != Some(false)))
+    }
+
     /// Whether the workbook has no fixed value at all that could go by another cell than its own inputs.
     fn nothing_fixed(&self, s: &Sheets, tried: &[CellPlace]) -> bool {
         let own = |t: &DataTableCells| self.only_inputs(s, t, tried) && !s.place_of(t.sheet).is_some_and(|sheet| t.values.iter().any(|b| s.has_formula(&Block { sheet, ..*b })));
