@@ -6,7 +6,10 @@
 #
 # For a throwaway machine only, as an administrator: it installs Scoop or winget, and it changes
 # settings of winget and the PATH. Run it from the repository root. It publishes nothing.
-param([Parameter(Mandatory = $true)][ValidateSet("scoop", "winget")][string]$With)
+#
+# winget is tested twice: as in a normal terminal, and as in an administrator's terminal. For the first,
+# the script starts itself again without administrator rights, as `winget-try` and `winget-person`.
+param([Parameter(Mandatory = $true)][ValidateSet("scoop", "winget", "winget-try", "winget-person")][string]$With)
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"   # the progress bar makes downloads very slow
@@ -16,7 +19,12 @@ $version = (Get-Content -Raw "packaging\scoop\alephgrid.json" | ConvertFrom-Json
 # What a person would have: a folder of their own, where they start the program.
 $person = Join-Path $env:USERPROFILE "my-work"
 
-function Check($Ok, $What) { if ($Ok) { Write-Host "ok  $What" } else { Write-Host "FAILED  $What"; exit 1 } }
+function Check($Ok, $What) {
+    if ($Ok) { Write-Host "ok  $What"; return }
+    Write-Host "FAILED  $What"
+    if ($With -ne "scoop") { Show-WingetLog }
+    exit 1
+}
 # Programs and scripts of others: what they print is shown and returned, and errors do not stop us.
 # What counts is checked afterwards.
 function Run([scriptblock]$Command) {
@@ -32,7 +40,7 @@ function Update-Path { $env:Path = [Environment]::GetEnvironmentVariable("Path",
 function Get-Programs { @(Get-Process -Name "alephgrid" -ErrorAction SilentlyContinue) }
 function Find-Leftovers {
     @(Get-ChildItem $env:USERPROFILE -Recurse -Force -Filter "*alephgrid*" -ErrorAction SilentlyContinue |
-        Where-Object { -not $_.FullName.StartsWith("$repo\", "OrdinalIgnoreCase") -and -not $_.FullName.StartsWith("$person\", "OrdinalIgnoreCase") } |
+        Where-Object { -not $_.FullName.StartsWith("$repo\", "OrdinalIgnoreCase") -and -not $_.FullName.StartsWith("$env:USERPROFILE\my-work", "OrdinalIgnoreCase") } |
         ForEach-Object { $_.FullName })
 }
 
@@ -128,6 +136,133 @@ function Find-Winget {
     }
 }
 
+# winget writes a log for each command. The newest one belongs to the command that failed.
+function Show-WingetLog {
+    $logs = @(Get-ChildItem "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir" -Filter "*.log" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending)
+    if ($logs.Count -eq 0) { Write-Host "    (winget wrote no log)"; return }
+    Write-Host "---- the last 60 lines of winget's log $($logs[0].FullName)"
+    Get-Content $logs[0].FullName -Tail 60 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    $_" }
+    Write-Host "----"
+}
+function Check-Code($What) { Check ($code -eq 0) ("$What (exit code 0x{0:X8})" -f $code) }
+
+# With which rights this process runs. winget looks at the elevation type: 2 is the full half of an
+# administrator's two tokens, and there it refuses to install for one user.
+function Show-Rights {
+    if (-not ("Native.Token" -as [type])) {
+        Add-Type -Namespace Native -Name Token -MemberDefinition '[DllImport("advapi32.dll", SetLastError = true)] public static extern bool GetTokenInformation(IntPtr token, int kind, out int value, int size, out int needed);'
+    }
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $type = 0; $needed = 0
+    if (-not [Native.Token]::GetTokenInformation($me.Token, 18, [ref]$type, 4, [ref]$needed)) { $type = 0 }
+    $script:elevationType = $type
+    $script:label = [string](& "$env:SystemRoot\System32\whoami.exe" /groups | Where-Object { $_ -match "S-1-16-" } | Select-Object -First 1)
+    $script:administrator = (New-Object Security.Principal.WindowsPrincipal($me)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    Write-Host "    user $($me.Name), administrator rights: $administrator, elevation type: $type (1 default, 2 full, 3 limited)"
+    Write-Host "    $label"
+}
+# The same user without administrator rights, as in a terminal that was opened the normal way.
+function Assert-Normal {
+    Show-Rights
+    Check ($label -match "S-1-16-8192\b") "this process has the medium label of a normal terminal"
+    Check (-not $administrator) "it has no administrator rights"
+    Check ($elevationType -in 1, 3) "its token is not the full one of an administrator"
+}
+
+# Installs for one user or for the machine, uses the program, removes it and looks for remains.
+function Test-Package($Winget, $Scope) {
+    $manifest = "$repo\packaging\winget\manifests\a\Alephgrid\Alephgrid\$version"
+    $options = @("--manifest", $manifest, "--accept-source-agreements", "--disable-interactivity")
+    $root = "$env:LOCALAPPDATA\Microsoft\WinGet"
+    if ($Scope -eq "machine") { $options += @("--scope", "machine"); $root = "$env:ProgramFiles\WinGet" }
+    $before = @{}
+    foreach ($t in "User", "Machine") { $before[$t] = @([string][Environment]::GetEnvironmentVariable("Path", $t) -split ";") }
+
+    Run { & $Winget install @options --accept-package-agreements }
+    Check-Code "winget installed $version"
+    Use-Program
+    # A link needs administrator rights or developer mode. Without it winget puts the folder of the
+    # package on the PATH. Both are fine.
+    $at = (Get-Command alephgrid -CommandType Application | Select-Object -First 1).Source
+    $how = if ($at -like "$root\Links\*") { "a link in $root\Links" } elseif ($at -like "$root\Packages\Alephgrid*") { "the package's own folder on the PATH" }
+    Check $how "the command is where winget puts it: $how"
+
+    Write-Host "== remove it"
+    Run { & $Winget uninstall @options }
+    Check-Code "winget removed it"
+    Update-Path
+    Check (-not (Get-Command alephgrid -ErrorAction SilentlyContinue)) "the command is gone"
+    $entries = @("HKCU:", "HKLM:" | ForEach-Object { Get-ChildItem "$_\Software\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue } |
+        Where-Object { $_.Name -match "Alephgrid" })
+    $entries | ForEach-Object { Write-Host "    left: $($_.Name)" }
+    Check ($entries.Count -eq 0) "it is no longer in the list of installed programs"
+
+    $added = @()
+    foreach ($t in "User", "Machine") {
+        $added += @([string][Environment]::GetEnvironmentVariable("Path", $t) -split ";" | Where-Object { $_ -and $_ -notin $before[$t] })
+    }
+    $added | ForEach-Object { Write-Host "    still on the PATH: $_" }
+    Check (-not ($added | Where-Object { $_.TrimEnd("\") -ne "$root\Links" })) "nothing of Alephgrid is left on the PATH (winget may keep its own folder Links there)"
+    $links = @(Get-ChildItem "$root\Links" -Force -ErrorAction SilentlyContinue)
+    $links | ForEach-Object { Write-Host "    left: $($_.FullName)" }
+    Check ($links.Count -eq 0) "the folder Links is empty or absent"
+    $packages = @(Get-ChildItem "$root\Packages" -Force -Filter "*alephgrid*" -ErrorAction SilentlyContinue)
+    $packages | ForEach-Object { Write-Host "    left: $($_.FullName)" }
+    Check ($packages.Count -eq 0) "nothing of Alephgrid is left in $root\Packages"
+
+    # winget's own downloads and logs are shown, but they are not a part of the installed program.
+    $own = "\\(Temp(\\\d+)?\\WinGet|LocalState\\DiagOutputDir)\\"
+    $found = Find-Leftovers
+    $found | Where-Object { $_ -match $own } | ForEach-Object { Write-Host "    winget's own temporary file or log: $_" }
+    $left = @($found | Where-Object { $_ -notmatch $own })
+    $left | ForEach-Object { Write-Host "    left: $_" }
+    Check ($left.Count -eq 0) "nothing else of Alephgrid is left"
+    Show-Data
+}
+
+# Starts this script again without administrator rights, waits for it and shows what it said.
+# Returns its exit code, or nothing if it did not start or did not end in time.
+function Invoke-Normal($Way, $Mode, $Seconds) {
+    $dir = Join-Path $env:TEMP "normal-terminal\$Way-$Mode"
+    [void](New-Item -ItemType Directory -Force $dir)
+    # Neither way waits or gives back the output, so a small command file writes both to files.
+    @"
+@echo off
+cd /d "$repo"
+set "PACKAGES_TEST_DIR=$dir"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\release\windows_packages_test.ps1 $Mode > "$dir\said.txt" 2>&1
+>"$dir\code.tmp" echo %errorlevel%
+move /y "$dir\code.tmp" "$dir\code.txt" >nul
+"@ -replace "`r?`n", "`r`n" | Set-Content -Encoding Ascii "$dir\run.cmd"
+
+    $task = "packages-test-$Mode"
+    try {
+        if ($Way -eq "runas") {
+            Run { runas.exe /trustlevel:0x20000 "cmd.exe /c $dir\run.cmd" }
+        } else {
+            $logon = if ($Way -eq "task-S4U") { "S4U" } else { "Interactive" }
+            $who = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType $logon -RunLevel Limited
+            $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c $dir\run.cmd"
+            [void](Register-ScheduledTask -TaskName $task -Action $action -Principal $who -Force)
+            Start-ScheduledTask -TaskName $task
+        }
+        $until = (Get-Date).AddSeconds($Seconds)
+        while (-not (Test-Path "$dir\code.txt") -and (Get-Date) -lt $until) { Start-Sleep 1 }
+    } catch { Write-Host "    $($_.Exception.Message)" }
+
+    $ended = Test-Path "$dir\code.txt"
+    if (-not $ended -and (Test-Path "$dir\pid.txt")) { Run { taskkill.exe /F /T /PID ([int](Get-Content "$dir\pid.txt")) } }
+    if (Test-Path "$dir\said.txt") { Get-Content "$dir\said.txt" | ForEach-Object { Write-Host "  | $_" } } else { Write-Host "    it did not start" }
+    if ($Way -ne "runas") {
+        $info = Get-ScheduledTaskInfo -TaskName $task -ErrorAction SilentlyContinue
+        if ($info) { Write-Host ("    the task's last result: 0x{0:X8}" -f $info.LastTaskResult) }
+        Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    if ($ended) { return [int](Get-Content "$dir\code.txt" | Select-Object -First 1) }
+    Write-Host "    no result within $Seconds seconds"
+}
+
 function Test-Winget {
     Write-Host "== winget itself"
     $winget = Find-Winget
@@ -146,34 +281,52 @@ function Test-Winget {
         Write-Host "The step before this one compared the files with the official schema and the released zip."
         exit 1
     }
-    $manifest = "$repo\packaging\winget\manifests\a\Alephgrid\Alephgrid\$version"
-
-    Write-Host "== validate and install $manifest"
-    Run { & $winget validate --manifest $manifest --disable-interactivity }
+    Run { & $winget validate --manifest "$repo\packaging\winget\manifests\a\Alephgrid\Alephgrid\$version" --disable-interactivity }
     Check ($said -match "validation succeeded") "winget accepts the files"
     Run { & $winget settings --enable LocalManifestFiles }
-    $path = Stored-Path
-    Run { & $winget install --manifest $manifest --accept-package-agreements --accept-source-agreements --disable-interactivity }
-    Check ($code -eq 0) "winget installed $version"
-    Use-Program
 
-    Write-Host "== remove it"
-    Run { & $winget uninstall --manifest $manifest --accept-source-agreements --disable-interactivity }
-    Check ($code -eq 0) "winget removed it"
-    Update-Path
-    Check (-not (Get-Command alephgrid -ErrorAction SilentlyContinue)) "the command is gone"
-    $entries = @("HKCU:", "HKLM:" | ForEach-Object { Get-ChildItem "$_\Software\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue } |
-        Where-Object { $_.Name -match "Alephgrid" })
-    Check ($entries.Count -eq 0) "it is no longer in the list of installed programs"
-    $before = @($path -split ";")
-    $added = @((Stored-Path) -split ";" | Where-Object { $_ -and $_ -notin $before })
-    $added | ForEach-Object { Write-Host "    still on the PATH: $_" }
-    Check (-not ($added | Where-Object { $_ -notmatch "\\Microsoft\\WinGet\\Links\\?$" })) "nothing of Alephgrid is left on the PATH (winget may keep its own folder Links there)"
-    $left = Find-Leftovers
-    $left | ForEach-Object { Write-Host "    left: $_" }
-    Check ($left.Count -eq 0) "nothing else of Alephgrid is left"
-    Show-Data
+    Write-Host "== 1. a normal terminal, without administrator rights"
+    Write-Host "this job itself:"
+    Show-Rights
+    $way = $null
+    foreach ($w in "task-S4U", "runas", "task-Interactive") {
+        Write-Host "-- does winget start with $w`?"
+        if ((Invoke-Normal $w "winget-try" 120) -eq 0) { $way = $w; break }
+    }
+    if (-not $way) {
+        Write-Host "NOT PROVEN: no way to start winget without administrator rights on this machine. The reasons are above."
+        exit 1
+    }
+    Write-Host "-- used: $way"
+    if ((Invoke-Normal $way "winget-person" 600) -ne 0) {
+        Write-Host "FAILED  the normal terminal, started with $way (the cause is above, in the lines with |)"
+        Show-WingetLog
+        exit 1
+    }
+    Write-Host "ok  the normal terminal, started with $way"
+
+    Write-Host "== 2. an administrator's terminal, with --scope machine"
+    Show-Rights
+    Check $administrator "this process has administrator rights"
+    $script:person = Join-Path $env:USERPROFILE "my-work-machine"
+    Test-Package $winget "machine"
 }
 
-if ($With -eq "scoop") { Test-Scoop } else { Test-Winget }
+if ($env:PACKAGES_TEST_DIR) { Set-Content -Encoding Ascii "$env:PACKAGES_TEST_DIR\pid.txt" $PID }
+switch ($With) {
+    "scoop" { Test-Scoop }
+    "winget" { Test-Winget }
+    "winget-try" {
+        Assert-Normal
+        Check (Find-Winget) "winget starts"
+        exit 0
+    }
+    "winget-person" {
+        Assert-Normal
+        $winget = Find-Winget
+        Check $winget "winget starts"
+        Test-Package $winget "user"
+        exit 0
+    }
+}
 Write-Host "PROVEN: $With installs, runs and removes Alephgrid $version from the files of this checkout"

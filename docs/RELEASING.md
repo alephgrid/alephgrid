@@ -461,7 +461,8 @@ tools/ci.sh windows-packages-check my-branch    # after the push
 
 The script refuses pre-releases, and a checksum file that does not list the zip exactly once. Edit the
 texts in the script, not in the written files. The check has two jobs, `scoop-check` and `winget-check`.
-Each must end with a line that starts with `PROVEN`. Then merge the branch.
+Each must end with a line that starts with `PROVEN`. Then merge the branch. `winget-check` installs twice:
+without administrator rights, as in a normal terminal, and with them and `--scope machine`.
 
 | Package | Where it goes | Who does it |
 |---|---|---|
@@ -490,6 +491,9 @@ Windows computer and it worked:
 ```powershell
 winget install --id Alephgrid.Alephgrid -e
 ```
+
+Put this sentence with the winget line: "Use a normal terminal, not one started with *Run as
+administrator*. If you have only an administrator's terminal, add `--scope machine`, also when you remove it."
 
 ```powershell
 scoop bucket add alephgrid https://github.com/alephgrid/scoop-bucket

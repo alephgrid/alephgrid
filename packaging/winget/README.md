@@ -46,5 +46,7 @@ Before you start, `tools/ci.sh windows-packages-check main` must be green, in bo
     branch. If a scanner takes the program for malware, report the file to Microsoft as a mistake at
     <https://www.microsoft.com/wdsi/filesubmission>.
 
-After it is merged, try `winget install --id Alephgrid.Alephgrid -e` on a Windows computer. Only then put
-the line into the README, as [RELEASING.md](../../docs/RELEASING.md#winget-and-scoop) says.
+After it is merged, try `winget install --id Alephgrid.Alephgrid -e` on a Windows computer. Use a normal
+terminal, not one started with "Run as administrator": winget refuses there. If you have only an
+administrator's terminal, add `--scope machine`, also when you remove it. Only after this test put the
+line into the README, as [RELEASING.md](../../docs/RELEASING.md#winget-and-scoop) says.

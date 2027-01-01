@@ -302,7 +302,7 @@ tier:
 | nightly | yes (7 Nov) | not yet: no schedule set up and not started by hand since these jobs were added |
 | windows-release | yes (25 Dec) | yes, on 25 December 2026 (pipeline 172, without a cache), and on 30 December 2026 with the scoped npm name. The Windows tests in the form of a release ran twice that day. The first run passed (pipeline 437). In the second, one job that built the program and the tests ran out of time (pipeline 441), so it is now two jobs. They passed without a cache on 31 December 2026 (pipeline 452): `windows-build` 32.8 minutes, `windows-compile` 18.6, the tests on three machines 31.5, and the three machines compiled nothing again |
 | sign-check | yes (31 Dec) | yes, on the branch that added it: the file and the image were signed and verified, and the documents name the same signer. A release has not signed anything yet |
-| windows-packages-check | yes (1 Jan 2027) | not yet |
+| windows-packages-check | yes (1 Jan 2027) | `scoop-check` passed on 1 January 2027 (pipeline 573). `winget-check` failed there: winget does not install for one user from an administrator's process. The test now uses a normal one, and has not run since |
 | tap-check | yes (31 Dec) | yes, on the same branch, with the formula of 0.6.0: installed, tested, no audit findings |
 | release | yes (test jobs and artifact check added 7 Nov) | yes: `v0.7.0-rc.1` (pipeline 538) and `v0.7.0` (pipeline 554), both before the signing jobs were added |
 
