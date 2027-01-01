@@ -417,7 +417,9 @@ fn result(wb: &Workbook, r: u32, row: u32) -> (String, Vec<String>) {
 }
 
 /// A formula, what its first cell gives, and the cells it reads that are cut in turn.
-const CUTS: [(&str, &str, &[(u32, &str)]); 10] = [
+type Cut = (&'static str, &'static str, &'static [(u32, &'static str)]);
+
+const CUTS: [Cut; 10] = [
     ("=10-(A1-B1)", "11", &[(0, "A1"), (1, "B1")]),
     ("=(A1+B1)%", "0.05", &[(0, "A1"), (1, "B1")]),
     ("=A1&(B1=C1)", "\"2TRUE\"", &[(0, "A1"), (2, "C1")]),
