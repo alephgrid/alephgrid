@@ -30,6 +30,9 @@ check_files() { # release id, folder with SHA256SUMS and the *.sigstore.json
   # The names first: only names we expect become files here.
   diff <(LC_ALL=C sort "$work/expected") <(jq -r '.[].name' <<<"$assets" | LC_ALL=C sort) ||
     { echo "the release on GitHub (>) does not hold the files that were signed (<): not publishing" >&2; exit 1; }
+  # GitHub can show a label in place of a file's name.
+  jq -e 'all(.[]; (.label // "") == "")' <<<"$assets" >/dev/null ||
+    { echo "a file of the draft has a label: not publishing" >&2; exit 1; }
   while read -r id f; do
     curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/octet-stream" \
       -H "X-GitHub-Api-Version: 2022-11-28" -o "$work/files/$f" "$api/releases/assets/$id"

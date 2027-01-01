@@ -1760,13 +1760,13 @@ workflows:
           filters: *on-tags
       - release-docker:
           context: release
-          requires: [approve-publish]
+          requires: [release-publish-github]
           filters: *on-tags
       - release-npm:
           context: release
-          requires: [approve-publish]
+          requires: [release-publish-github]
           filters: *on-tags
       - release-pypi:
           context: release
-          requires: [approve-publish]
+          requires: [release-publish-github]
           filters: *on-tags

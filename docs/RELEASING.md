@@ -62,9 +62,9 @@ stops if a file is not the one that was signed, or if there is a file that no ch
 
 After the approval, `release-publish-github` fetches every file of the draft and compares it with the
 signed list of the same run, because people with write access can edit a draft. It stops on any
-difference and on any extra file. It does not compare the notes. If it stops, the other channels still go
-on, with the files of the build. Find out who changed the draft, put the signed files back, and re-run the
-job. The image, npm and PyPI jobs compare the
+difference and on any extra file. It does not compare the notes. If it stops, nothing is published:
+the image, npm and PyPI wait for it. Find out who changed the draft, put the signed files back, and
+re-run the job. The image, npm and PyPI jobs compare the
 archives with the signed list before they use them. `release-docker` pushes the image without a tag,
 signs it, and only then sets the tags, one at a time and `latest` last. If signing fails there, `latest`
 stays where it was.
@@ -348,8 +348,8 @@ mistakes; it is read from the tag, so it does not replace the settings.
    their `.sigstore.json` files, and type the `cosign verify-blob` commands from
    [OPERATIONS.md](OPERATIONS.md#check-who-built-a-download). Read the tag in the certificate, as it says
    there. Run the archive's program.
-6. In CircleCI, approve `approve-publish`. Then, in parallel: the release is published, if the
-   draft still holds exactly the signed files; the
+6. In CircleCI, approve `approve-publish`. First the GitHub release is published, if the draft
+   still holds exactly the signed files. Then, in parallel: the
    image `ghcr.io/alephgrid/alephgrid:X.Y.Z` and `:latest` is pushed for amd64 and arm64 and signed (a
    [pre-release](#pre-releases) leaves `:latest` alone), the npm packages are published (see
    [npm: trusted publishing](#npm-trusted-publishing); the platform packages first, Windows before
