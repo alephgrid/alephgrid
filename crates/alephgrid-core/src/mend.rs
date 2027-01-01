@@ -458,7 +458,7 @@ impl Workbook {
             self.mark_circles(&places)?;
         }
         if tables {
-            self.settle_data_tables()?;
+            self.settle_data_tables_and_pivots()?;
         }
         // Nobody did this: it is no step to undo.
         self.step = Default::default();

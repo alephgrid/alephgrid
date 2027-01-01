@@ -143,6 +143,31 @@ fn a_chain_of_pivots_follows() {
     }
 }
 
+/// The same for a pivot without a data table: its numbers do not grow with every change, they are marked, and
+/// it says why. It follows again when the circle is gone.
+#[test]
+fn a_pivot_that_reads_its_own_numbers_is_marked() {
+    for circle in ["=K6+1", "=INDIRECT(\"K6\")+1", "=SUMIFS(big[amount],big[k],\"<=\"&$K$6)+1"] {
+        let mut b = book();
+        assert_eq!(pivot(&mut b, 3, "=$A$1", "1"), "K6");
+        b.set("M1", "=K6*2");
+        b.set("G4", circle);
+        let cells = ["K6", "M1", "G4"];
+        let problem = |b: &Book| b.t.wb.sheet_pivots(b.calc).unwrap()[0].problem.clone();
+        let now = look(&b, cells);
+        assert!(now.iter().zip(cells).all(|(c, at)| c.1 || at != "K6" && circle.contains("INDIRECT")), "{circle}: {now:?}");
+        assert!(problem(&b).is_some_and(|p| p.contains("its own numbers")), "{circle}");
+        for v in ["1", "2"] {
+            b.set("E1", v);
+            assert_eq!(look(&b, cells), now, "{circle}: after another edit");
+        }
+        b.t.reopen();
+        assert_eq!(look(&b, cells), now, "{circle}: opened again");
+        b.set("G4", "=$A$1+7");
+        assert_eq!((look(&b, cells), problem(&b)), (fine(["8", "16", "7"]), None), "{circle}: ended");
+    }
+}
+
 /// A data table follows a cell that its formula reaches with INDIRECT or OFFSET.
 #[test]
 fn a_data_table_follows_through_a_computed_reference() {

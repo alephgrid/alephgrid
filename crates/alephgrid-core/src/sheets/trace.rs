@@ -173,6 +173,8 @@ pub(crate) struct Formulas {
     at: HashMap<(u32, i32), Vec<(i32, usize)>>,
     /// The columns of each sheet that have formulas, in order.
     columns: HashMap<u32, Vec<i32>>,
+    /// See [`Formulas::slots`].
+    slots: std::cell::OnceCell<HashMap<usize, u32>>,
 }
 
 /// Goes from block to block and gives each formula once, however the blocks overlap.
@@ -210,7 +212,20 @@ impl Formulas {
         let mut columns: HashMap<u32, Vec<i32>> = HashMap::new();
         at.keys().for_each(|(sheet, column)| columns.entry(*sheet).or_default().push(*column));
         columns.values_mut().for_each(|c| c.sort_unstable());
-        Formulas { reads, computed, at, columns }
+        Formulas { reads, computed, at, columns, slots: Default::default() }
+    }
+
+    /// The formulas that show a slot, by place in `reads`.
+    pub(super) fn slots(&self, s: &Sheets) -> &HashMap<usize, u32> {
+        self.slots.get_or_init(|| s.slot_formulas(self).into_iter().collect())
+    }
+
+    /// What the formula at this place in `reads` goes by that its cell does not name: what a formula over a
+    /// Table leaves to the sheet engine is on a sheet of the engine's own. And whether it works out a reference
+    /// while it runs.
+    pub(crate) fn behind(&self, s: &Sheets, i: usize) -> (Vec<Block>, bool) {
+        let (left, computed) = self.slots(s).get(&i).map_or_else(Default::default, |slot| s.blocks_behind(0, vec![s.held_content(*slot)]));
+        (left, computed || self.computed.binary_search(&i).is_ok())
     }
 
     /// The columns of a block that have formulas anywhere.
@@ -340,7 +355,8 @@ impl Sheets {
     /// data tables that may be from an earlier state, and what is made from those.
     fn cells_behind(&self, slots: &HashSet<u32>) -> HashSet<(u32, i32, i32)> {
         let mut out = HashSet::new();
-        if slots.is_empty() && !self.data_tables.iter().any(|t| t.behind) {
+        let restless = self.read_through.restless(self);
+        if slots.is_empty() && restless.is_empty() && !self.data_tables.iter().any(|t| t.behind) {
             return out;
         }
         let Some(m) = self.model.as_ref() else { return out };
@@ -362,7 +378,7 @@ impl Sheets {
             // Too many to tell which of them read a cell that waits: any may. A result over a Table waits for
             // a short time only. A data table is not followed in such a workbook, and would be behind again
             // with the next change: because of one, no formula is marked, only its own results are.
-            behind.iter().for_each(|(_, results, _)| waiting.add_all(results));
+            behind.iter().map(|t| &t.1).chain(&restless).for_each(|results| waiting.add_all(results));
             let sheets = if slots.is_empty() { Vec::new() } else { self.calculated_sheets() };
             if !slots.is_empty() {
                 others.iter().for_each(|(_, results, _)| waiting.add_all(results));
@@ -375,9 +391,9 @@ impl Sheets {
             out.extend(waiting.cells());
             return out;
         };
-        if !behind.is_empty() {
+        if !behind.is_empty() || !restless.is_empty() {
             let fixed: Vec<Fixed> = others.iter().map(|(_, results, reads)| Fixed { area: *results, under: Vec::new(), own: Vec::new(), reads: reads.clone() }).collect();
-            out.extend(self.built_on(&formulas, &behind.iter().map(|t| t.1).collect::<Vec<_>>(), fixed));
+            out.extend(self.built_on(&formulas, &behind.iter().map(|t| t.1).chain(restless).collect::<Vec<_>>(), fixed));
         }
         for _ in 0..MAX_ROUNDS {
             if slots.is_empty() {

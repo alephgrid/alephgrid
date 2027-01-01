@@ -31,6 +31,8 @@ const ASKED_TIME: Duration = Duration::from_secs(10);
 /// Stands for the mark of a table whose results cannot be worked out for other values of its input cells
 /// ([`crate::sheets::blind`]). To every version it is out of date; this one looks at it again with every change.
 const CANNOT: &str = "cannot";
+/// The mark of a table whose results change what it reads, every time it is worked out.
+const RESTLESS: &str = "restless";
 /// Ranges with more cells are compared as a whole and not cell by cell.
 const SMALL: i64 = 64;
 
@@ -119,7 +121,7 @@ pub(crate) fn put_back(key: &str, now: Option<&str>, from: Option<&str>, to: &st
     }
     for t in &mut all.tables {
         // Whether it can be worked out is judged again as well.
-        t.stale &= !t.cannot();
+        t.stale &= !t.judged_again();
         t.mark.clear();
     }
     Ok(serde_json::to_string(&all)?)
@@ -142,6 +144,23 @@ impl DataTable {
     /// too long, too, and *Recalculate* helps that one.
     fn cannot(&self) -> bool {
         self.stale && self.mark == CANNOT
+    }
+
+    /// Its results did not come to rest. Whether they can is judged again with every change.
+    fn restless(&self) -> bool {
+        self.stale && self.mark == RESTLESS
+    }
+
+    fn judged_again(&self) -> bool {
+        self.cannot() || self.restless()
+    }
+
+    /// Whether its results go by themselves. Where that cannot be told, they may.
+    fn comes_back(&self, judge: &Judge, s: &Sheets, sheet: u32) -> bool {
+        let here = |a: &CellArea| Block { sheet, ..Block::of(0, a) };
+        let cells = self.formulas().into_iter().map(|c| CellArea { row: c.row, column: c.column, rows: 1, columns: 1 });
+        let from: Vec<Block> = cells.chain(self.values()).map(|a| here(&a)).collect();
+        judge.comes_back(s, &from, &here(&self.results()))
     }
 
     /// Keep the results and say that they may be wrong.
@@ -293,6 +312,9 @@ fn with_reasons(db: &crate::reads::Db, sheet: u32, mut tables: Vec<DataTable>) -
         let s = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
         for t in tables.iter_mut().filter(|t| t.stale) {
             t.reason = t.why(&judge, &s, sheet).map(|w| w.note());
+            if t.restless() && t.reason.is_none() {
+                t.reason = Some("not worked out: it goes by its own results, so they never come to rest".into());
+            }
         }
     }
     Ok(tables)
@@ -308,6 +330,16 @@ impl Marker {
     }
 }
 
+/// How much longer to work out tables whose results do not come to rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Patience {
+    /// Mark each of them.
+    None,
+    /// Mark those that go by themselves.
+    Little,
+    Full,
+}
+
 impl Formulas {
     /// A fingerprint of everything the table reads, directly or through other formulas.
     fn mark(&self, s: &Sheets, sheet: u32, t: &DataTable) -> Result<String> {
@@ -320,13 +352,20 @@ impl Formulas {
         let mut queue: Vec<Block> = edge.into_iter().chain([t.row_input, t.column_input].into_iter().flatten().map(|i| one(i.row, i.column))).collect();
         let mut blocks: HashSet<Block> = queue.iter().copied().collect();
         let mut once = Once::default();
+        // With a reference that is worked out as the formula runs, it may read any cell.
+        let mut anything = false;
         while let Some(b) = queue.pop() {
             for i in once.within(self, &b) {
                 queue.extend(self.reads[i].1.iter().filter(|b| blocks.insert(**b)));
+                let (left, computed) = self.behind(s, i);
+                queue.extend(left.into_iter().filter(|b| blocks.insert(*b)));
+                anything |= computed;
             }
         }
         // Small ranges cell by cell; the cells of large ones as the sheets hold them.
         let own = t.results();
+        // Its own results only when it goes by them: then it is worked out until they do not change any more.
+        let reads_own = anything || blocks.iter().any(|b| b.meets(&Block { sheet, ..Block::of(0, &own) }));
         let mut cells: std::collections::BTreeSet<(u32, i32, i32)> = Default::default();
         let mut large: HashMap<u32, Vec<Block>> = HashMap::new();
         for b in &blocks {
@@ -343,10 +382,15 @@ impl Formulas {
             let all = blocks.len() > 200;
             cells.extend(ws.sheet_data.cells().filter(|(r, c, _)| all || blocks.iter().any(|b| *r >= b.r0 && *r <= b.r1 && *c >= b.c0 && *c <= b.c1)).map(|(r, c, _)| (*index, r, c)));
         }
+        if anything {
+            for (index, ws) in model.workbook.worksheets.iter().enumerate() {
+                cells.extend(ws.sheet_data.cells().map(|(r, c, _)| (index as u32, r, c)));
+            }
+        }
         let mut m = Marker(0xcbf2_9ce4_8422_2325);
         m.add(format!("{:?}{:?}{:?}", t.area, t.row_input, t.column_input).as_bytes());
         for (index, r, c) in cells {
-            if index == sheet && inside(&own, r as u32 - 1, c as u32 - 1) {
+            if !reads_own && index == sheet && inside(&own, r as u32 - 1, c as u32 - 1) {
                 continue;
             }
             let content = s.model()?.get_cell_content(index, r, c).unwrap_or_default();
@@ -453,8 +497,8 @@ impl Workbook {
                 bail!("this data table takes too long to work out; use fewer values");
             };
             // A lock on the cells stands against making the table, not against its results later.
-            wb.with_sheets(|s| s.set(sheet, &inputs_of(&table, &values)))?;
             table.mark = wb.data_table_mark(sheet, &table)?;
+            wb.with_sheets(|s| s.set(sheet, &inputs_of(&table, &values)))?;
             all.tables.push(table);
             // Its results are fixed values for the others from now on, also when they are what was there.
             wb.columns_judged = None;
@@ -516,8 +560,8 @@ impl Workbook {
                         bail!("the data table {} takes too long to work out; use fewer values", crate::xlsxparts::area_ref(&t.area));
                     };
                     let other = !{ let s = wb.sheets(); changed_inputs(&s, sheet, t, &values)? }.is_empty();
-                    wb.derive(|wb| wb.with_sheets(|s| s.set(sheet, &inputs_of(t, &values))))?;
                     t.mark = wb.data_table_mark(sheet, t)?;
+                    wb.derive(|wb| wb.with_sheets(|s| s.set(sheet, &inputs_of(t, &values))))?;
                     t.stale = false;
                     again |= other;
                 }
@@ -580,7 +624,7 @@ impl Workbook {
     pub(crate) fn mark_data_tables(&mut self) {
         match self.data_table_cells() {
             Ok(tables) => {
-                let through = if tables.iter().any(|t| t.behind) { Through::of(&self.db()) } else { Ok(Through::default()) };
+                let through = if tables.iter().any(|t| t.behind) || crate::sheetpivots::any_restless(&self.conn).unwrap_or(false) { Through::of(&self.db()) } else { Ok(Through::default()) };
                 let through = through.unwrap_or_else(|e| {
                     eprintln!("alephgrid-core: could not read what the Tables and pivots go by, so marks do not go on through them: {e:#}");
                     Through::default()
@@ -610,10 +654,13 @@ impl Workbook {
 
     /// The data tables, and the pivots that go by their results: those were written before the results were.
     pub(crate) fn settle_data_tables_and_pivots(&mut self) -> Result<()> {
-        // A data table may read a pivot in turn.
-        for _ in 0..4 {
+        let until = Instant::now() + FOLLOW_TIME;
+        // A data table may read a pivot in turn: after as many rounds as there are of both, all are right,
+        // unless one goes by itself.
+        for round in 0.. {
             let before = self.sheet_epoch;
-            self.settle_data_tables()?;
+            let most = if round == 0 { 0 } else { cells_of(&self.conn)?.len() + crate::sheetpivots::cells_of(&self.conn)?.len() };
+            self.settle_data_tables(until, if round > 2 * most + 1 { Patience::None } else if round > most { Patience::Little } else { Patience::Full })?;
             let settled = self.sheet_epoch;
             if settled == before || !crate::sheetpivots::any_pivots(&self.conn)? {
                 break;
@@ -630,11 +677,10 @@ impl Workbook {
     /// Undo and redo as well: a step puts back the results it knew, and those are of other inputs
     /// when the table did not follow then (up to 0.7.0 one on a hidden sheet did not) or was worked
     /// out since by no step. Where the step's results are the right ones, comparing is all it costs.
-    pub(crate) fn settle_data_tables(&mut self) -> Result<()> {
+    fn settle_data_tables(&mut self, until: Instant, patience: Patience) -> Result<()> {
         if !any(&self.conn)? {
             return Ok(());
         }
-        let until = Instant::now() + FOLLOW_TIME;
         // Those on a hidden sheet follow as well: what is shown may read them.
         let _hidden = HiddenToo::new();
         // A table may read the results of another, so go on until nothing changes: after as many rounds as
@@ -649,7 +695,7 @@ impl Workbook {
             for info in sheets {
                 let mut all: SheetDataTables = self.thing(info.index)?;
                 tables += all.tables.len();
-                if all.tables.iter().all(|t| t.stale && !t.cannot()) {
+                if all.tables.iter().all(|t| t.stale && !t.judged_again()) {
                     continue;
                 }
                 if known.is_none() {
@@ -659,35 +705,44 @@ impl Workbook {
                 }
                 let Some((formulas, judge)) = &known else { continue };
                 // With too many formulas to follow, none follows, and each says so when it is asked for.
-                let before: Vec<bool> = all.tables.iter().map(DataTable::cannot).collect();
+                let state = |t: &DataTable| (t.cannot(), t.restless());
+                let before: Vec<(bool, bool)> = all.tables.iter().map(state).collect();
                 if formulas.is_some() {
                     let s = self.sheets();
-                    for t in all.tables.iter_mut().filter(|t| !t.stale || t.cannot()) {
+                    for t in all.tables.iter_mut().filter(|t| !t.stale || t.judged_again()) {
                         if t.why(judge, &s, info.index).is_some() {
                             t.leave();
-                        } else if t.cannot() {
+                        } else if t.cannot() || t.restless() && patience == Patience::Full && rounds == 0 && !t.comes_back(judge, &s, info.index) {
                             t.stale = false;
                             t.mark.clear();
                         }
                     }
                 }
-                let judged = all.tables.iter().map(DataTable::cannot).ne(before);
+                let judged = all.tables.iter().map(state).ne(before);
                 let marks: Vec<Option<String>> = {
                     let s = self.sheets();
                     all.tables.iter().map(|t| formulas.as_ref().filter(|_| !t.stale).map(|r| r.mark(&s, info.index, t)).transpose()).collect::<Result<_>>()?
                 };
                 let now = self.mark_of_now();
-                let due: Vec<usize> = (0..all.tables.len()).filter(|i| !all.tables[*i].stale && marks[*i].as_ref().unwrap_or(&now) != &all.tables[*i].mark).collect();
+                let mut due: Vec<usize> = (0..all.tables.len()).filter(|i| !all.tables[*i].stale && marks[*i].as_ref().unwrap_or(&now) != &all.tables[*i].mark).collect();
+                // Still not at rest after so many rounds: those that go by themselves never will be.
+                let patience = patience.min(if rounds > 2 * tables_before + 1 { Patience::None } else if rounds > tables_before { Patience::Little } else { Patience::Full });
+                let mut given_up = false;
+                if patience < Patience::Full && formulas.is_some() {
+                    let s = self.sheets();
+                    due.retain(|i| {
+                        let t = &mut all.tables[*i];
+                        let ends = patience == Patience::None || t.comes_back(judge, &s, info.index);
+                        if ends {
+                            (t.stale, t.mark, given_up) = (true, RESTLESS.into(), true);
+                        }
+                        !ends
+                    });
+                }
                 if due.is_empty() {
-                    if judged {
+                    if judged || given_up {
                         self.put_thing(info.index, &all)?;
                     }
-                    continue;
-                }
-                if rounds > tables_before {
-                    // Still not at rest: these do not fit what they read.
-                    due.iter().for_each(|i| all.tables[*i].stale = true);
-                    self.put_thing(info.index, &all)?;
                     continue;
                 }
                 let bytes = self.sheets().for_trial("a data table");

@@ -1095,6 +1095,8 @@ pub(crate) struct Router<'a, 'b> {
     cheap: Cell<bool>,
     /// Refuse what one shared scan cannot answer (see [`Router::batched`]).
     shared_only: Cell<bool>,
+    /// Write a number that INDEX finds into the formula. Only beside operators where that changes nothing.
+    inline_index: Cell<bool>,
     memo: RefCell<HashMap<String, Found>>,
     asked: RefCell<BTreeMap<(Source, bool), BTreeSet<Ask>>>,
     #[allow(clippy::type_complexity)]
@@ -1128,6 +1130,7 @@ impl<'a, 'b> Router<'a, 'b> {
             collecting: Cell::new(false),
             cheap: Cell::new(false),
             shared_only: Cell::new(false),
+            inline_index: Cell::new(false),
             memo: Default::default(), asked: Default::default(), points: Default::default(), infos: Default::default(), counts: Default::default(), views: Default::default(), still: Default::default(), generations: Default::default(),
             layout: RefCell::new(layout), made: Default::default(), scans: Cell::new(0), links: Default::default(), checks: crate::reads::Build::new(),
         }
@@ -1239,8 +1242,10 @@ impl<'a, 'b> Router<'a, 'b> {
         let Ok(known) = parsed(formula) else { return Ok(None) };
         let f = Formula { chars: formula.chars().collect(), slot, at, points: Default::default(), blocks: Default::default(), cells: Cell::new(0) };
         self.shared_only.set(true);
+        self.inline_index.set(!differs_by_engine(&known.ast));
         let out = self.reduce(&f, &known.ast, &Around::default());
         self.shared_only.set(false);
+        self.inline_index.set(false);
         match out {
             Err(Stop::Fail(e)) => Err(e),
             Err(Stop::Refuse(_)) => Ok(None),
@@ -1898,7 +1903,7 @@ impl<'a, 'b> Router<'a, 'b> {
                     None => self.pending(span),
                     // Where only arithmetic is left, a number is a number: the cells beside it stay with the
                     // sheet engine, and a data table can try other values in them.
-                    Some(v @ CellValue::Number(_)) if self.shared_only.get() => self.known(f, v, span),
+                    Some(v @ CellValue::Number(_)) if self.inline_index.get() => self.known(f, v, span),
                     Some(v) => self.point(f, v, span),
                 }));
             }
@@ -2580,6 +2585,17 @@ fn arithmetic(e: &Expr) -> bool {
         ExprKind::Call { name, args } => matches!(name.as_str(), "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "ABS" | "INT" | "IF" | "IFERROR" | "AND" | "OR" | "NOT") && args.iter().all(arithmetic),
         ExprKind::Unary { expr, .. } => arithmetic(expr),
         ExprKind::Binary { left, right, .. } => arithmetic(left) && arithmetic(right),
+        _ => false,
+    }
+}
+
+/// Whether a formula has something that the sheet engine and SQL do not do alike: a power that is too large, a
+/// very large or small number as text, and OR and AND with an error after the deciding value.
+fn differs_by_engine(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Binary { op, left, right } => matches!(op, BinaryOp::Pow | BinaryOp::Concat) || differs_by_engine(left) || differs_by_engine(right),
+        ExprKind::Unary { expr, .. } => differs_by_engine(expr),
+        ExprKind::Call { name, args } => matches!(name.as_str(), "OR" | "AND") || args.iter().any(differs_by_engine),
         _ => false,
     }
 }

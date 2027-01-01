@@ -96,6 +96,8 @@ struct Pivot {
     source: Option<(u32, Block)>,
     /// The cells behind the columns of the Table it summarizes.
     reads: Vec<Block>,
+    /// It reads its own numbers and did not come to rest.
+    restless: bool,
 }
 
 impl Pivot {
@@ -129,7 +131,7 @@ impl Through {
         }
         let places = Places::load(db)?;
         let of_slots = slots.iter().map(|(_, f)| places.columns_taken(f));
-        let of_pivots = placed.iter().map(|(_, _, spec)| match &spec.source {
+        let of_pivots = placed.iter().map(|(_, _, spec, _)| match &spec.source {
             PivotSource::Table { table } => {
                 let mut read: Read = spec.reads().map(|c| (table.to_lowercase(), Some(c.to_lowercase()))).collect();
                 if let Some(t) = places.tables.iter().find(|t| spec.slicers && t.table.eq_ignore_ascii_case(table)) {
@@ -142,9 +144,9 @@ impl Through {
         }).collect::<Result<Vec<_>>>()?;
         let mut cells = cells_through(db, of_slots.chain(of_pivots).collect())?.into_iter();
         let slots = slots.iter().map(|(slot, _)| *slot).zip(cells.by_ref()).collect();
-        let pivots = placed.iter().zip(cells).map(|((sheet, area, spec), reads)| {
+        let pivots = placed.iter().zip(cells).map(|((sheet, area, spec, restless), reads)| {
             let source = match &spec.source { PivotSource::Cells { sheet_id, area } if area.rows > 0 => Some((*sheet_id, Block::of(0, area))), _ => None };
-            Pivot { sheet: *sheet, area: Block::of(0, area), source, reads }
+            Pivot { sheet: *sheet, area: Block::of(0, area), source, reads, restless: *restless }
         }).collect();
         Ok(Through { slots, pivots })
     }
@@ -152,6 +154,11 @@ impl Through {
     /// The cells of the pivots, as they are placed now.
     pub(super) fn pivots(&self, s: &Sheets) -> Vec<Fixed> {
         self.pivots.iter().filter_map(|p| p.fixed(s)).collect()
+    }
+
+    /// The cells of the pivots that did not come to rest.
+    pub(super) fn restless(&self, s: &Sheets) -> Vec<Block> {
+        self.pivots.iter().filter(|p| p.restless).filter_map(|p| p.fixed(s)).map(|p| p.area).collect()
     }
 }
 
@@ -228,6 +235,44 @@ impl Judge {
         let by = &tried[which];
         let by = if results.iter().all(|r| r.sheet == by.sheet) { format!("{}{}", column_name(by.column), by.row + 1) } else { s.cell_name(place(by)) };
         Some(Why { by, what })
+    }
+
+    /// Whether what stands in the cells `own` goes by itself: it is worked out from the cells `from`, and the way
+    /// back from them leads to `own`, also through Tables, data tables and pivots. Where that cannot be told,
+    /// it may.
+    pub(crate) fn comes_back(&self, s: &Sheets, from: &[Block], own: &Block) -> bool {
+        let Some(f) = self.formulas.get_or_init(|| Formulas::of(s).map(Rc::new)) else { return true };
+        let slots = self.places.get_or_init(|| self.slots(s, f));
+        let mut queue = from.to_vec();
+        let (mut once, mut seen) = (Once::default(), vec![false; slots.fixed.len()]);
+        while let Some(b) = queue.pop() {
+            if b.meets(own) {
+                return true;
+            }
+            for i in once.within(f, &b) {
+                if slots.computed.contains(&i) {
+                    return true;
+                }
+                match slots.by.get(&i).map(|slot| &self.parts[slot]) {
+                    Some(p) => queue.extend(p.left.iter().chain(&p.fixed)),
+                    None => queue.extend(&f.reads[i].1),
+                }
+            }
+            for (k, x) in slots.fixed.iter().enumerate() {
+                if !seen[k] && x.area.meets(&b) {
+                    seen[k] = true;
+                    queue.extend(x.under.iter().chain(&x.reads));
+                }
+            }
+        }
+        false
+    }
+
+    /// [`Self::comes_back`] for the pivot in this area.
+    pub(crate) fn pivot_comes_back(&self, s: &Sheets, sheet: u32, area: &crate::CellArea) -> bool {
+        let here = Block::of(0, area);
+        let Some(p) = self.through.pivots.iter().find(|p| p.sheet == sheet && p.area == here).and_then(|p| p.fixed(s)) else { return false };
+        self.comes_back(s, &p.reads, &p.area)
     }
 
     /// Whether the workbook has no fixed value at all that could go by another cell than its own inputs.

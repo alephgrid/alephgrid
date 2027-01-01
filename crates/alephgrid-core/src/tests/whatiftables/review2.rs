@@ -118,7 +118,7 @@ fn r2_net() {
             (1..=upto).for_each(|i| { names.push(format!("D{i}")); names.push(format!("$D${i}")); });
             names[d.of(names.len())].clone()
         };
-        let mut put = |b: &mut Book, log: &mut Vec<String>, c: &str, v: String| { let (r, k) = at(c); if b.t.wb.set_sheet_cells(b.calc, &[sheet_input(r, k, &v)]).is_ok() { log.push(format!("{c} {v}")); } };
+        let put = |b: &mut Book, log: &mut Vec<String>, c: &str, v: String| { let (r, k) = at(c); if b.t.wb.set_sheet_cells(b.calc, &[sheet_input(r, k, &v)]).is_ok() { log.push(format!("{c} {v}")); } };
         let make = |d: &mut Dice, i: usize| -> String {
             let (x, y) = (src(d, i), src(d, i));
             let shapes = [
