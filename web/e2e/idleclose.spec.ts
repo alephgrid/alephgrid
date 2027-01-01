@@ -7,110 +7,12 @@
 // That moment is short. So the test keeps the page's request from the server and ends the connection with
 // the words of the server (state.rs, ws.rs). In one test the server closes the workbook itself.
 
-import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { Server, goToCell, menuCommand } from "./server";
-
-type Frame = { id: number; op: string; mutation_id?: string };
-
-/** What the server tells the pages of a workbook that it closes for one of these reasons. */
-const CLOSED = { event: "workbook_closed", reason: "idle" };
-
-/** The requests of these tests that change the workbook. */
-const CHANGES = ["sheet_set", "sheet_fill", "sheet_insert_rows", "edit"];
-
-/** A page's connection to the server, in the hands of the test. */
-class Line {
-  /** How often the page connected, or tried to. */
-  tries = 0;
-  /** The server cannot be reached: connecting fails. */
-  down = false;
-  /** The changes that the page sent, also those that did not arrive. */
-  sent: Frame[] = [];
-  /** The request that was kept from the server. */
-  caught: Frame | undefined;
-  /** What the server itself said when it closed the workbook. */
-  told: unknown;
-  private wanted = "";
-  private lost = 0;
-  private page!: WebSocketRoute;
-  private server!: WebSocketRoute;
-
-  async tap(page: Page): Promise<void> {
-    await page.routeWebSocket(/\/ws\//, (client) => {
-      this.tries++;
-      if (this.down) { void client.close(); return; }
-      const server = client.connectToServer();
-      [this.page, this.server] = [client, server];
-      client.onMessage((m) => {
-        const frame = JSON.parse(String(m)) as Frame;
-        if (CHANGES.includes(frame.op)) this.sent.push(frame);
-        if (frame.op === this.wanted) { this.wanted = ""; this.caught = frame; } else server.send(m);
-      });
-      server.onMessage((m) => {
-        const said = JSON.parse(String(m)) as { id?: number; event?: string };
-        if (said.event === CLOSED.event) this.told = said;
-        if (said.id !== this.lost) client.send(m);
-      });
-    });
-  }
-
-  /** Keep the next request with this `op` from the server. */
-  intercept(op: string): void { this.wanted = op; this.caught = undefined; }
-  /** It arrives after all, */
-  pass(): void { this.server.send(JSON.stringify(this.caught)); }
-  /** or it arrives and is carried out, but the answer is lost on its way back. */
-  deliver(): void { this.lost = this.caught!.id; this.pass(); }
-
-  /** A closing workbook refuses what still comes in, */
-  refuse(): void {
-    this.say({ id: this.caught!.id, ok: false, error: "this workbook was closed on the server; reconnect to reopen it", code: "unavailable" });
-  }
-  /** its pages are told, */
-  tell(): void { this.say(CLOSED); }
-  /** and their connections end. */
-  cut(): void { void this.page.close(); }
-  private say(message: unknown): void { this.page.send(JSON.stringify(message)); }
-}
-
-/** What a page that sent a change too late can hear, in the order in which it hears it. */
-const refusedThenTold = (line: Line) => { line.refuse(); line.tell(); line.cut(); };
-const toldThenRefused = (line: Line) => { line.tell(); line.refuse(); line.cut(); };
-const neverAnswered = (line: Line) => { line.tell(); line.cut(); };
-
-const status = (page: Page) => page.locator(".status-text");
-const panel = (page: Page) => page.locator(".workbook-failure").first();
-/** The mark of an open connection. It is not drawn beside "Not saved" and "Paused". */
-const connected = (page: Page) => page.locator(".status-dot.status-open");
-/** The cell that is being typed in, */
-const editor = (page: Page) => page.getByRole("combobox", { name: "Edit cell" });
-/** and why it was not saved. */
-const reason = (page: Page) => page.locator(".formula-problem");
-
-/** What the page showed: its status, the text of the panel, and the text of the cell that is typed in. */
-type Shown = { status: string; panel: string | null; draft: string | null };
-
-/** Note what the page shows, after every step that changed it. */
-async function listen(page: Page): Promise<void> {
-  await page.addInitScript(() => {
-    try { localStorage.setItem("alephgrid-welcome-done", "1"); } catch { /* */ }
-    const all: Shown[] = (window as unknown as { shown: Shown[] }).shown = [];
-    // Read when the page has done its step: what stands there only during one is never seen.
-    const step = new MessageChannel();
-    step.port1.onmessage = () => {
-      const panel = document.querySelector<HTMLElement>(".workbook-failure"), cell = document.querySelector<HTMLTextAreaElement>(".grid-editor");
-      const now: Shown = {
-        status: document.querySelector(".status-text")?.textContent ?? "",
-        panel: panel && !panel.hidden ? panel.innerText : null,
-        draft: cell && getComputedStyle(cell).display !== "none" ? cell.value : null,
-      };
-      if (JSON.stringify(all.at(-1)) !== JSON.stringify(now)) all.push(now);
-    };
-    new MutationObserver(() => step.port2.postMessage(0))
-      .observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
-  });
-}
-
-const shown = (page: Page) => page.evaluate(() => (window as unknown as { shown: Shown[] }).shown);
+import {
+  CLOSED, Line, changeTrips, connected, editor, enter, enterLate, goOn, goTo, goToTrips, inA1, listen, neverAnswered, neverCalledSaved, note, open,
+  panel, ready, reason, refusedThenTold, selected, shown, status, stopClock, stored, toldThenRefused, trips, tripsNow, type Call, type Frame,
+} from "./line";
 
 /** While a change was not saved the panel never said that everything is. Where it said that the workbook
  *  is paused, it also said, in the words of the status, that something is not saved yet. */
@@ -121,65 +23,6 @@ async function honest(page: Page): Promise<void> {
     if (/^Not saved/.test(status) || waits) expect(panel, `the panel, while the status said "${status}"`).not.toContain("Everything is saved");
     if (waits && panel.includes("This workbook is paused")) expect(panel).toMatch(/not saved yet/i);
   }
-}
-
-/** From then on the status never said "Saved", or only with the entry open again in its cell. */
-async function neverCalledSaved(page: Page, since: number): Promise<void> {
-  const said = (await shown(page)).slice(since);
-  expect(said.filter((x) => x.status === "Saved" && x.draft === null), 'the page said "Saved"').toEqual([]);
-}
-
-async function ready(page: Page): Promise<void> {
-  await expect(connected(page)).toBeVisible();
-  await expect(page.getByRole("grid", { name: /^Sheet / })).toHaveAttribute("aria-colcount", /\d+/);
-}
-
-type Call = [op: string, params: Record<string, unknown>];
-const inA1 = (value: string): Call => ["sheet_set", { sheet: 0, inputs: [{ row: 0, column: 0, value }] }];
-
-/** A page on a new workbook with one empty sheet, or with what `first` puts there. */
-async function open(page: Page, server: Server, name: string, first?: Call): Promise<{ wb: string; line: Line }> {
-  const wb = await server.createWorkbook(name), ws = await server.connect(wb), line = new Line();
-  await ws.call("sheet_create", { name: "Sheet1" });
-  if (first) await ws.call(...first);
-  ws.close();
-  await listen(page);
-  await line.tap(page);
-  await page.goto(`${server.url}/w/${wb}`);
-  await ready(page);
-  return { wb, line };
-}
-
-/** Go to a cell of column A, and wait until the page has read it: what is entered over a cell that was not
- *  read yet is not checked against what others did. Only for a page that is connected: a paused one reads
- *  nothing more. */
-async function goTo(page: Page, row: number): Promise<void> {
-  await page.locator(".grid-host").focus();
-  await page.keyboard.press("ControlOrMeta+Home");
-  for (let i = 0; i < row; i++) await page.keyboard.press("ArrowDown");
-  await expect(page.locator("[role=gridcell][aria-selected=true]")).toHaveAttribute("aria-label", new RegExp(`^A${row + 1}: (?!loading)`));
-}
-
-async function enter(page: Page, row: number, text: string): Promise<void> {
-  await goTo(page, row);
-  await page.keyboard.type(text);
-  await page.keyboard.press("Enter");
-}
-
-/** Enter `text` in A1. What the page sends for it first does not reach the server. */
-async function enterLate(page: Page, line: Line, text = "41", op = "sheet_set"): Promise<void> {
-  line.intercept(op);
-  await enter(page, 0, text);
-  await expect.poll(() => line.caught?.op).toBe(op);
-}
-
-/** A1 and A2 as they are stored. */
-async function stored(server: Server, wb: string): Promise<(string | null)[]> {
-  const ws = await server.connect(wb);
-  try {
-    const { rows } = await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 2, column_count: 1 });
-    return [0, 1].map((r) => rows[r]?.[0]?.[0] ?? null);
-  } finally { ws.close(); }
 }
 
 /** The page changed the workbook once, under the id that the change was sent with first. */
@@ -218,19 +61,6 @@ async function thereAfterReload(page: Page): Promise<void> {
   await ready(page);
   await goTo(page, 0);
   await expect(page.locator(".formula-input")).toHaveValue("41");
-}
-
-/** Stop the page's clock. From here on its time passes only as the test says, however slow the machine is. */
-async function stopClock(page: Page): Promise<void> {
-  // It can only be stopped at a time that is still to come.
-  await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 60_000);
-}
-
-/** The person goes on, with a key where the page waits for one. */
-async function goOn(page: Page): Promise<void> {
-  await expect.poll(async () => await connected(page).count() > 0 || await panel(page).isVisible()).toBe(true);
-  if (!await connected(page).count()) await page.keyboard.press("ArrowDown");
-  await expect(connected(page)).toHaveCount(1, { timeout: 20_000 });
 }
 
 /** The person presses the button of the panel. */
@@ -594,6 +424,25 @@ test.describe("an entry that is still open at the closing", () => {
     await page.keyboard.type(rest);
     await page.keyboard.press("Enter");
     await savedOnce(page, server, wb, line, result);
+  });
+
+  test("is not stored in another record of a Table when somebody else deleted its own under the panel", async ({ page }) => {
+    await page.clock.install();
+    const { wb, line } = await open(page, server, "A deleted record", trips(4));
+    await goToTrips(page, "B3", "old2");
+    await page.keyboard.type("mi");
+    await closedLater(page, line);
+    await changeTrips(server, wb, "delete_rows", { start: 1, count: 1 });
+    await openAgain(page);
+    // The next record stands there now.
+    await expect(selected(page)).toHaveAttribute("aria-label", /^B3, city: old3/);
+    await expect(editor(page)).toBeFocused();
+    await page.keyboard.type("ne");
+    await page.keyboard.press("Enter");
+    await expect(note(page)).toContainText("“mine”");
+    await expect(note(page)).toContainText("Not saved");
+    expect(line.sent).toEqual([]);
+    expect(await tripsNow(server, wb)).toEqual(["1,old1", "3,old3", "4,old4"]);
   });
 
   /** "=40+" is entered over 40 and refused. It is still open, with the reason, when the workbook is closed. */
