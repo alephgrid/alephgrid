@@ -155,12 +155,12 @@ impl DataTable {
         self.cannot() || self.restless()
     }
 
-    /// Whether its results go by themselves. Where that cannot be told, they may.
-    fn comes_back(&self, judge: &Judge, s: &Sheets, sheet: u32) -> bool {
+    /// Whether its results go by themselves. `None` when that cannot be told.
+    fn comes_back(&self, judge: &Judge, s: &Sheets, sheet: u32) -> Option<bool> {
         let here = |a: &CellArea| Block { sheet, ..Block::of(0, a) };
         let cells = self.formulas().into_iter().map(|c| CellArea { row: c.row, column: c.column, rows: 1, columns: 1 });
         let from: Vec<Block> = cells.chain(self.values()).map(|a| here(&a)).collect();
-        judge.comes_back(s, &from, &here(&self.results()))
+        judge.comes_back(s, &from, &[here(&self.results())])
     }
 
     /// Keep the results and say that they may be wrong.
@@ -313,7 +313,10 @@ fn with_reasons(db: &crate::reads::Db, sheet: u32, mut tables: Vec<DataTable>) -
         for t in tables.iter_mut().filter(|t| t.stale) {
             t.reason = t.why(&judge, &s, sheet).map(|w| w.note());
             if t.restless() && t.reason.is_none() {
-                t.reason = Some("not worked out: it goes by its own results, so they never come to rest".into());
+                t.reason = Some(match t.comes_back(&judge, &s, sheet) {
+                    None => "not worked out: it may go by its own results, because a formula on the way uses INDIRECT or OFFSET, and they did not come to rest".into(),
+                    Some(_) => "not worked out: it goes by its own results, so they never come to rest".into(),
+                });
             }
         }
     }
@@ -333,9 +336,10 @@ impl Marker {
 /// How much longer to work out tables whose results do not come to rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Patience {
-    /// Mark each of them.
+    /// Mark also those where nobody can tell whether they go by themselves, and leave the others as they are:
+    /// what those read changes by itself.
     None,
-    /// Mark those that go by themselves.
+    /// Mark those that go by themselves. The others may come to rest then.
     Little,
     Full,
 }
@@ -712,7 +716,7 @@ impl Workbook {
                     for t in all.tables.iter_mut().filter(|t| !t.stale || t.judged_again()) {
                         if t.why(judge, &s, info.index).is_some() {
                             t.leave();
-                        } else if t.cannot() || t.restless() && patience == Patience::Full && rounds == 0 && !t.comes_back(judge, &s, info.index) {
+                        } else if t.cannot() || t.restless() && patience == Patience::Full && rounds == 0 && t.comes_back(judge, &s, info.index) == Some(false) {
                             t.stale = false;
                             t.mark.clear();
                         }
@@ -732,11 +736,11 @@ impl Workbook {
                     let s = self.sheets();
                     due.retain(|i| {
                         let t = &mut all.tables[*i];
-                        let ends = patience == Patience::None || t.comes_back(judge, &s, info.index);
-                        if ends {
+                        let (circle, last) = (t.comes_back(judge, &s, info.index), patience == Patience::None);
+                        if circle == Some(true) || last && circle.is_none() {
                             (t.stale, t.mark, given_up) = (true, RESTLESS.into(), true);
                         }
-                        !ends
+                        !last && !t.stale
                     });
                 }
                 if due.is_empty() {

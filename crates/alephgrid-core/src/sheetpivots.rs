@@ -1333,7 +1333,8 @@ impl Workbook {
     /// change, inside its transaction.
     pub(crate) fn sync_pivots(&mut self) -> Result<()> {
         // A pivot may read cells that read another pivot: after as many rounds as there are pivots all are
-        // right, unless one reads itself.
+        // right, unless one reads itself. Those over cells that change by themselves, such as RAND, would find
+        // other numbers in every round: when no pivot goes by theirs, another round is of no use.
         for round in 0.. {
             // On hidden sheets, and over their cells, as well.
             let hidden = HiddenToo::new();
@@ -1342,13 +1343,15 @@ impl Workbook {
             }
             let Some(written) = self.sync_pivots_once()? else { break };
             let all = cells_of(&self.conn)?.len();
+            let last = round > 2 * all + 1;
             if round > all {
-                self.give_up_pivots(&written, round > 2 * all + 1)?;
+                self.give_up_pivots(&written, last)?;
             }
+            let ends = last || round >= 3 && !self.another_round_helps(&written, round <= all)?;
             drop(hidden);
             self.save_sheets()?;
             self.sync_links()?;
-            if round > 2 * all + 1 {
+            if ends {
                 break;
             }
         }
@@ -1356,23 +1359,42 @@ impl Workbook {
         Ok(())
     }
 
-    /// Say of these pivots that they do not come to rest: of those that go by themselves, or of `each`.
-    fn give_up_pivots(&mut self, written: &[(u32, String)], each: bool) -> Result<()> {
+    /// Whether a pivot may go by one of these, which have other numbers now, or one may find `room` now.
+    fn another_round_helps(&self, written: &[(u32, String)], room: bool) -> Result<bool> {
+        let all = all_written(&self.conn)?;
+        let waits = |w: &Written| w.problem.as_deref().is_some_and(|p| p != RESTLESS);
+        if written.is_empty() || room && all.values().flat_map(|w| w.values()).any(waits) {
+            return Ok(true);
+        }
+        let areas: Vec<(u32, CellArea)> = written.iter().filter_map(|(sheet, id)| Some((*sheet, all.get(sheet)?.get(id)?.area))).collect();
+        let judge = Judge::of(&self.db())?;
+        let helps = judge.pivots_go_by(&self.sheets(), &areas);
+        Ok(helps)
+    }
+
+    /// Say of those of these pivots that go by themselves that they do not come to rest. Of those where that
+    /// cannot be told only in the `last` round: they may have followed one that did not come to rest.
+    fn give_up_pivots(&mut self, written: &[(u32, String)], last: bool) -> Result<()> {
+        let mut marked = false;
         let mut all = all_written(&self.conn)?;
         {
             let judge = Judge::of(&self.db())?;
             let s = self.sheets();
             for (sheet_id, id) in written {
                 let Some(w) = all.get_mut(sheet_id).and_then(|w| w.get_mut(id)) else { continue };
-                if each || judge.pivot_comes_back(&s, *sheet_id, &w.area) {
+                let circle = judge.pivot_comes_back(&s, *sheet_id, &w.area);
+                if circle == Some(true) || last && circle.is_none() {
                     w.problem = Some(RESTLESS.into());
+                    marked = true;
                 }
             }
         }
-        self.put_written(&all)?;
-        self.derived_sheets = true;
-        // The marks go by this.
-        self.sheet_epoch += 1;
+        if marked {
+            self.put_written(&all)?;
+            self.derived_sheets = true;
+            // The marks go by this.
+            self.sheet_epoch += 1;
+        }
         Ok(())
     }
 
@@ -1414,7 +1436,7 @@ impl Workbook {
                 if judge.is_none() {
                     judge = Some(Judge::of(&self.db())?);
                 }
-                if judge.as_ref().is_some_and(|j| j.pivot_comes_back(&self.sheets(), *sheet_id, &w.area)) {
+                if judge.as_ref().is_some_and(|j| j.pivot_comes_back(&self.sheets(), *sheet_id, &w.area) != Some(false)) {
                     continue;
                 }
             }

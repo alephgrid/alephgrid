@@ -237,22 +237,20 @@ impl Judge {
         Some(Why { by, what })
     }
 
-    /// Whether what stands in the cells `own` goes by itself: it is worked out from the cells `from`, and the way
-    /// back from them leads to `own`, also through Tables, data tables and pivots. Where that cannot be told,
-    /// it may.
-    pub(crate) fn comes_back(&self, s: &Sheets, from: &[Block], own: &Block) -> bool {
-        let Some(f) = self.formulas.get_or_init(|| Formulas::of(s).map(Rc::new)) else { return true };
+    /// Whether what is worked out from the cells `from` goes by the cells `own`, also through Tables, data tables
+    /// and pivots. `None` when that cannot be told: a reference on the way is worked out as the formula runs, or
+    /// there are too many formulas.
+    pub(crate) fn comes_back(&self, s: &Sheets, from: &[Block], own: &[Block]) -> Option<bool> {
+        let f = self.formulas.get_or_init(|| Formulas::of(s).map(Rc::new)).as_ref()?;
         let slots = self.places.get_or_init(|| self.slots(s, f));
         let mut queue = from.to_vec();
-        let (mut once, mut seen) = (Once::default(), vec![false; slots.fixed.len()]);
+        let (mut once, mut seen, mut computed) = (Once::default(), vec![false; slots.fixed.len()], false);
         while let Some(b) = queue.pop() {
-            if b.meets(own) {
-                return true;
+            if own.iter().any(|o| b.meets(o)) {
+                return Some(true);
             }
             for i in once.within(f, &b) {
-                if slots.computed.contains(&i) {
-                    return true;
-                }
+                computed |= slots.computed.contains(&i);
                 match slots.by.get(&i).map(|slot| &self.parts[slot]) {
                     Some(p) => queue.extend(p.left.iter().chain(&p.fixed)),
                     None => queue.extend(&f.reads[i].1),
@@ -265,14 +263,24 @@ impl Judge {
                 }
             }
         }
-        false
+        if computed { None } else { Some(false) }
     }
 
-    /// [`Self::comes_back`] for the pivot in this area.
-    pub(crate) fn pivot_comes_back(&self, s: &Sheets, sheet: u32, area: &crate::CellArea) -> bool {
+    fn pivot_at(&self, s: &Sheets, sheet: u32, area: &crate::CellArea) -> Option<Fixed> {
         let here = Block::of(0, area);
-        let Some(p) = self.through.pivots.iter().find(|p| p.sheet == sheet && p.area == here).and_then(|p| p.fixed(s)) else { return false };
-        self.comes_back(s, &p.reads, &p.area)
+        self.through.pivots.iter().find(|p| p.sheet == sheet && p.area == here)?.fixed(s)
+    }
+
+    /// Whether the pivot in this area goes by its own numbers (see [`Self::comes_back`]).
+    pub(crate) fn pivot_comes_back(&self, s: &Sheets, sheet: u32, area: &crate::CellArea) -> Option<bool> {
+        self.pivot_at(s, sheet, area).map_or(Some(false), |p| self.comes_back(s, &p.reads, &[p.area]))
+    }
+
+    /// Whether any pivot that is still worked out may go by the numbers of the pivots in these areas.
+    pub(crate) fn pivots_go_by(&self, s: &Sheets, areas: &[(u32, crate::CellArea)]) -> bool {
+        let own: Vec<Block> = areas.iter().filter_map(|(sheet, area)| self.pivot_at(s, *sheet, area)).map(|p| p.area).collect();
+        let from: Vec<Block> = self.through.pivots.iter().filter(|p| !p.restless).filter_map(|p| p.fixed(s)).flat_map(|p| p.reads).collect();
+        self.comes_back(s, &from, &own) != Some(false)
     }
 
     /// Whether the workbook has no fixed value at all that could go by another cell than its own inputs.
