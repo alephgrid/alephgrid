@@ -70,6 +70,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - While a cell waits for its new result, cells and rows of Tables that read it through a hidden sheet are
     marked too, and an agent is told so. (#395)
   - A column that a formula on a hidden sheet reads can no longer be deleted, as with a visible sheet.
+- **An agent's query over the tables of a connected source no longer asks the internet for an extension.** The
+  tables are copied first, and the query then runs over the copies in a closed engine. But that engine looked
+  for an extension at its maker's site before it was closed. On a server without a way out that could take 30
+  seconds and more. Opening workbooks on a server never did this.
 
 ### Known issues
 

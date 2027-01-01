@@ -213,9 +213,7 @@ impl Lockdown {
     }
 
     fn config(&self) -> Result<duckdb::Config> {
-        let mut c = duckdb::Config::default()
-            .enable_autoload_extension(false)?
-            .with("autoinstall_known_extensions", "false")?
+        let mut c = no_extensions()?
             .with("allow_community_extensions", "false")?
             // Files are written on the threads of the statement. With threads of its own for
             // that, DuckDB before 2.0.1 can wait forever when a COPY fails or is interrupted:
@@ -232,9 +230,15 @@ impl Lockdown {
     }
 }
 
+/// Without this the engine looks for an extension on the internet when a statement names something it does
+/// not know, as `SET TimeZone` does, and waits 30 seconds and more when no answer comes.
+fn no_extensions() -> Result<duckdb::Config> {
+    Ok(duckdb::Config::default().enable_autoload_extension(false)?)
+}
+
 fn connect(path: &Path, lock: Option<&Lockdown>) -> Result<Connection> {
     let Some(l) = lock else {
-        return Connection::open(path).with_context(|| format!("opening workbook {}", path.display()));
+        return Connection::open_with_flags(path, no_extensions()?).with_context(|| format!("opening workbook {}", path.display()));
     };
     let conn = Connection::open_with_flags(path, l.config()?).with_context(|| format!("opening workbook {}", path.display()))?;
     // The engine cannot take a directory list as a startup option: the very first statements
@@ -284,7 +288,7 @@ pub fn open_with(path: &Path, lock: Option<&Lockdown>) -> Result<(Connection, Op
 }
 
 pub fn open_in_memory() -> Result<Connection> {
-    let conn = Connection::open_in_memory()?;
+    let conn = Connection::open_in_memory_with_flags(no_extensions()?)?;
     create_fresh(&conn)?;
     Ok(conn)
 }
@@ -887,4 +891,26 @@ pub fn now_ms() -> u64 {
 /// Seconds since the Unix epoch.
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::TempWb;
+    use crate::Workbook;
+
+    /// `SET TimeZone` at every opening and for every reader made the engine ask the internet for an
+    /// extension, and a case of a test could wait 30 seconds for the answer.
+    #[test]
+    fn no_way_of_opening_a_workbook_looks_for_extensions() {
+        let file = TempWb::new();
+        for (wb, how) in [(&file.wb, "a file"), (&Workbook::open_in_memory().unwrap(), "in memory")] {
+            let reader = wb.reader().unwrap();
+            for conn in [&wb.conn, &reader.conn] {
+                let (load, install): (String, String) = conn
+                    .query_row("SELECT current_setting('autoload_known_extensions')::VARCHAR, current_setting('autoinstall_known_extensions')::VARCHAR", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap();
+                assert_eq!((load.as_str(), install.as_str()), ("false", "false"), "{how}");
+            }
+        }
+    }
 }
