@@ -361,28 +361,28 @@ fn ranges_of(formula: &str) -> Vec<RangeRef> {
     crate::table_formula::references(formula).unwrap_or_default().into_iter().filter_map(|r| match r { Reference::Range { range, .. } => Some(range), _ => None }).collect()
 }
 
+/// The range in each part of a [`tracker`]. `None` where it is gone, or one of its edges is
+/// (`ROWS(#REF!:$B$4)`): what the other edge says is not enough to go by.
+fn parts_of(tracker: &str) -> Vec<Option<RangeRef>> {
+    let mut quoted = false;
+    let parts = tracker.strip_prefix('=').unwrap_or_default().split(|c| {
+        quoted ^= c == '\'';
+        c == '+' && !quoted
+    });
+    parts.filter(|part| !part.is_empty()).map(|part| match parse_cell(&format!("={part}"), None).ok()?.kind {
+        ExprKind::Call { args, .. } => match &args.first()?.kind {
+            ExprKind::Range(r) => Some(r.clone()),
+            ExprKind::Cell { cell, .. } => Some(cell_range(cell)),
+            _ => None,
+        },
+        _ => None,
+    }).collect()
+}
+
 /// Where a formula's ranges are now, from what its [`tracker`] became; `None` when that is
 /// not this formula's tracker.
 pub(crate) fn tracked(formula: &str, tracker: &str) -> Option<Vec<Option<RangeRef>>> {
-    fn walk(e: &Expr, out: &mut Vec<Option<RangeRef>>) {
-        match &e.kind {
-            ExprKind::Binary { left, right, .. } => {
-                walk(left, out);
-                walk(right, out);
-            }
-            ExprKind::Call { args, .. } => out.push(match args.first().map(|a| &a.kind) {
-                Some(ExprKind::Range(r)) => Some(r.clone()),
-                Some(ExprKind::Cell { cell, .. }) => Some(cell_range(cell)),
-                _ => None,
-            }),
-            _ => out.push(None),
-        }
-    }
-    let was = ranges_of(formula);
-    let mut now = Vec::new();
-    if let Ok(e) = parse_cell(tracker, None) {
-        walk(&e, &mut now);
-    }
+    let (was, now) = (ranges_of(formula), parts_of(tracker));
     if now.len() != was.len() {
         return None;
     }

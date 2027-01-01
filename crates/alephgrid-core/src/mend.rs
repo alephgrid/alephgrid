@@ -508,7 +508,7 @@ impl Workbook {
         self.sheets().set_slot_values(&writes, &found.iter().map(|slot| (*slot, Inputs::default())).collect::<Vec<_>>())?;
         self.save_sheets()?;
         // The Tables that read the circle's cells find the error there.
-        self.sync_anchors(&mut cells, &in_use)?;
+        self.sync_anchors(&mut cells, &in_use, &in_use)?;
         Ok(())
     }
 }

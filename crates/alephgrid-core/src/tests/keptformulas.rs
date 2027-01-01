@@ -80,7 +80,7 @@ fn formulas_read_the_cells_again_whatever_took_them_away() {
         ("cells taken out", Change("", |wb| wb.shift_sheet_cells(PLAN, area("A3:C3"), CellShift::Up))),
         ("cells taken out, those on the right move", Change("", |wb| wb.shift_sheet_cells(PLAN, area("A3:A4"), CellShift::Left))),
         ("a cell pasted over another", Change("sheet_move", |wb| cut(wb, PLAN, "C1", "C3"))),
-        ("a cell pasted over one of another sheet", Change("sheet_move", |wb| wb.with_sheets(|s| s.move_cells(PLAN, area("C1"), FRONT, at("C9"))))),
+        ("a cell pasted over one of another sheet", Change("sheet_move", |wb| wb.with_sheets(|s| s.move_cells(PLAN, area("C1"), FRONT, at("C9"))).map(|_| ()))),
         // The range that loses its last row gets one in the middle then: it looks as it did before.
         ("a row deleted and one put in", Change("sheet_delete_rows", |wb| {
             rows(wb, PLAN, 4, -1)?;
@@ -139,7 +139,7 @@ fn the_texts_follow_a_table_and_its_columns_to_their_new_names() {
         wb.rename_column("sales", "region", "place")?;
         wb.rename_table("sales", "orders")?;
         wb.rename_column("goods", "n", "number")?;
-        wb.rename_table("goods", "things")
+        wb.rename_table("goods", "things").map(|_| ())
     });
     let mut other = book();
     RENAMED.run(&mut other.wb, "ben").unwrap();
@@ -210,8 +210,8 @@ fn as_earlier(sheets: &str) -> String {
 #[test]
 fn a_step_in_the_log_is_read_by_this_version_and_the_one_before() {
     let mut t = book();
-    rows(&mut t.wb, PLAN, 1, -2).unwrap();
-    let new = logged(&t.wb, t.wb.revision().unwrap());
+    Change("sheet_delete_rows", |wb| rows(wb, PLAN, 1, -2)).run(&mut t.wb, "ana").unwrap();
+    let new = logged(&t.wb, latest(&t.wb, "ana"));
     assert!(new.contains("\"texts\":["), "{new}");
     let plan = t.wb.sheets().tabs()[PLAN as usize].0;
     let seen: Earlier = serde_json::from_str(&new).unwrap();
@@ -224,8 +224,8 @@ fn a_step_in_the_log_is_read_by_this_version_and_the_one_before() {
     assert!(read.texts.is_empty() && read.moved.contains(&3) && read.lines);
     assert_eq!(serde_json::to_string(&read).unwrap(), old);
     // Nothing reads the rows below.
-    rows(&mut t.wb, PLAN, 20, -2).unwrap();
-    let plain = logged(&t.wb, t.wb.revision().unwrap());
+    Change("sheet_delete_rows", |wb| rows(wb, PLAN, 20, -2)).run(&mut t.wb, "ana").unwrap();
+    let plain = logged(&t.wb, latest(&t.wb, "ana"));
     assert_eq!(plain, as_earlier(&plain));
 }
 

@@ -1204,7 +1204,7 @@ impl Workbook {
         let what = format!("“{}” cannot be {verb}", info.label);
         let foot = stored.clone().map(|f| f.read_as(&op));
         let diffs = match &foot {
-            Some(_) => self.cells_of(step)?.ok_or_else(|| anyhow!("{what}: its cells were not kept"))?,
+            Some(_) => self.diffs_of(step)?.ok_or_else(|| anyhow!("{what}: its cells were not kept"))?,
             None => Vec::new(),
         };
         let since = sheet_steps(&self.conn, info.step)?;
@@ -1319,7 +1319,7 @@ impl Workbook {
     }
 
     /// What a step did in the sheet engine; `None` when it was not kept.
-    pub(crate) fn cells_of(&self, step: u64) -> Result<Option<Vec<StepDiffs>>> {
+    pub(crate) fn diffs_of(&self, step: u64) -> Result<Option<Vec<StepDiffs>>> {
         let cells: Option<Vec<u8>> = self.conn.query_row("SELECT cells FROM _rf_steps WHERE step = ?", [step as i64], |r| r.get(0))?;
         cells.map(|c| unpack(&c)).transpose()
     }

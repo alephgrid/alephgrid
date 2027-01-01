@@ -125,6 +125,8 @@ struct Then {
     names: Names,
     /// Every name that a sheet has had since.
     had: BTreeMap<u32, BTreeSet<String>>,
+    /// Sheets that were made since. One that undo or redo brought back is none of them.
+    made: BTreeSet<u32>,
     /// Sheets changed by a step that keeps nothing to tell how, with its label.
     unsure: BTreeMap<u32, String>,
 }
@@ -260,9 +262,15 @@ fn read_otherwise(name: &str, over: bool, was: &Names, now: &Names, then: &Then,
             // A text follows the new names of a sheet. So it may have read another one that had such a name
             // and is gone.
             let of_another = |had: &String| was.iter().any(|(id, n)| *id != sheet && n.as_ref().is_some_and(|n| same(n, had)));
+            let had = |is: &dyn Fn(&String) -> bool| then.had.get(&sheet).is_some_and(|had| had.iter().any(is));
             let new = before.is_some_and(|id| id != sheet)
-                || !matches!(was.get(&sheet), Some(Some(_)))
-                || then.had.get(&sheet).is_some_and(|had| had.iter().any(of_another));
+                || had(&of_another)
+                || match was.get(&sheet) {
+                    Some(called) => called.is_none(),
+                    // The sheet was away when the text was right, and came back since under the name that
+                    // the text went on saying.
+                    None => then.made.contains(&sheet) || had(&|had| !same(had, name)),
+                };
             if new { Some(format!("there is a new sheet called “{name}”, and {reads} the one from before")) } else { lines(sheet) }
         }
         (Some(sheet), None) => match now.get(&sheet) {
@@ -591,6 +599,11 @@ impl Workbook {
         let mut foot: Footprint = serde_json::from_str(&sheets)?;
         foot.texts = kept;
         for (of, was, now) in new {
+            // Moving the cells led to what it says on this side: an earlier version had put them back
+            // without the texts, which are still right.
+            if foot.texts.iter().any(|t| t.of == of && t.sides(done).0 == now) {
+                continue;
+            }
             foot.texts.retain(|t| t.of != of);
             let (before, after) = if done { (was, now) } else { (now, was) };
             foot.texts.push(StepText { of, before, after, at: self.txn_revision });
@@ -816,18 +829,18 @@ impl Workbook {
     fn sheets_then(&self, revisions: &BTreeSet<u64>, own: (u64, &[StepSheet]), since: &[SheetStep]) -> Result<BTreeMap<u64, Then>> {
         let names: Names = self.sheets().every_sheet().into_iter().map(|(id, name)| (id, Some(name))).collect();
         let had = names.iter().map(|(id, name)| (*id, name.iter().cloned().collect())).collect();
-        let mut then = Then { names, had, unsure: BTreeMap::new() };
+        let mut then = Then { names, had, made: BTreeSet::new(), unsure: BTreeMap::new() };
         // The first of its revisions made a step, the next one undid it, and so on.
-        let mut turns: Vec<(u64, &SheetStep, bool)> = since
+        let mut turns: Vec<(u64, &SheetStep, usize)> = since
             .iter()
             .filter(|s| !s.foot.tabs.is_empty() || !s.foot.settings.is_empty())
-            .flat_map(|s| s.flips.iter().enumerate().map(move |(n, revision)| (*revision, s, n % 2 == 0)))
+            .flat_map(|s| s.flips.iter().enumerate().map(move |(n, revision)| (*revision, s, n)))
             .collect();
         turns.sort_by_key(|(revision, ..)| std::cmp::Reverse(*revision));
         let mut changes: HashMap<u64, Option<Vec<StepSheet>>> = HashMap::from([(own.0, Some(own.1.to_vec()))]);
         let mut wanted = revisions.iter().rev().copied().peekable();
         let mut out = BTreeMap::new();
-        for (revision, step, did) in turns {
+        for (revision, step, turn) in turns {
             while let Some(at) = wanted.next_if(|at| *at >= revision) {
                 out.insert(at, then.clone());
             }
@@ -836,11 +849,17 @@ impl Workbook {
             }
             let made = match changes.entry(step.step) {
                 Entry::Occupied(known) => known.into_mut(),
-                Entry::Vacant(new) => new.insert(self.cells_of(step.step)?.map(|diffs| changes_of(&diffs))),
+                Entry::Vacant(new) => new.insert(self.diffs_of(step.step)?.map(|diffs| changes_of(&diffs))),
             };
             match made {
                 Some(made) => {
-                    play(&mut then.names, made, did);
+                    if turn == 0 {
+                        then.made.extend(made.iter().filter_map(|change| match change {
+                            StepSheet::Added { sheet, .. } => Some(*sheet),
+                            _ => None,
+                        }));
+                    }
+                    play(&mut then.names, made, turn % 2 == 0);
                     for (id, name) in &then.names {
                         then.had.entry(*id).or_default().extend(name.clone());
                     }
@@ -930,14 +949,16 @@ mod tests {
         names.iter().map(|(id, name)| (*id, Some(name.to_string()))).collect()
     }
 
-    /// What is said when the text was right with `was`, and the sheets are `now`; the sheet `moved` had its
-    /// cells moved since.
+    /// What is said when the text was right with `was`, and the sheets are `now`; `had` are names that they had
+    /// in between, and the sheet `moved` had its cells moved since. One that is only in `now` was made since.
     fn said(name: &str, over: bool, was: &[(u32, &str)], now: &[(u32, &str)], had: &[(u32, &str)], moved: Option<u32>) -> Option<String> {
         let mut names_had: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
         for (id, name) in now.iter().chain(had) {
             names_had.entry(*id).or_default().insert(name.to_string());
         }
-        let then = Then { names: sheets(was), had: names_had, unsure: BTreeMap::new() };
+        let known: BTreeSet<u32> = was.iter().chain(had).map(|(id, _)| *id).collect();
+        let made = now.iter().map(|(id, _)| *id).filter(|id| !known.contains(id)).collect();
+        let then = Then { names: sheets(was), had: names_had, made, unsure: BTreeMap::new() };
         read_otherwise(name, over, &sheets(was), &sheets(now), &then, |id| (moved == Some(id)).then(|| "insert rows".to_string()), "formulas read")
     }
 
@@ -958,6 +979,12 @@ mod tests {
         assert_eq!(said("Report", false, &was, &[(2, "Plan")], &[], None), None);
         assert!(said("Report", true, &was, &[(2, "Plan")], &[], None).unwrap().contains("was deleted since"));
         assert_eq!(said("Nowhere", false, &was, &was, &[], Some(1)), None);
+        // It was away already when the text was right, and came back since: as it was, with other cells in the
+        // place, or when another one that came back got its name.
+        assert_eq!(said("Calc", false, &was, &[(1, "Report"), (2, "Plan"), (5, "Calc")], &[(5, "Calc")], None), None);
+        assert!(said("Calc", false, &was, &[(1, "Report"), (2, "Plan"), (5, "Calc")], &[(5, "Calc")], Some(5)).unwrap().contains("were moved since"));
+        assert!(said("Calc", false, &was, &[(1, "Report"), (2, "Plan"), (5, "Calc")], &[(5, "Other")], None).unwrap().contains("there is a new sheet"));
+        assert!(said("Calc", false, &was, &[(1, "Report"), (2, "Plan"), (6, "Calc")], &[], None).unwrap().contains("there is a new sheet"));
     }
 
     #[test]
