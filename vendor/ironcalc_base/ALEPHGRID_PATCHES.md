@@ -468,6 +468,23 @@ Regression: `formatter/test/test_time.rs`; alephgrid-core `tests::elapsedtimes` 
 
 Regression: alephgrid-core `tests::steps`, with steps as 0.6.0 stored them.
 
+## What undo needs to bring a sheet back as it was (#433, #435, #450; 1 January 2027)
+
+- `user_model/undo_redo.rs`: undoing `DeleteSheet` brings back the comments, conditional formats and hyperlinks
+  of the sheet too. They were in the stored step already.
+- `user_model/steps.rs`: a sheet that comes back goes after the nearest of the sheets on its left that is still
+  there. It was refused when the one beside it was gone.
+- `user_model/steps.rs`: `StepDiffs::sheet_changes` tells which sheets a step added, removed and renamed, and
+  `UserModel::step_formulas` which formulas and names undoing or redoing it would write. Alephgrid looks with
+  both, before it replays a step, whether each formula would read the cells that it read before.
+- `user_model/steps.rs`: `UserModel::set_hidden_by_id` hides or shows a sheet by its stable id.
+- `new_empty.rs`, `cut_paste.rs`: a name that belongs to a deleted sheet stays in the workbook for undo. Renaming
+  another sheet, and cut and paste, leave it as it was.
+
+Not changed: the shape of the stored steps.
+
+Regression: alephgrid-core `tests::sheetcomesback`, `tests::hiddenundo`, `tests::keptformulas`.
+
 ## The engine's own suite (25 December 2026)
 
 Last rerun on 31 December 2026, with every patch above: 2788 pass, none fails, 8 ignored (as upstream).

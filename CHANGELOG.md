@@ -80,16 +80,41 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - While a cell waits for its new result, cells and rows of Tables that read it through a hidden sheet are
     marked too, and an agent is told so. (#395)
   - A column that a formula on a hidden sheet reads can no longer be deleted, as with a visible sheet.
+- **A deleted sheet that you bring back with Undo has its formulas again** (#450). Formulas over Tables
+  that read a cell of their own sheet came back as `#REF!`, even when you pressed Undo at once, and the
+  address was lost. The same happened when you deleted rows, columns or cells that such a formula reads, or
+  pasted a cell over one, also in calculated columns. Now each formula comes back as it was, with its result.
+  This is so after Redo and another Undo, and when the workbook was closed in between. Web addresses on the
+  cells of a deleted sheet come back too.
+  - A sheet that was deleted in 0.7.0 or earlier comes back with the `#REF!` that its formulas have by then.
+  - Undo of the step that added a sheet is refused when formulas over Tables on other sheets read that sheet,
+    as deleting it is. The message names them.
+- **Undo no longer brings back a formula that reads other cells than before** (#433). This happened when rows,
+  columns or cells moved between a change and its Undo, or when a sheet was renamed or replaced: the formula
+  came back with its old address and showed a wrong number with no mark. It could happen with the formulas of
+  a deleted sheet, with a calculated column that was deleted, changed or made values, and with named ranges.
+  Now Undo is refused then and changes nothing. The message names the sheet and the later change, for example:
+  "rows, columns or cells of “Report” were moved since (“insert rows”), and formulas on “Calc” read them".
+  Undo that change first. This holds for steps that were made in 0.7.0 as well.
+  - When a new sheet has the name of the deleted one, the message says so: rename the new sheet, and undo again.
+  - A deleted sheet comes back also when the tab on its left was deleted since.
+- **Undo and Redo work on hidden sheets** (#435). A change of a Table on a hidden sheet could not be undone:
+  the answer was "unknown sheet 0". Now Undo and Redo do the same there as on a sheet that is shown, and refuse
+  the same with the same words. Hiding or showing a sheet stands in the way only of an earlier hide or show of
+  that sheet. A sheet that Redo brings back is hidden or shown as it was before.
+  - An editor could change what is kept beside the cells of a locked sheet, such as its notes, rules and
+    charts, while that sheet was hidden. Now the lock holds for hidden sheets as well.
+  - In a workbook with a lock on any sheet, typing into a cell that a Table on a hidden sheet reads was refused
+    with "unknown sheet". So were other changes of that Table. Now they go through.
 
 ### Known issues
 
-The known issues of 0.7.0 below are still open, except those under "Hidden sheets" that are not repeated here.
+The known issues of 0.7.0 below are still open, except the one about a deleted sheet (#433) and those under
+"Hidden sheets" that are not repeated here.
 
 - If you hid a sheet in 0.6.0 or earlier, moved cells and then showed it again, check its formulas over Tables,
   and formulas copied from them to other sheets, by hand. See "Some workbooks can hold a wrong number" above.
   (#393)
-- A change to a Table whose own sheet is hidden cannot be undone while it is hidden. Undo answers "unknown
-  sheet 0". Showing the sheet is itself a step, so Undo would first hide it again. (#435)
 
 ## 0.7.0 - 2026-12-31
 
