@@ -14,16 +14,6 @@ const NAME: &str = "alephgrid-data";
 /// The folder in the usual case. `--help` shows it.
 const HERE: &str = "./alephgrid-data";
 
-/// The folders that package managers keep programs in, in small letters, and whose they are.
-const OWNERS: [(&str, &str); 6] = [
-    ("/scoop/apps/", "Scoop"),
-    ("/winget/packages/", "winget"),
-    ("/winget/links/", "winget"),
-    ("/cellar/", "Homebrew"),
-    ("/node_modules/", "npm"),
-    ("/site-packages/", "your Python package manager"),
-];
-
 /// Where the workbooks are when no flag and no environment variable says so. Every command that looks for
 /// them asks here, so that all of them find the same folder.
 pub fn default() -> PathBuf {
@@ -70,9 +60,26 @@ fn tell(here: &Path, dir: &Path, named: bool, home: Option<PathBuf>) -> Option<S
 fn owner(place: &Path) -> Option<&'static str> {
     // What is not there, and some drives, have no real path to give: then what is written counts.
     let real = place.canonicalize().or_else(|_| std::path::absolute(place)).ok()?;
-    let names: Vec<String> = real.iter().map(|name| name.to_string_lossy().to_lowercase()).collect();
-    let path = format!("/{}/", names.join("/"));
-    OWNERS.iter().filter_map(|(folder, owner)| Some((path.rfind(folder)?, *owner))).max().map(|(_, owner)| owner)
+    real.ancestors().find_map(manager)
+}
+
+/// The package manager that keeps its programs, or this one, in `folder` itself.
+fn manager(folder: &Path) -> Option<&'static str> {
+    let mut names = folder.ancestors().map(|f| f.file_name().unwrap_or_default().to_string_lossy().to_lowercase());
+    let mut next = || names.next().unwrap_or_default();
+    let (name, parent, grandparent) = (next(), next(), next());
+    match (parent.as_str(), name.as_str()) {
+        ("scoop", "apps") => Some("Scoop"),
+        ("winget", "packages" | "links") => Some("winget"),
+        (_, "cellar") => Some("Homebrew"),
+        (_, "node_modules") => Some("npm"),
+        (_, "site-packages") => Some("your Python package manager"),
+        // Scoop and winget can be set to use any folder. winget still names one after the package, and Scoop
+        // still has ROOT/apps/NAME/VERSION and ROOT/shims.
+        _ if name == "alephgrid.alephgrid" || name.starts_with("alephgrid.alephgrid_") => Some("winget"),
+        _ if grandparent == "apps" && folder.ancestors().nth(3).is_some_and(|root| root.join("shims").is_dir()) => Some("Scoop"),
+        _ => None,
+    }
 }
 
 /// The home folder, if there is one and no package manager deletes it.
