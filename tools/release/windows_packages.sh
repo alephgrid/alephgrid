@@ -7,12 +7,13 @@
 #   OUT/winget/manifests/a/Alephgrid/Alephgrid/VERSION/   three files, for Microsoft's winget-pkgs;
 #                                                         the folder of an earlier version goes
 #   OUT/scoop/alephgrid.json                              for a Scoop bucket
-# Both install the release's own zip, so nothing is built. Stable versions (X.Y.Z) only.
+# Both install the release's own zip, so nothing is built. A release candidate
+# (X.Y.Z-rc.N) is for tools/ci.sh windows-packages-check only: never publish its files.
 set -euo pipefail
 
 usage="usage: tools/release/windows_packages.sh VERSION SHA256SUMS [OUT]"
 version=${1:?$usage} sums=${2:?$usage} out=${3:-packaging}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a stable version (X.Y.Z): $version" >&2; exit 1; }
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo "not a version (X.Y.Z or X.Y.Z-rc.N): $version" >&2; exit 1; }
 [ -f "$sums" ] || { echo "no checksum file at $sums" >&2; exit 1; }
 
 name="alephgrid-$version-x86_64-pc-windows-msvc"
@@ -99,8 +100,6 @@ ManifestVersion: $schema
 YAML
 } > "$dir/$id.locale.en-US.yaml"
 
-# persist: a person can start the program inside Scoop's own folder, and Scoop deletes that folder. With
-# this line the workbooks made there are in Scoop's folder persist, which stays.
 # \$version and \$baseurl below are Scoop's own words: with them a bucket can follow new releases.
 cat > "$out/scoop/alephgrid.json" <<JSON
 {
@@ -122,7 +121,6 @@ cat > "$out/scoop/alephgrid.json" <<JSON
         }
     },
     "bin": "alephgrid.exe",
-    "persist": "alephgrid-data",
     "checkver": {
         "github": "$repo"
     },

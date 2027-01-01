@@ -75,6 +75,7 @@ started() { # pipeline number; waits until CircleCI has read the configuration
     if refused "$pipeline" >&2; then exit 1; fi
     [ "$(jq -r .state <<<"$pipeline")" != created ] || return 0
   done
+  echo "CircleCI has not read the configuration yet. Look again with: tools/ci.sh status $1" >&2
 }
 
 # ---- scope: what the PR tier runs for a change (docs/CI.md, "Scope"; tools/test-ci-scope.sh).

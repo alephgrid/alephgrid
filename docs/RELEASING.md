@@ -11,7 +11,7 @@ release is 0.7.0.
 | npm (also pnpm, yarn, bun) | `npx alephgrid` · `npm i -g alephgrid` | `release-npm` (`tools/release/npm.mjs`) |
 | PyPI (also pipx, uv) | `uvx alephgrid` · `pipx install alephgrid` · `pip install alephgrid` | `release-pypi` (`tools/release/pypi.py`) |
 | Homebrew | `brew install alephgrid/tap/alephgrid` | by hand after the release (`tools/release/homebrew.sh`, see "Homebrew") |
-| winget, Scoop | nothing yet: the files are ready, not published | by hand after the release (`tools/release/windows_packages.sh`, see [winget and Scoop](#winget-and-scoop)) |
+| winget, Scoop | nothing yet: they start with 0.7.1 | by hand after the release (`tools/release/windows_packages.sh`, see [winget and Scoop](#winget-and-scoop)) |
 
 Every archive, image, npm package and wheel holding the binary carries `LICENSE`, `NOTICE` and
 `THIRD-PARTY-NOTICES.md` (written by `tools/licenses.py`; the image keeps them in
@@ -395,7 +395,7 @@ version is public and cannot be replaced, but nobody gets it without asking for 
 | npm | all six packages under the dist-tag `next` | the dist-tag `latest` |
 | PyPI | the wheels as `X.Y.ZrcN` | what pip, pipx and uv install by default: the newest stable version |
 | Homebrew | nothing: `tools/release/homebrew.sh` refuses it | the formula and the tap |
-| winget, Scoop | nothing: `tools/release/windows_packages.sh` refuses it | the files in `packaging/` |
+| winget, Scoop | nothing: its files are for `tools/ci.sh windows-packages-check` on a branch only | the files in `packaging/` on `main` |
 
 The website and the MCP registry listing are updated by hand. Leave both alone for a pre-release,
 and the version numbers in `deploy/` and the documents too.
@@ -450,12 +450,14 @@ Both packages install the release's own Windows zip, for 64-bit Intel and AMD pr
 sign the program, so Smart App Control can still block it. **Neither is published yet.** Do not tell
 people to use them before the steps below are done.
 
-**The winget files of 0.7.0 are not sent to Microsoft.** The first ones will be those of 0.7.1. A person can
-start Alephgrid 0.7.0 in the program's own folder. Then the workbooks are in that folder, and winget deletes
-them with the program. We saw this in the check. winget has no setting against it, so the program has to take
-care of it, from 0.7.1 on.
+**Both start with 0.7.1. Do not publish the files of 0.7.0.** A person can start the program inside its own
+folder. Then 0.7.0 keeps the workbooks there, and Scoop and winget delete them with the program (seen in
+pipeline 586). From 0.7.1 on, the program uses `alephgrid-data` in the person's home folder in that case. The
+check fails if a workbook is lost.
 
-After a stable release is public, on a branch from `main` (the same one as for Homebrew is fine):
+The files of a version are written after its release is public, on a branch from `main` (the same one as for
+Homebrew is fine). Do it for a release candidate too, to test it. Its files are never published, and do not
+go to `main`.
 
 ```bash
 v=X.Y.Z
@@ -477,11 +479,13 @@ tools/ci.sh windows-packages-check my-branch    # after the push
 Never replace a file of a published release. winget and Scoop would then refuse the install, because the
 checksum is another one. Make a new version.
 
-The script refuses pre-releases, and a checksum file that does not list the zip exactly once. Edit the
-texts in the script, not in the written files. The check has two jobs, `scoop-check` and `winget-check`.
-Each must end with a line that starts with `PROVEN`. Then merge the branch. `winget-check` installs twice:
-without administrator rights, as in a normal terminal, and with them and `--scope machine`.
-Both jobs also make workbooks inside the program's own folder, and look for them after a removal.
+The script refuses a checksum file that does not list the zip exactly once. Edit the texts in the script,
+not in the written files.
+
+The check has two jobs, `scoop-check` and `winget-check`. Both must be green, and end with a line that starts
+with `PROVEN`, before anything is published. `winget-check` installs without administrator rights, as in a
+normal terminal, and then with them and `--scope machine`. Both jobs also start the program inside its own
+folder, and look for the workbook after each step. Then merge the branch.
 
 | Package | Where it goes | Who does it |
 |---|---|---|
@@ -527,20 +531,11 @@ To remove it: `winget uninstall --id Alephgrid.Alephgrid -e`, or `scoop uninstal
 the downloaded zip until `scoop cache rm alephgrid`. winget leaves a folder for the version in
 `%TEMP%\WinGet`, without the zip and the program.
 
-**Workbooks.** They stay in the folder where you started Alephgrid. The program's own folder is the
-exception:
-
-* **Scoop** keeps them. The file names the folder `alephgrid-data` in `persist`, so what is made inside
-  `scoop\apps\alephgrid\current` is really in `scoop\persist\alephgrid`
-  ([Scoop's page](https://github.com/ScoopInstaller/Scoop/wiki/Persistent-data)). An update and
-  `scoop uninstall alephgrid` leave it. `scoop uninstall --purge alephgrid` deletes it. Scoop makes this
-  folder in every install. It is empty if you always start Alephgrid somewhere else. `scoop-check` fails
-  if a workbook is lost.
-* **winget** deletes them, as said above. `winget-check` shows it and does not fail yet.
+Workbooks stay after an update and a removal. They are in the folder where you started Alephgrid, or in your
+home folder if that was the program's own folder.
 
 Stop Alephgrid before an upgrade. `scoop-check` tests an update from an invented older version with the same
-program. Nobody has tested one between two real versions, or any with winget. Do that with the next release,
-with workbooks, before you tell people to use these packages.
+program. Nobody has tested one between two real versions, or any with winget.
 
 ## Locally
 

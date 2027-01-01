@@ -17,7 +17,6 @@
         }
     },
     "bin": "alephgrid.exe",
-    "persist": "alephgrid-data",
     "checkver": {
         "github": "https://github.com/alephgrid/alephgrid"
     },

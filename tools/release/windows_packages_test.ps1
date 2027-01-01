@@ -18,6 +18,10 @@ $repo = (Get-Location).Path
 $version = (Get-Content -Raw "packaging\scoop\alephgrid.json" | ConvertFrom-Json).version
 # What a person would have: a folder of their own, where they start the program.
 $person = Join-Path $env:USERPROFILE "my-work"
+# From 0.7.1 on, the program keeps no workbooks in a folder that a package manager deletes: started there, it
+# uses this folder (docs/RELEASING.md, "winget and Scoop").
+$homeData = Join-Path $env:USERPROFILE "alephgrid-data"
+$keepsAway = [version]($version -replace "-.*") -ge [version]"0.7.1"
 
 function Check($Ok, $What) {
     if ($Ok) { Write-Host "ok  $What"; return }
@@ -56,8 +60,9 @@ function Show-Mark($Path) {
 }
 
 # The program as a person uses it: from the PATH, in their own folder, without options for the data.
-# $Work gets the address while the server runs, and throws when something is wrong.
-function Use-Program([scriptblock]$Work) {
+# $Work gets the address while the server runs, and throws when something is wrong. The program is started
+# in $Folder, and its workbooks must be in $Data.
+function Use-Program([scriptblock]$Work, $Folder = $script:person, $Data = "$Folder\alephgrid-data") {
     Update-Path
     $found = Get-Command alephgrid -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     Check $found "alephgrid is on the PATH"
@@ -69,10 +74,10 @@ function Use-Program([scriptblock]$Work) {
     Check ((Get-Programs).Count -eq 0) "no other Alephgrid runs"
     $free = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
     $free.Start(); $port = $free.LocalEndpoint.Port; $free.Stop()
-    [void](New-Item -ItemType Directory -Force $person)
+    [void](New-Item -ItemType Directory -Force $Folder)
     # As a terminal starts it: without the Windows shell, which can open a window with a question and wait.
     $how = New-Object Diagnostics.ProcessStartInfo($found.Source, "--port $port --no-browser$(if ($Work) { ' --unsafe-trust-loopback' })")
-    $how.WorkingDirectory = $person
+    $how.WorkingDirectory = $Folder
     $how.UseShellExecute = $false
     $how.CreateNoWindow = $true
     $how.RedirectStandardOutput = $true
@@ -114,9 +119,12 @@ function Use-Program([scriptblock]$Work) {
     }
     Check $served "the server starts and serves its page"
     Check $right "the server says it is $version"
-    if ($Work) { Check (-not $problem) "the work in it succeeded $problem" }
+    if ($Work) {
+        Check (-not $problem) "the work in it succeeded $problem"
+        Get-Content $outputs | Where-Object { $_ -match "alephgrid-data" } | ForEach-Object { Write-Host "    it said: $_" }
+    }
     Check ((Get-Programs).Count -eq 0) "it is stopped"
-    Check (Test-Path "$person\alephgrid-data") "its data is in the folder where it was started"
+    Check (Test-Path $Data) "its data is in $Data"
 }
 function Show-Data {
     Check (Test-Path "$person\alephgrid-data") "the person's data is still there"
@@ -142,18 +150,33 @@ $readWorkbook = {
     Write-Host "    the workbook `"my cities`" has its two rows"
 }
 
-# winget has nothing that keeps workbooks which were made inside the program's own folder. This shows
-# what happens to them, and does not judge (docs/RELEASING.md, "winget and Scoop").
-function Show-DataInProgram($Folder, $Package, [scriptblock]$Remove) {
+# A person can start the program inside its own folder, which Scoop and winget delete. This makes a workbook
+# there and looks for it after each step. A lost workbook is a failure from 0.7.1 on. 0.7.0 does lose it: then
+# this only says what it has SEEN.
+function Test-OwnFolder($Folder, $Package, $Steps) {
     Write-Host "== started inside its own folder, $Folder"
-    $mine = $script:person
-    $script:person = $Folder
-    Use-Program
-    $script:person = $mine
-    Run $Remove
-    $kept = @(Get-ChildItem $Package -Recurse -Force -Filter "alephgrid-data" -ErrorAction SilentlyContinue)
-    if ($kept.Count) { $kept | ForEach-Object { Write-Host "SEEN: the workbooks are still there: $($_.FullName)" } }
-    else { Write-Host "SEEN: winget deleted the workbooks with the program" }
+    Check (-not (Test-Path $homeData)) "there is no $homeData yet"
+    $data = if ($keepsAway) { $homeData } else { "$Folder\alephgrid-data" }
+    Use-Program $makeWorkbook $Folder $data
+    if ($keepsAway) { Run { icacls.exe $homeData } }   # who can read it
+    Find-Workbook $Package "start"
+    foreach ($step in $Steps.GetEnumerator()) {
+        Write-Host "-- $($step.Key)"
+        & $step.Value
+        Find-Workbook $Package $step.Key
+        if ($keepsAway -and (Test-Path "$Folder\alephgrid.exe")) { Use-Program $readWorkbook $Folder $data }
+    }
+    # The next test starts without it.
+    if (Test-Path $homeData) { Remove-Item $homeData -Recurse -Force }
+}
+function Find-Workbook($Package, $Step) {
+    if ($keepsAway) {
+        Check (Test-Path "$homeData\$workbook\data.duckdb") "after the $Step the workbook is in $homeData"
+        Check (-not (Get-ChildItem $Package -Recurse -Force -Filter "alephgrid-data" -ErrorAction SilentlyContinue)) "and nothing of it is in $Package"
+    } else {
+        $at = @(Get-ChildItem $Package -Recurse -Force -Filter $workbook -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+        Write-Host "SEEN: after the $Step the workbook is $(if ($at) { "in $($at -join ', ')" } else { 'gone' })"
+    }
 }
 
 # Scoop and its buckets brought up to date. Scoop goes on after some errors of git, and then calls an old
@@ -181,10 +204,6 @@ function Test-Scoop {
     Run { & "$root\shims\scoop.ps1" install "$repo\packaging\scoop\alephgrid.json" }
     Check (Test-Path "$root\apps\alephgrid\$version\alephgrid.exe") "Scoop installed $version"
     Use-Program
-    # Scoop makes the folder that the manifest names in "persist". In the normal case it stays empty.
-    $persist = "$root\persist\alephgrid\alephgrid-data"
-    Check (Test-Path $persist) "Scoop made $persist"
-    Check (-not (Get-ChildItem $persist -Recurse -Force)) "it is empty, because the program was started in another folder"
 
     Write-Host "== remove it"
     Run { & "$root\shims\scoop.ps1" uninstall alephgrid }
@@ -196,11 +215,10 @@ function Test-Scoop {
     Run { & "$root\shims\scoop.ps1" cache rm alephgrid }
     $left = Find-Leftovers
     $left | ForEach-Object { Write-Host "    left: $_" }
-    Check (-not ($left | Where-Object { $_ -notin "$root\persist\alephgrid", $persist })) "nothing else of Alephgrid is left, except the folder that Scoop keeps"
-    Check (-not (Get-ChildItem $persist -Recurse -Force -ErrorAction SilentlyContinue)) "that folder is empty"
+    Check ($left.Count -eq 0) "nothing else of Alephgrid is left"
     Show-Data
 
-    Write-Host "== a bucket, and workbooks made inside Scoop's own folder"
+    Write-Host "== a bucket"
     # An old version is invented: the same zip as 0.0.1. The bucket is a repository on this machine.
     $source = Join-Path $env:TEMP "scoop-bucket"
     [void](New-Item -ItemType Directory -Force "$source\bucket")
@@ -216,37 +234,30 @@ function Test-Scoop {
     Check ((Test-Path $listed) -and (Get-Content -Raw $listed | ConvertFrom-Json).version -eq "0.0.1") "Scoop has the bucket with 0.0.1"
     Run { & "$root\shims\scoop.ps1" install ours/alephgrid }
     Check (Test-Path "$root\apps\alephgrid\0.0.1\alephgrid.exe") "Scoop installed 0.0.1 from the bucket"
-    $elsewhere = $script:person
-    $script:person = "$root\apps\alephgrid\current"
-    Use-Program $makeWorkbook
 
-    Write-Host "== update"
-    $now | Set-Content -Encoding Ascii "$source\bucket\alephgrid.json"
-    Run { git @git commit -a -m $version }
-    Check ($code -eq 0) "the bucket has $version"
-    Update-Scoop $root
-    Check ((Get-Content -Raw $listed | ConvertFrom-Json).version -eq $version) "Scoop's copy of the bucket has $version"
-    Run { & "$root\shims\scoop.ps1" update alephgrid }
-    Check (Test-Path "$root\apps\alephgrid\$version\alephgrid.exe") "Scoop updated to $version"
-    $uses = [string](Get-Item "$root\apps\alephgrid\current").Target
-    Check ($uses.TrimEnd("\").EndsWith("\$version")) "and uses it: current is $uses"
-    Use-Program $readWorkbook
-    Write-Host "ok  the workbook is there after an update"
-
-    Write-Host "== remove it, and install it again"
-    Run { & "$root\shims\scoop.ps1" uninstall alephgrid }
-    Check (-not (Test-Path "$root\apps\alephgrid")) "the program is gone"
-    Check (Get-ChildItem $persist -Recurse -Force -File | Where-Object { $_.FullName.Contains($script:workbook) }) "the workbook is still in $persist"
-    Run { & "$root\shims\scoop.ps1" install ours/alephgrid }
-    Check (Test-Path "$root\apps\alephgrid\$version\alephgrid.exe") "Scoop installed $version again"
-    Use-Program $readWorkbook
-    Write-Host "ok  the workbook is there after a removal and a new install"
-
-    Write-Host "== remove it with --purge"
-    Run { & "$root\shims\scoop.ps1" uninstall --purge alephgrid }
-    Check (-not (Test-Path "$root\persist\alephgrid")) "--purge deletes the workbooks that Scoop kept"
-    $script:person = $elsewhere
-    Show-Data
+    $remove = {
+        Run { & "$root\shims\scoop.ps1" uninstall alephgrid }
+        Check (-not (Test-Path "$root\apps\alephgrid")) "the program is gone"
+    }
+    Test-OwnFolder "$root\apps\alephgrid\current" "$root\apps\alephgrid" ([ordered]@{
+        "update" = {
+            $now | Set-Content -Encoding Ascii "$source\bucket\alephgrid.json"
+            Run { git @git commit -a -m $version }
+            Check ($code -eq 0) "the bucket has $version"
+            Update-Scoop $root
+            Check ((Get-Content -Raw $listed | ConvertFrom-Json).version -eq $version) "Scoop's copy of the bucket has $version"
+            Run { & "$root\shims\scoop.ps1" update alephgrid }
+            Check (Test-Path "$root\apps\alephgrid\$version\alephgrid.exe") "Scoop updated to $version"
+            $uses = [string](Get-Item "$root\apps\alephgrid\current").Target
+            Check ($uses.TrimEnd("\").EndsWith("\$version")) "and uses it: current is $uses"
+        }
+        "removal" = $remove
+        "new install" = {
+            Run { & "$root\shims\scoop.ps1" install ours/alephgrid }
+            Check (Test-Path "$root\apps\alephgrid\$version\alephgrid.exe") "Scoop installed $version again"
+        }
+        "last removal" = $remove
+    })
 
     Write-Host "== a bucket can follow new releases: Scoop brings a file of an old version up to date"
     $bucket = Join-Path $env:TEMP "bucket"
@@ -257,6 +268,7 @@ function Test-Scoop {
     Run { & "$root\apps\scoop\current\bin\checkver.ps1" -App alephgrid -Dir $bucket -Update }
     $new = Get-Content -Raw "$bucket\alephgrid.json" | ConvertFrom-Json
     Check ($new.version -ne "0.0.1") "Scoop found a newer release"
+    if ($version -match "-") { Write-Host "    it is $($new.version): Scoop does not look for a release candidate like $version"; return }
     Check ($new.version -eq $version) "the newest release is $version (when this fails, run tools/release/windows_packages.sh for $($new.version))"
     $a = $old.architecture."64bit"; $b = $new.architecture."64bit"
     Check ($a.url -eq $b.url -and $a.hash -eq $b.hash -and $a.extract_dir -eq $b.extract_dir) "with the same address, checksum and folder"
@@ -448,15 +460,13 @@ switch ($With) {
         Check $winget "winget starts"
         Test-Package $winget "user"
         $options = @("--manifest", "$repo\packaging\winget\manifests\a\Alephgrid\Alephgrid\$version", "--accept-source-agreements", "--disable-interactivity")
-        Run { & $winget install @options --accept-package-agreements }
-        Check-Code "winget installed it again"
+        $install = { Run { & $winget install @options --accept-package-agreements }; Check-Code "winget installed it again" }
+        $remove = { Run { & $winget uninstall @options }; Check-Code "winget removed it again" }
+        & $install
         $package = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Alephgrid.Alephgrid__DefaultSource"
         $program = Get-ChildItem $package -Recurse -Filter "alephgrid.exe" | Select-Object -First 1
         Check $program "the program is in $package"
-        Show-DataInProgram $program.DirectoryName $package { & $winget uninstall @options }
-        Check-Code "winget removed it again"
-        # Made by this test; the next part looks for remains.
-        Remove-Item $package -Recurse -Force -ErrorAction SilentlyContinue
+        Test-OwnFolder $program.DirectoryName $package ([ordered]@{ "removal" = $remove; "new install" = $install; "last removal" = $remove })
         exit 0
     }
 }

@@ -7,9 +7,8 @@ only after the files are in Microsoft's repository
 
 `tools/release/windows_packages.sh` writes them. Change them there.
 
-**Do not send the files of 0.7.0.** The first version for Microsoft is 0.7.1. If a person starts 0.7.0 in the
-program's own folder, the workbooks are in that folder, and winget deletes them with the program. From 0.7.1
-on, the program has to prevent this.
+**Do not send the files of 0.7.0.** The first version for Microsoft is 0.7.1, because winget can delete
+workbooks of 0.7.0 ([RELEASING.md](../../docs/RELEASING.md#winget-and-scoop)).
 
 ## Send a version to Microsoft
 
