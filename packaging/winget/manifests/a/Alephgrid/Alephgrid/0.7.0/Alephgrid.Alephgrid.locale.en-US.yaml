@@ -14,7 +14,7 @@ LicenseUrl: https://github.com/alephgrid/alephgrid/blob/v0.7.0/LICENSE
 Copyright: Copyright 2026 The Alephgrid contributors
 ShortDescription: An open-source spreadsheet for big data that your AI agents can work in too
 Description: |-
-  It runs on your computer, as one program. Your data stays there.
+  It runs on your computer, as one program. Your workbooks are files there.
   Open a CSV, Parquet, Arrow, JSON or XLSX file, or connect to Postgres. Formulas can read a whole
   column by name. Any MCP client can read a workbook, fill cells, add columns and make charts.
 Moniker: alephgrid

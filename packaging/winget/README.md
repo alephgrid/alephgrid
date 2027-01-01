@@ -15,7 +15,9 @@ needs an agreement with Microsoft. It works in the browser, on any computer.
 Before you start, `tools/ci.sh windows-packages-check main` must be green, in both of its jobs.
 
 1. Look for an open request for the same package: <https://github.com/microsoft/winget-pkgs/pulls?q=Alephgrid>.
-   If there is one for this version, stop.
+   If there is one for this version, stop. Look also for the folder
+   <https://github.com/microsoft/winget-pkgs/tree/master/manifests/a/Alephgrid>. If it is there, somebody
+   already sent the package, and your request is a new version (step 7).
 2. Open <https://github.com/microsoft/winget-pkgs> and choose **Fork**, then **Create fork**. Later, open
    your fork and choose **Sync fork** instead.
 3. In your fork, open the list of branches, type `alephgrid-X.Y.Z`, and choose **Create branch**. Put the
@@ -32,6 +34,7 @@ Before you start, `tools/ci.sh windows-packages-check main` must be green, in bo
    `Alephgrid.Alephgrid.installer.yaml` and `Alephgrid.Alephgrid.locale.en-US.yaml`.
 6. Choose **Contribute**, then **Open pull request**. Check that it goes to `microsoft/winget-pkgs`,
    branch `master`, and that it changes three files and nothing else. One request holds one version.
+   Compare the line `InstallerSha256` on the page with the one in our file.
 7. Title: `New package: Alephgrid.Alephgrid version X.Y.Z`. For a later version:
    `New version: Alephgrid.Alephgrid version X.Y.Z`.
 8. Fill in the form of the request. Tick only what is true. The two lines about `winget validate` and
@@ -52,5 +55,5 @@ administrator's terminal, add `--scope machine`, also when you remove it. Only a
 line into the README, as [RELEASING.md](../../docs/RELEASING.md#winget-and-scoop) says.
 
 winget leaves Windows' mark for downloaded files on the program. Started from a terminal, it runs without
-a question. After you remove it, a folder for the version stays in `%TEMP%\WinGet`, without the zip and
+a question. We saw this only on Windows Server 2022, not on Windows 10 or 11. After you remove it, a folder for the version stays in `%TEMP%\WinGet`, without the zip and
 the program.

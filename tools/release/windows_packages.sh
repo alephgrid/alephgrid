@@ -17,7 +17,7 @@ version=${1:?$usage} sums=${2:?$usage} out=${3:-packaging}
 
 name="alephgrid-$version-x86_64-pc-windows-msvc"
 # The zip's SHA-256, listed exactly once.
-hash=$(awk -v n="$name.zip" '$2 == n || $2 == "*" n { print $1 }' "$sums")
+hash=$(awk -v n="$name.zip" 'NF == 2 && ($2 == n || $2 == "*" n) { print $1 }' "$sums")
 [[ $hash =~ ^[0-9a-f]{64}$ ]] || { echo "$sums has no single SHA-256 for $name.zip" >&2; exit 1; }
 
 repo="https://github.com/alephgrid/alephgrid"
@@ -73,7 +73,7 @@ LicenseUrl: $repo/blob/v$version/LICENSE
 Copyright: Copyright 2026 The Alephgrid contributors
 ShortDescription: $tagline
 Description: |-
-  It runs on your computer, as one program. Your data stays there.
+  It runs on your computer, as one program. Your workbooks are files there.
   Open a CSV, Parquet, Arrow, JSON or XLSX file, or connect to Postgres. Formulas can read a whole
   column by name. Any MCP client can read a workbook, fill cells, add columns and make charts.
 Moniker: alephgrid
@@ -110,7 +110,8 @@ cat > "$out/scoop/alephgrid.json" <<JSON
     "notes": [
         "Alephgrid keeps workbooks in the folder alephgrid-data, inside the folder you start it from.",
         "To find the same workbooks every time, name one folder:",
-        "  alephgrid --data-dir \"\$HOME\\\\alephgrid-data\""
+        "  alephgrid --data-dir \"\$HOME\\\\alephgrid-data\"",
+        "Do not start it inside Scoop's own folder. Scoop deletes that folder when you remove Alephgrid."
     ],
     "architecture": {
         "64bit": {

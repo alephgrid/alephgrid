@@ -120,10 +120,26 @@ function Show-Data {
     Get-ChildItem "$person\alephgrid-data" -Force | ForEach-Object { Write-Host "    $($_.FullName)" }
 }
 
+# What happens to workbooks when the program was started in its own folder? This shows it, and does not
+# judge: docs/RELEASING.md and the notes of the Scoop file say what was seen.
+function Show-DataInProgram($Folder, $Package, [scriptblock]$Remove) {
+    Write-Host "== started inside its own folder, $Folder"
+    $mine = $script:person
+    $script:person = $Folder
+    Use-Program
+    $script:person = $mine
+    Run $Remove
+    $kept = @(Get-ChildItem $Package -Recurse -Force -Filter "alephgrid-data" -ErrorAction SilentlyContinue)
+    if ($kept.Count) { $kept | ForEach-Object { Write-Host "SEEN: the workbooks are still there: $($_.FullName)" } }
+    else { Write-Host "SEEN: $With deleted the workbooks with the program" }
+}
+
 function Test-Scoop {
     Write-Host "== Scoop itself"
     $installer = Join-Path $env:TEMP "install-scoop.ps1"
-    Invoke-WebRequest -UseBasicParsing "https://get.scoop.sh" -OutFile $installer
+    # The installer of one commit, with its checksum. Scoop then fetches its own newest version.
+    Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/ScoopInstaller/Install/e983215f03f87e63e341337fe106fb5fc9c35bd1/install.ps1" -OutFile $installer
+    Check ((Get-FileHash -Algorithm SHA256 $installer).Hash -eq "4d2e09ddc6deba5268dc8125f5234c16327cc3f39b104172e91fe3838ac9c639") "Scoop's installer has the expected checksum"
     Run { & $installer -RunAsAdmin }
     Update-Path
     $root = Join-Path $env:USERPROFILE "scoop"
@@ -147,6 +163,9 @@ function Test-Scoop {
     $left | ForEach-Object { Write-Host "    left: $_" }
     Check ($left.Count -eq 0) "nothing else of Alephgrid is left"
     Show-Data
+
+    Run { & "$root\shims\scoop.ps1" install "$repo\packaging\scoop\alephgrid.json" }
+    Show-DataInProgram "$root\apps\alephgrid\current" "$root\apps\alephgrid" { & "$root\shims\scoop.ps1" uninstall alephgrid }
 
     Write-Host "== a bucket can follow new releases: Scoop brings a file of an old version up to date"
     $bucket = Join-Path $env:TEMP "bucket"
@@ -305,7 +324,7 @@ function Test-Winget {
         Write-Host "not on this machine; adding it with Microsoft's own module"
         Run {
             Install-PackageProvider -Name NuGet -Force | Out-Null
-            Install-Module -Name Microsoft.WinGet.Client -Force -Repository PSGallery
+            Install-Module -Name Microsoft.WinGet.Client -RequiredVersion 1.30.320 -Force -Repository PSGallery
             Repair-WinGetPackageManager -AllUsers -Force -Latest
             Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe
         }
@@ -323,8 +342,8 @@ function Test-Winget {
     Write-Host "== 1. a normal terminal, without administrator rights"
     Write-Host "this job itself:"
     Show-Rights
-    # The install took five seconds in pipeline 575, and the server has 45 to start.
-    if ((Invoke-Normal 180) -ne 0) {
+    # One install with its use and removal took 16 seconds in pipeline 579. This does it twice.
+    if ((Invoke-Normal 240) -ne 0) {
         Write-Host "FAILED  the normal terminal (the cause is above, in the lines with |)"
         Show-WingetLog
         exit 1
@@ -347,6 +366,16 @@ switch ($With) {
         $winget = Find-Winget
         Check $winget "winget starts"
         Test-Package $winget "user"
+        $options = @("--manifest", "$repo\packaging\winget\manifests\a\Alephgrid\Alephgrid\$version", "--accept-source-agreements", "--disable-interactivity")
+        Run { & $winget install @options --accept-package-agreements }
+        Check-Code "winget installed it again"
+        $package = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Alephgrid.Alephgrid__DefaultSource"
+        $program = Get-ChildItem $package -Recurse -Filter "alephgrid.exe" | Select-Object -First 1
+        Check $program "the program is in $package"
+        Show-DataInProgram $program.DirectoryName $package { & $winget uninstall @options }
+        Check-Code "winget removed it again"
+        # Made by this test; the next part looks for remains.
+        Remove-Item $package -Recurse -Force -ErrorAction SilentlyContinue
         exit 0
     }
 }

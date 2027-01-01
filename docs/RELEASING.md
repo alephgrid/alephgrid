@@ -455,14 +455,29 @@ After a stable release is public, on a branch from `main` (the same one as for H
 ```bash
 v=X.Y.Z
 curl -fsSL -o /tmp/SHA256SUMS "https://github.com/alephgrid/alephgrid/releases/download/v$v/SHA256SUMS"
+curl -fsSL -o /tmp/SHA256SUMS.sigstore.json "https://github.com/alephgrid/alephgrid/releases/download/v$v/SHA256SUMS.sigstore.json"
+```
+
+**Check the signature before the script runs.** A person who can edit a release can replace the zip and the
+list together. In `/tmp`, use the `cosign` command for `SHA256SUMS` and the `jq` command after it from
+[OPERATIONS.md](OPERATIONS.md#check-who-built-a-download). Go on only after `Verified OK`, and only if the
+certificate names `refs/tags/vX.Y.Z` of this version. 0.7.0 has no signature; signatures start with the
+release after it.
+
+```bash
 tools/release/windows_packages.sh "$v" /tmp/SHA256SUMS
 tools/ci.sh windows-packages-check my-branch    # after the push
 ```
+
+Never replace a file of a published release. winget and Scoop would then refuse the install, because the
+checksum is another one. Make a new version.
 
 The script refuses pre-releases, and a checksum file that does not list the zip exactly once. Edit the
 texts in the script, not in the written files. The check has two jobs, `scoop-check` and `winget-check`.
 Each must end with a line that starts with `PROVEN`. Then merge the branch. `winget-check` installs twice:
 without administrator rights, as in a normal terminal, and with them and `--scope machine`.
+Both jobs also start the program inside its own folder, and show in a line with `SEEN` what a removal does
+to workbooks there.
 
 | Package | Where it goes | Who does it |
 |---|---|---|
@@ -483,7 +498,8 @@ git -C ../scoop-bucket push
 The file also says how to find a new release and its checksum (`checkver`, `autoupdate`). So the bucket
 could follow releases by itself, with the scheduled job that Scoop offers for buckets
 ([ScoopInstaller/GithubActions](https://github.com/ScoopInstaller/GithubActions)). That job is not set up.
-Without it, copy the file after each release.
+It would trust the release page: `autoupdate` reads the checksum there and checks no signature. Without the
+job, copy the file after each release.
 
 **Lines for the README and OPERATIONS.md, for later.** Add each one only after somebody typed it on a
 Windows computer and it worked:
@@ -496,7 +512,7 @@ Put this sentence with the winget line: "Use a normal terminal, not one started 
 administrator*. If you have only an administrator's terminal, add `--scope machine`, also when you remove it."
 
 winget leaves Windows' mark for downloaded files on the program. Started from a terminal, it runs without
-a question.
+a question. We saw this only on Windows Server 2022, not on Windows 10 or 11.
 
 ```powershell
 scoop bucket add alephgrid https://github.com/alephgrid/scoop-bucket
@@ -505,8 +521,13 @@ scoop install alephgrid/alephgrid
 
 To remove it: `winget uninstall --id Alephgrid.Alephgrid -e`, or `scoop uninstall alephgrid`. Scoop keeps
 the downloaded zip until `scoop cache rm alephgrid`. winget leaves a folder for the version in
-`%TEMP%\WinGet`, without the zip and the program. Workbooks stay in the folder where they are. On
-Windows, stop Alephgrid before an upgrade.
+`%TEMP%\WinGet`, without the zip and the program.
+
+Workbooks stay in the folder where they are, unless that is the program's own folder. Scoop deletes its
+folder for Alephgrid when you remove Alephgrid. Do not start Alephgrid there.
+
+Stop Alephgrid before an upgrade. We have not tested an upgrade with winget or Scoop. Test it with the
+next release, with workbooks, before you tell people to use these packages.
 
 ## Locally
 

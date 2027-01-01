@@ -1457,11 +1457,27 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - checkout
+      # The next steps run programs of others, and nothing here needs the key again. The file with the
+      # public keys that may log in to this machine stays: CircleCI itself may need it.
+      - run:
+          name: Remove the checkout key
+          command: |
+            mkdir -p ~/.ssh
+            echo "before:"; ls -a ~/.ssh
+            echo "git uses: $(git config --get core.sshCommand || echo 'no special ssh command')"
+            rm -f ~/.ssh/id_*
+            echo "after:"; ls -a ~/.ssh
+            if grep -rl "PRIVATE KEY" ~/.ssh; then echo "FAILED  a private key is left"; exit 1; fi
+            # find also fails for a folder that it may not read; what it found still counts.
+            other=$(find ~ "$(cygpath -u "$USERPROFILE")" -maxdepth 3 -type f -path '*ssh*' -name 'id_*' ! -name '*.pub' -print 2>/dev/null) || echo "(find could not read every folder)"
+            if [ -n "$other" ]; then echo "FAILED  a key file is left: $other"; exit 1; fi
+            if ssh-add -l; then echo "FAILED  an ssh agent holds a key"; exit 1; fi
+            echo "ok  no checkout key is left"
       - run:
           name: The files match the official schemas and the released zip (installs nothing)
           command: |
             python -m venv ~/schema
-            ~/schema/Scripts/python -m pip install --quiet --only-binary :all: PyYAML==6.0.3 jsonschema==4.23.0
+            ~/schema/Scripts/python -m pip install --quiet --require-hashes --only-binary :all: -r tools/release/windows-packages-requirements.txt
             ~/schema/Scripts/python tools/release/windows_packages_schema.py
       - run:
           name: Install, use and remove it with << parameters.manager >>
