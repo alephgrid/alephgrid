@@ -156,6 +156,13 @@ function Show-DataInProgram($Folder, $Package, [scriptblock]$Remove) {
     else { Write-Host "SEEN: winget deleted the workbooks with the program" }
 }
 
+# Scoop and its buckets brought up to date. Scoop goes on after some errors of git, and then calls an old
+# version the latest one. So the errors are looked for here.
+function Update-Scoop($Root) {
+    Run { & "$Root\shims\scoop.ps1" update }
+    Check ($said -match "Scoop was updated successfully" -and $said -notmatch "fatal:|error:|Permission denied|download failed|update failed|Update aborted") "Scoop updated itself and its buckets (if not, the reason is above)"
+}
+
 function Test-Scoop {
     Write-Host "== Scoop itself"
     $installer = Join-Path $env:TEMP "install-scoop.ps1"
@@ -166,6 +173,7 @@ function Test-Scoop {
     Update-Path
     $root = Join-Path $env:USERPROFILE "scoop"
     Check (Test-Path "$root\shims\scoop.ps1") "Scoop is installed"
+    Update-Scoop $root
     $path = Stored-Path
 
     Write-Host "== install packaging\scoop\alephgrid.json"
@@ -203,6 +211,8 @@ function Test-Scoop {
     Run { git init $source; git @git add bucket; git @git commit -m "0.0.1" }
     Check ($code -eq 0) "the bucket has the invented version 0.0.1"
     Run { & "$root\shims\scoop.ps1" bucket add ours ("file:///" + $source.Replace("\", "/")) }
+    $listed = "$root\buckets\ours\bucket\alephgrid.json"
+    Check ((Test-Path $listed) -and (Get-Content -Raw $listed | ConvertFrom-Json).version -eq "0.0.1") "Scoop has the bucket with 0.0.1"
     Run { & "$root\shims\scoop.ps1" install ours/alephgrid }
     Check (Test-Path "$root\apps\alephgrid\0.0.1\alephgrid.exe") "Scoop installed 0.0.1 from the bucket"
     $elsewhere = $script:person
@@ -213,7 +223,8 @@ function Test-Scoop {
     $now | Set-Content -Encoding Ascii "$source\bucket\alephgrid.json"
     Run { git @git commit -a -m $version }
     Check ($code -eq 0) "the bucket has $version"
-    Run { & "$root\shims\scoop.ps1" update }
+    Update-Scoop $root
+    Check ((Get-Content -Raw $listed | ConvertFrom-Json).version -eq $version) "Scoop's copy of the bucket has $version"
     Run { & "$root\shims\scoop.ps1" update alephgrid }
     Check (Test-Path "$root\apps\alephgrid\$version\alephgrid.exe") "Scoop updated to $version"
     Check ((Get-Content -Raw "$root\apps\alephgrid\current\manifest.json" | ConvertFrom-Json).version -eq $version) "and uses it"
@@ -225,6 +236,7 @@ function Test-Scoop {
     Check (-not (Test-Path "$root\apps\alephgrid")) "the program is gone"
     Check (Get-ChildItem $persist -Recurse -Force -File | Where-Object { $_.FullName.Contains($script:workbook) }) "the workbook is still in $persist"
     Run { & "$root\shims\scoop.ps1" install ours/alephgrid }
+    Check (Test-Path "$root\apps\alephgrid\$version\alephgrid.exe") "Scoop installed $version again"
     Use-Program $readWorkbook
     Write-Host "ok  the workbook is there after a removal and a new install"
 
