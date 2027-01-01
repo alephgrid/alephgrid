@@ -59,6 +59,6 @@ These pages are the detailed reference and the contributor documentation.
 
 | Page | What it covers |
 |---|---|
-| [ROADMAP.md](ROADMAP.md) | What comes after 0.5.0 |
+| [ROADMAP.md](ROADMAP.md) | What is planned and not finished |
 | [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) | What must pass before a release is tagged |
 | [spec/](spec/governed-changes.md) | The specification of governed changes |

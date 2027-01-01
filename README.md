@@ -91,7 +91,7 @@ brew install alephgrid/tap/alephgrid   # Homebrew, then run: alephgrid
 It opens http://127.0.0.1:7878. Choose **Sample: US flights** for 10 million rows to try. With Docker:
 
 ```sh
-docker run -p 7878:7878 -v alephgrid-data:/data ghcr.io/alephgrid/alephgrid
+docker run -p 127.0.0.1:7878:7878 -v alephgrid-data:/data ghcr.io/alephgrid/alephgrid
 ```
 
 **Windows without npm or Python.** In PowerShell, with the version you want in place of both `X.Y.Z`
@@ -105,7 +105,7 @@ It checks the download's SHA-256 and needs no administrator rights. The Windows 
 code-signed yet, so Windows may warn about it: [what you will see, and what is different on
 Windows](docs/OPERATIONS.md#windows).
 
-**Check a download** (releases after 0.7.0-rc.1) with [cosign](https://github.com/sigstore/cosign), for
+**Check a download** (releases after 0.7.0) with [cosign](https://github.com/sigstore/cosign), for
 example `SHA256SUMS`; [more, and what it shows](docs/OPERATIONS.md#check-who-built-a-download):
 `cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity https://circleci.com/api/v2/projects/c4504935-cf49-492d-b833-4af3ee0f2dde/pipeline-definitions/266aeef3-3829-5fe0-adeb-65a667c49bf3 --certificate-oidc-issuer https://oidc.circleci.com/org/88c3dc48-7d14-428d-9f5d-0e4a1c7c2a39 SHA256SUMS`
 

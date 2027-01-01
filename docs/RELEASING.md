@@ -2,12 +2,12 @@
 
 A release is built, tested and packaged by CircleCI from a version tag, waits in CircleCI
 for a maintainer's approval, and only then becomes public. Nothing runs on a push. The last
-release is 0.6.0.
+release is 0.7.0.
 
 | Channel | What users run | Built by |
 |---|---|---|
 | GitHub Releases | download `alephgrid-VERSION-TARGET.tar.gz`, `.zip` for Windows (+ `SHA256SUMS`, SBOMs, signatures), or run `tools/install.sh` or `tools/install.ps1` | `release-linux-*`, `release-macos`, `release-windows`, `release-sbom`, `release-sign` |
-| Docker | `docker run -p 7878:7878 ghcr.io/alephgrid/alephgrid` | `release-docker` (`Dockerfile.release`, from the tested binaries) |
+| Docker | `docker run -p 127.0.0.1:7878:7878 ghcr.io/alephgrid/alephgrid` | `release-docker` (`Dockerfile.release`, from the tested binaries) |
 | npm (also pnpm, yarn, bun) | `npx alephgrid` · `npm i -g alephgrid` | `release-npm` (`tools/release/npm.mjs`) |
 | PyPI (also pipx, uv) | `uvx alephgrid` · `pipx install alephgrid` · `pip install alephgrid` | `release-pypi` (`tools/release/pypi.py`) |
 | Homebrew | `brew install alephgrid/tap/alephgrid` | by hand after the release (`tools/release/homebrew.sh`, see "Homebrew") |
@@ -19,8 +19,9 @@ the image are signed: see [Signatures](#signatures).
 
 Targets: Linux x86_64 and arm64 (built on Debian 11, so they need glibc 2.31 or newer: Debian
 11+, Ubuntu 20.04+, RHEL 9), macOS Apple silicon and Intel (macOS 11+), Windows x86_64 (tested
-on Windows Server 2022). macOS binaries are not yet signed or notarized: the first run
-needs right-click → Open (or `xattr -d com.apple.quarantine alephgrid`).
+on Windows Server 2022). macOS binaries are not yet signed or notarized. If macOS blocks the
+first run: on macOS 14 or earlier, right-click → Open; on macOS 15 or later, System Settings →
+Privacy & Security → Open Anyway. Or run `xattr -d com.apple.quarantine alephgrid`.
 The Windows program is not code-signed either; what people see is in
 [OPERATIONS.md](OPERATIONS.md#windows).
 
@@ -38,7 +39,7 @@ PyPI accepts files up to 100 MB by default; a larger wheel needs a limit increas
 
 ## Signatures
 
-Releases after 0.7.0-rc.1 are signed with [Sigstore](https://www.sigstore.dev) and its tool `cosign`.
+Releases after 0.7.0 are signed with [Sigstore](https://www.sigstore.dev) and its tool `cosign`.
 There is no key to keep. CircleCI gives the job a short-lived identity token. Sigstore gives a
 certificate for it that is valid for minutes, and cosign signs with it. The certificate names this
 project on CircleCI. Sigstore keeps each signature in a public log, with the ids of the organization
@@ -60,21 +61,24 @@ there is no draft. The job hands on only the signatures. `release-draft` compare
 and stops if a file is not the one that was signed. `release-docker` pushes the image without a tag,
 signs it, and only then sets the tags. If signing fails there, `latest` stays where it was.
 
-### Fill in who signs, once
+### Who signs
 
-The issuer and the identity stand in `tools/release/sign.sh`, `README.md` and `docs/OPERATIONS.md`. As
-long as they hold `CIRCLECI_ORGANIZATION_ID`, `CIRCLECI_PROJECT_ID` and
-`CIRCLECI_PIPELINE_DEFINITION_ID`, `release-check` stops every release.
+The issuer and the identity stand in `tools/release/sign.sh`, `README.md` and `docs/OPERATIONS.md`. They
+were filled in on 31 December 2026, as `sign-check` printed them. `release-check` stops a release when the
+three files do not agree.
 
-1. Run `tools/ci.sh sign-check my-branch`. It signs a throwaway file, and an image in a registry of its
+The values change if the project is set up again on CircleCI. Then:
+
+1. In `tools/release/sign.sh`, put a word in place of each id, so that `sign-check` reads the new ones
+   from the job. Run `tools/ci.sh sign-check my-branch`. It signs a throwaway file, and an image in a registry of its
    own, and verifies both. It publishes nothing, but the public log keeps its entries.
 2. Its step "Sign and verify a file" prints the two values, and the certificate. The certificate
    must show the same ones.
 3. Put the three ids into the three files, and run it again. The last step must say that the
    documents name the same signer.
 
-The values change if the project is set up again on CircleCI. Then do this again, and keep the old
-values in OPERATIONS.md for the older releases. Run `sign-check` also after an update of cosign.
+Keep the old values in OPERATIONS.md for the older releases. Run `sign-check` also after an update of
+cosign.
 
 ### When Sigstore is down
 
@@ -382,7 +386,7 @@ pre-release then; it may be left.
 
 The formula installs the release's own archives, so nothing is built. Its source is
 `packaging/homebrew/`, which has the layout of the tap repository `alephgrid/homebrew-tap`:
-`README.md` and `Formula/alephgrid.rb`. A maintainer updates the tap by hand.
+`README.md` and `Formula/alephgrid.rb`. The tap repository exists. A maintainer updates it by hand.
 
 After a stable release is public (step 6), on a branch from `main`:
 
@@ -418,10 +422,10 @@ is compiled. Bottles in the tap would remove that limit (open item).
 The packaging scripts run anywhere, with a binary standing in for a release build:
 
 ```bash
-tools/release/smoke.sh target/debug/alephgrid 0.6.0
-tools/release/package.sh 0.6.0 aarch64-apple-darwin target/debug/alephgrid dist
-node tools/release/npm.mjs 0.6.0 dist npm-out      # needs all five archives in dist, or name targets after npm-out
-python3 tools/release/pypi.py 0.6.0 dist wheels --target aarch64-apple-darwin   # default: all five
-tools/release/homebrew.sh 0.6.0 dist/SHA256SUMS /tmp/alephgrid.rb   # needs the four checksums
+tools/release/smoke.sh target/debug/alephgrid 0.7.0
+tools/release/package.sh 0.7.0 aarch64-apple-darwin target/debug/alephgrid dist
+node tools/release/npm.mjs 0.7.0 dist npm-out      # needs all five archives in dist, or name targets after npm-out
+python3 tools/release/pypi.py 0.7.0 dist wheels --target aarch64-apple-darwin   # default: all five
+tools/release/homebrew.sh 0.7.0 dist/SHA256SUMS /tmp/alephgrid.rb   # needs the four checksums
 python3 -m venv /tmp/ag && /tmp/ag/bin/pip install wheels/*.whl && /tmp/ag/bin/alephgrid --version
 ```
