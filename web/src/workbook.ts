@@ -5412,9 +5412,10 @@ export class WorkbookScreen {
 
   /** Cells that a paste or a fill of ours is about to change: what is typed there meanwhile goes over
    *  it. Without an area it is not known yet which cells those are. `work` sends it, and the server does not
-   *  check what those cells hold: so it says when it was made, and `ask` comes first (null: nothing was sent). */
+   *  check what those cells hold: so it says when it was made, and `ask` comes first (null: nothing was sent). Without
+   *  `ask` go a change that the person was asked about, and one that replaces nothing, as formats alone. */
   private filling = new Set<{ id: number; area?: CellArea; write: Write }>();
-  private async filled<T>(sheet: number, area: CellArea, work: (made: number) => Promise<T>, { ask, from }: { ask?: Asking; from?: CellArea } = {}): Promise<T | null> {
+  private async filled<T>(sheet: number, area: CellArea, work: (made: number) => Promise<T>, { ask, from }: { ask: Asking | undefined; from?: CellArea }): Promise<T | null> {
     const id = this.idOf(sheet), on = { id, area, write: { turn: nextTurn() } as Write }, edits = ask ? this.blind(ask.aim, area, from) : [];
     this.filling.add(on);
     let read = Promise.resolve();

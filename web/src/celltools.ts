@@ -43,7 +43,7 @@ export interface CellToolsHost {
   layout(sheet: number, r0: number, r1: number): Seen<number> | null;
   /** Send a change that goes over `area`, whatever is there. `again`: asked first when the person did not see what that is,
    *  and this sends it then. */
-  enter(sheet: number, area: CellArea, work: (made: number) => Promise<unknown>, again?: () => void): Promise<void>;
+  enter(sheet: number, area: CellArea, work: (made: number) => Promise<unknown>, again: (() => void) | undefined): Promise<void>;
   /** The Table with a column among these, or undefined. */
   over(c0: number, c1: number): TableArea | undefined;
   /** Insert rows into a table above the selected ones, as many as they are, or delete those. */
