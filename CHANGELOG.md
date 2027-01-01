@@ -92,6 +92,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     show a wrong number later, with no mark.
   - Undo of the step that added a sheet is refused when formulas over Tables on other sheets read that sheet,
     as deleting it is. The message names them.
+  - One case is still open. You delete a sheet, add another one, rename it to the old name, and undo all three
+    steps. Formulas on other sheets that read the deleted one then say the first name of the other sheet and
+    show `#REF!`. Type the right name in them again. When the sheet is added with that name, nothing is lost.
 - **Undo no longer brings back a formula that reads other cells than before** (#433). This happened when rows,
   columns or cells moved between a change and its Undo, or when a sheet was renamed or replaced: the formula
   came back with its old address and showed a wrong number with no mark. It could happen with the formulas of
