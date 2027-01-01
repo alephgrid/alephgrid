@@ -844,6 +844,25 @@ fn a_range_that_loses_its_edge_gets_shorter() {
 }
 
 #[test]
+fn a_formula_that_fills_fewer_cells_leaves_none_behind() {
+    let mut model = new_empty_model();
+    model._set("B2", "1");
+    model._set("B3", "2");
+    model._set("B4", "3");
+    model._set("D10", "=B2:B4");
+    model._set("D13", "below");
+    model.evaluate();
+    assert_eq!(model._get_text("D12"), "3");
+    model.delete_rows(0, 2, 1).unwrap();
+    model.evaluate();
+    let shown: Vec<String> = ["D9", "D10", "D11", "D12"]
+        .iter()
+        .map(|cell| model._get_text(cell))
+        .collect();
+    assert_eq!(shown, ["2", "3", "", "below"]);
+}
+
+#[test]
 fn the_rows_of_a_table_of_the_host_stay() {
     let mut model = new_empty_model();
     model._set("H20", "=SUM(B2:C3)");

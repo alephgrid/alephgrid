@@ -496,11 +496,39 @@ impl<'a> Model<'a> {
                 self.language,
             );
             if formula != formula_displaced {
+                self.clear_spill_of(sheet, row, column)?;
                 self.update_cell_with_formula(sheet, row, column, format!("={formula_displaced}"))?;
             };
         }
         Ok(())
     }
+
+    /// Empties the cells that a dynamic formula filled (Alephgrid patch): with another text it may
+    /// fill fewer. Other cells may have moved in among them by now, and those stay.
+    fn clear_spill_of(&mut self, sheet: u32, row: i32, column: i32) -> Result<(), String> {
+        let worksheet = self.workbook.worksheet_mut(sheet)?;
+        let (width, height) = match worksheet.cell(row, column).as_deref() {
+            Some(Cell::ArrayFormula {
+                r,
+                kind: ArrayKind::Dynamic,
+                ..
+            }) => *r,
+            _ => return Ok(()),
+        };
+        for r in row..row + height {
+            for c in column..column + width {
+                let filled = matches!(
+                    worksheet.cell(r, c).as_deref(),
+                    Some(Cell::SpillCell { a, .. }) if *a == (row, column)
+                );
+                if filled {
+                    worksheet.cell_clear_contents(r, c)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// This function iterates over all cells in the model and shifts their formulas according to the displacement data.
     ///
     /// # Arguments

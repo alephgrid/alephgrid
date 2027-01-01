@@ -174,6 +174,8 @@ pub struct Sheets {
     waiting_cells: std::sync::OnceLock<std::collections::HashSet<(u32, i32, i32)>>,
     /// Where the Tables are and the names pointing into them (see `reads_table_area`).
     table_areas: Vec<(String, u32, u32)>,
+    /// Whether anyone has said yet where the Tables are.
+    pub(crate) areas_known: bool,
     table_names: Vec<String>,
     /// The layouts when the change in progress began (see [`Sheets::begin`]).
     layouts_at_begin: Vec<u64>,
@@ -289,6 +291,7 @@ impl Sheets {
             data_tables: Default::default(),
             waiting_cells: Default::default(),
             table_areas: Vec::new(),
+            areas_known: false,
             table_names: Vec::new(),
             layouts_at_begin: vec![],
             ids_at_begin: vec![],

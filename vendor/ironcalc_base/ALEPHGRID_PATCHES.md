@@ -476,6 +476,8 @@ Regression: alephgrid-core `tests::steps`, with steps as 0.6.0 stored them.
 - `actions.rs`, `user_model/common.rs`: defined names follow rows and columns put in or deleted. They stayed, and
   then named other cells. The step records them as a cut does (`UpdateDefinedName`), after the rows or columns.
   A `LAMBDA` follows when all its references have `$`; one without is counted from the cell that calls it.
+- `actions.rs` (`clear_spill_of`): a formula that fills several cells and gets another text empties them first. When
+  it filled fewer afterwards, the last ones kept their old values.
 - `expressions/parser/stringify.rs` (`RowBesideTables`), `actions.rs` (`rows_displaced`): an address that lies
   wholly in `guarded_columns` keeps its rows when ordinary rows beside a Table are put in or deleted.
 - `new_empty.rs` (`reset_names`), `model.rs`: when only the cells of a name change, only the formulas that use the
