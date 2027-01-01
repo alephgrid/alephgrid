@@ -273,8 +273,7 @@ fn a_circle_through_indirect_is_marked_too() {
 /// speed of the machine does not matter. A chain beside it still gets to its end.
 #[test]
 fn a_moving_pivot_among_many_takes_few_rounds() {
-    use crate::datatables::{FOLLOW_ROUNDS, LONGEST_FOLLOW};
-    LONGEST_FOLLOW.set(std::time::Duration::from_secs(3600));
+    use crate::datatables::FOLLOW_ROUNDS;
     let mut b = book();
     let total = pivot(&mut b, 3, "=RAND()", "1");
     for i in 1..12 {

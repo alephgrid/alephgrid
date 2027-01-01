@@ -80,6 +80,7 @@ fn r3_seed_5() {
 fn r3_time() {
     for kind in ["none", "plain", "indirect", "five indirect", "slow chain"] {
         let mut b = book();
+        crate::datatables::LONGEST_FOLLOW.set(std::time::Duration::from_millis(1500));
         b.set("B1", "0");
         // `slow chain`: 100 tried values behind long ranges, so that the 1.5 s run out.
         let many: Vec<_> = (0..size()).map(|i| sheet_input(200 + i % (size() / 10), 20 + i / (size() / 10), &if kind == "slow chain" { format!("=$B$1+$A$1+{i}") } else { format!("=$T$1+{i}") })).collect();
