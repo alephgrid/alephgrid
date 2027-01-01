@@ -468,7 +468,7 @@ Regression: `formatter/test/test_time.rs`; alephgrid-core `tests::elapsedtimes` 
 
 Regression: alephgrid-core `tests::steps`, with steps as 0.6.0 stored them.
 
-## A printed formula means what was typed (#457, #451; 1 January 2027)
+## A printed formula means what was typed (#457, #451, #459; 1 January 2027)
 
 - `expressions/parser/stringify.rs`: one rule decides where brackets go (`binding`): the level of the grammar
   at which an operand is read, and the side it stands on. Upstream had a list for each operator and lost

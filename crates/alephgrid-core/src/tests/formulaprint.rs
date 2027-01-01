@@ -204,7 +204,7 @@ fn every_formula_keeps_its_value_when_sheets_and_names_change() {
         ("the sheet renamed", |t| t.wb.with_sheets(|s| s.rename(0, "Sums")).unwrap(), (0, 0, 0)),
         ("the sheet copied", |t| t.wb.with_sheets(|s| s.duplicate(0).map(|_| ())).unwrap(), (1, 0, 0)),
         ("another sheet deleted", |t| t.wb.delete_sheet(1).unwrap(), (0, 0, 0)),
-        ("a name defined", |t| t.wb.with_sheets(|s| s.define_name("Rate", None, "=Calc!$A$1")).unwrap(), (0, 0, 0)),
+        ("a name defined", |t| t.wb.with_sheets(|s| s.define_name("Levy", None, "=Calc!$A$1")).unwrap(), (0, 0, 0)),
     ]);
 }
 
@@ -451,6 +451,34 @@ fn a_cut_leaves_a_formula_alone_that_does_not_read_the_cell() {
     assert!(bad.is_empty(), "\n{}", bad.join("\n"));
 }
 
+/// The same with the brackets a cut lost (#459), for a cut on the sheet and on another one. Undo of
+/// the cut gives back every formula.
+#[test]
+fn a_cut_elsewhere_keeps_every_bracket_and_so_does_its_undo() {
+    let formulas = ["=10-(A1-B1)", "=(A1+B1)^2", "=A1-(B1+C1)", "=100-(A1+B1)", "=2^(A1+B1)", "=(A1-B1)^2"];
+    let right = ["11", "25", "-4", "95", "32", "1"];
+    let (mut bad, mut undone) = (Vec::new(), Vec::new());
+    for sheet in [0, 1] {
+        let mut t = with("");
+        t.wb.with_sheets(|s| s.create("Other").map(|_| ())).unwrap();
+        t.wb.set_sheet_cells(sheet, &[sheet_input(0, 7, "9")]).unwrap();
+        let inputs: Vec<_> = formulas.iter().enumerate().map(|(i, f)| sheet_input(i as u32, 4, f)).collect();
+        t.wb.set_sheet_cells(0, &inputs).unwrap();
+        let wrong = |t: &TempWb, when: &str| -> Vec<String> {
+            let got = |i: usize| (text(&t.wb, 0, i as u32, 4), holds(&t.wb, 0, i as u32, 4));
+            (0..formulas.len()).filter(|i| got(*i) != (formulas[*i].into(), right[*i].into())).map(|i| format!("{when}, a cut on sheet {sheet}: {} is {:?}", formulas[i], got(i))).collect()
+        };
+        assert_eq!(wrong(&t, "as typed"), Vec::<String>::new());
+        t.wb.with_sheets(|s| s.move_cells(sheet, area(0, 7, 1, 1), sheet, (4, 7)).map(|_| ())).unwrap();
+        bad.extend(wrong(&t, "after the cut"));
+        let step = last_step(&t.wb);
+        t.wb.undo_step(Some(step), false).unwrap().unwrap();
+        undone.extend(wrong(&t, "after its undo"));
+    }
+    assert!(undone.is_empty(), "\n{}", undone.join("\n"));
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
 #[test]
 fn a_cut_is_followed_by_the_formulas_that_read_the_cell() {
     let mut bad = Vec::new();
@@ -495,7 +523,7 @@ fn a_formula_that_is_cut_itself_keeps_its_text_and_value() {
 /// E1 holds `typed`. The file is then as 0.7.0 left it: the same numbers, and the text without the
 /// brackets, which are the only ones in it.
 fn left_by_070(typed: &str) -> TempWb {
-    let mut t = with(typed);
+    let t = with(typed);
     let bytes = {
         let sheets = t.wb.sheets();
         let mut book = sheets.model().unwrap().get_model().workbook.clone();

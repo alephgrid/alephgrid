@@ -30,8 +30,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - `&` and a comparison together, such as `=A1&B1=C1`, if you meant `=A1&(B1=C1)`.
   - two comparisons, such as `=A1<B1=C1`, if you meant `=A1<(B1=C1)`.
   - `&` together with `+`, `-`, `*` or `/`, such as `=A1+B1&C1`, if you meant `=A1+(B1&C1)`.
-  - in a workbook where you ever cut and pasted cells: also `-` and `^`, such as `=10-A1-B1`, if you meant
-    `=10-(A1-B1)`, and `=A1+B1^2`, if you meant `=(A1+B1)^2`.
+  - **in a workbook where cells were cut and pasted before**, on any sheet: also brackets after a minus, beside
+    `^`, and around a sum that is joined with `+` or `-`. Examples are `=10-A1-B1`, if you meant `=10-(A1-B1)`,
+    and `=A1+B1^2`, if you meant `=(A1+B1)^2`. These already show the wrong number.
 
   If brackets are missing, type the formula again. It then keeps them.
 
@@ -70,9 +71,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   brackets, a comparison in brackets beside `&` or another comparison, and `&` in brackets beside `+`, `-`, `*`
   or `/`. Now what is saved is read as the same formula. Brackets that change no number, as in `=A1+(B1+C1)`,
   stay too.
-  - **Cutting and pasting any cell lost more brackets, in every formula of the workbook**, also in those that do
-    not read the cell. `=10-(A1-B1)` became `=10-A1-B1`, and `=(A1+B1)^2` became `=A1+B1^2`. Now a cut changes
-    only the addresses of the cells that moved, and leaves all other formulas alone.
+- **Cutting and pasting a cell no longer changes formulas that do not read it** (#459). In 0.7.0 and earlier it
+  took brackets out of formulas on every sheet of the workbook. `=10-(A1-B1)` became `=10-A1-B1` and went from
+  11 to 5, and `=(A1+B1)^2` became `=A1+B1^2`. Nothing marked it. Now a cut changes only the addresses of the
+  cells that moved. Undo of such a cut, if it is still among the steps, brings the formulas back.
 - **A formula over a Table that fills several cells stays as it is when a cell is cut and pasted** (#451). It
   showed `#ERROR!`. So did formulas with a list in braces, such as `=SUM({1,2,3})`.
 - **Hiding works again for every sheet: formulas on a hidden sheet are calculated like all others** (#393).
