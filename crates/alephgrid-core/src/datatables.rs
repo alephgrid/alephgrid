@@ -27,6 +27,19 @@ const MAX_RUNS: u32 = 2_500;
 const MAX_CELLS: u32 = 10_000;
 /// How long a table may hold up the change it follows, and one that is asked for.
 const FOLLOW_TIME: Duration = Duration::from_millis(1500);
+#[cfg(test)]
+thread_local! {
+    /// Another [`FOLLOW_TIME`] on this thread, for tests that must not go by the speed of the machine.
+    pub(crate) static LONGEST_FOLLOW: std::cell::Cell<Duration> = const { std::cell::Cell::new(FOLLOW_TIME) };
+    /// How many rounds of data tables and pivots were made on this thread.
+    pub(crate) static FOLLOW_ROUNDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+fn follow_time() -> Duration {
+    #[cfg(test)]
+    return LONGEST_FOLLOW.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    FOLLOW_TIME
+}
 const ASKED_TIME: Duration = Duration::from_secs(10);
 /// Stands for the mark of a table whose results cannot be worked out for other values of its input cells
 /// ([`crate::sheets::blind`]). To every version it is out of date; this one looks at it again with every change.
@@ -658,7 +671,7 @@ impl Workbook {
 
     /// The data tables, and the pivots that go by their results: those were written before the results were.
     pub(crate) fn settle_data_tables_and_pivots(&mut self) -> Result<()> {
-        let until = Instant::now() + FOLLOW_TIME;
+        let until = Instant::now() + follow_time();
         // A data table may read a pivot in turn: after as many rounds as there are such data tables all are
         // right, unless one goes by itself. A few rounds are made without counting.
         let mut circle_seen = 0;
@@ -677,6 +690,8 @@ impl Workbook {
                     patience = if round > 2 * over + 3 { Patience::None } else { Patience::Little };
                 }
             }
+            #[cfg(test)]
+            FOLLOW_ROUNDS.with(|n| n.set(n.get() + 1));
             let before = self.sheet_epoch;
             self.settle_data_tables(until, patience)?;
             let settled = self.sheet_epoch;

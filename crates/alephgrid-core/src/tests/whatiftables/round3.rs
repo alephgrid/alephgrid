@@ -269,24 +269,24 @@ fn a_circle_through_indirect_is_marked_too() {
     assert!(look(&b, ["D4", "D5"]).iter().all(|c| !c.1), "the circle has ended");
 }
 
-/// The same among many pivots: it takes no more rounds than the data table needs, and does not run out of time.
-/// A chain beside it still gets to its end.
+/// The same among many pivots: it takes no more rounds than the data table needs. They are counted, so that the
+/// speed of the machine does not matter. A chain beside it still gets to its end.
 #[test]
-fn a_moving_pivot_among_many_does_not_use_up_the_time() {
+fn a_moving_pivot_among_many_takes_few_rounds() {
+    use crate::datatables::{FOLLOW_ROUNDS, LONGEST_FOLLOW};
+    LONGEST_FOLLOW.set(std::time::Duration::from_secs(3600));
     let mut b = book();
     let total = pivot(&mut b, 3, "=RAND()", "1");
     for i in 1..12 {
         pivot(&mut b, 3 + 6 * i, "=$A$1", "1");
     }
     one_and_two(&mut b, &format!("={total}+$A$1+$B$1"));
-    let times: Vec<u128> = (0..3)
-        .map(|i| {
-            let t = std::time::Instant::now();
-            b.set("E1", &i.to_string());
-            t.elapsed().as_millis()
-        })
-        .collect();
-    println!("MOVING table over one of 12 pivots {times:?} ms");
+    for i in 0..3 {
+        FOLLOW_ROUNDS.set(0);
+        b.set("E1", &i.to_string());
+        let rounds = FOLLOW_ROUNDS.get();
+        assert!((1..=4).contains(&rounds), "{rounds} rounds");
+    }
     assert_eq!(why(&b), "");
     assert!(!b.marked("D4") && !b.marked(&total), "{:?}", look(&b, ["D4", "D5"]));
     // Each pivot reads the one below it, so that they come to rest one round after the other.
@@ -296,4 +296,20 @@ fn a_moving_pivot_among_many_does_not_use_up_the_time() {
     b.set("A1", "100");
     assert_eq!(b.shows("K12").replace(',', ""), "111", "the end of the chain");
     assert!(!b.marked("K12") && !b.marked("D4"));
+}
+
+/// A calculated column that reads a random number changes its Table in every round. That is no circle.
+#[test]
+fn a_pivot_over_a_table_with_a_moving_column_has_no_mark() {
+    let mut b = book();
+    b.set("M1", "=RAND()");
+    b.column("big", "extra", "=[amount]+Calc!$A$1+Calc!$M$1");
+    let total = super::review4::over_big(&mut b);
+    for (c, v) in [("A1", "5"), ("E1", "1")] {
+        b.set(c, v);
+        assert!(!b.marked(&total), "after {c}={v}");
+    }
+    let n: f64 = b.shows(&total).replace(',', "").parse().unwrap();
+    assert!((6000.0..=7000.0).contains(&n), "{n}");
+    assert!(b.t.wb.sheet_pivots(b.calc).unwrap().iter().all(|p| p.problem.is_none()));
 }
