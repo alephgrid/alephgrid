@@ -1071,3 +1071,268 @@ fn issue_443_a_scenario_report_says_when_there_are_too_many_formulas() {
     // Two changing cells, then the heading of the results.
     assert_eq!([0, 1, 2, 3].map(|c| s.shown_text(report.index, 7, c).unwrap()), ["J1", "2000", "not worked out: too many formulas to follow", "2000"]);
 }
+
+// ------------------------------------------------------------------ review of #443
+// Paste at the end of crates/alephgrid-core/src/tests/whatiftables.rs (it uses `Book` and the helpers there).
+// Written by reading, never compiled. Expected at 40e4a09: all red, except `review_more_formulas_…`, which is a
+// net (its last two formulas are the AVERAGE case and should be red), and the ignored timings.
+
+/// `J1` for 100 and 900 in `A1`, found by typing them into the cell itself.
+fn truth(b: &mut Book) -> [String; 2] {
+    let out = ["100", "900"].map(|v| {
+        b.set("A1", v);
+        b.shows("J1")
+    });
+    b.set("A1", "0");
+    out
+}
+
+/// R1. A pivot over cells: its results are values in the copy, and they follow `A1` in the workbook.
+#[test]
+fn review_results_of_a_pivot_are_refused_by_every_tool() {
+    use crate::analysis::Aggregate;
+    use crate::{PivotField, PivotShow, PivotSort, PivotSource, PivotSpec, PivotValue};
+    let mut b = book();
+    b.set("A1", "5");
+    with_values(&mut b);
+    for (cell, v) in [("C10", "region"), ("D10", "amount"), ("C11", "East"), ("D11", "=$A$1*2"), ("C12", "West"), ("D12", "10")] {
+        b.set(cell, v);
+    }
+    let sheet_id = b.t.wb.sheets().sheet_id(b.calc).unwrap();
+    let spec = PivotSpec {
+        source: PivotSource::Cells { sheet_id, area: CellArea { row: 9, column: 2, rows: 3, columns: 2 } },
+        rows: vec![PivotField { column: "region".into(), items: None, sort: PivotSort::default() }],
+        columns: vec![],
+        values: vec![PivotValue { aggregate: Aggregate::Sum, column: Some("amount".into()), name: None, format: None, show: PivotShow::Plain }],
+        filters: vec![],
+        subtotals: true,
+        total_row: true,
+        total_column: true,
+        slicers: true,
+    };
+    let p = b.t.wb.create_pivot(Some(b.calc), (14, 2), spec).unwrap();
+    // The last cell is the grand total: 2 * A1 + 10.
+    let total = format!("{}{}", (b'A' + (p.area.column + p.area.columns - 1) as u8) as char, p.area.row + p.area.rows);
+    assert_eq!(b.shows(&total), "20");
+    b.set("J1", &format!("={total}"));
+    assert_eq!(truth(&mut b), ["210", "1810"], "the workbook itself follows");
+    b.set("A1", "5");
+    let sought = b.seek("J1", 210.0);
+    let solved = b.solve("J1", 210.0, vec![]);
+    let made = b.make();
+    assert!(sought.is_err(), "goal seek: {:?}", sought.map(|s| s.value));
+    assert!(solved.is_err(), "the solver gave an answer");
+    assert!(made.is_err(), "a data table: {:?}, right is 210 and 1810", b.results());
+}
+
+/// R2. AVERAGE over addresses and a cell is held as `(SUM(n,A1)/(m+COUNT(A1)))`: `A1` twice. That hides the `A1`
+/// that went into the fixed SUMIFS. Right: 1400.0999 and 600.899; the copy gives 1500.0999 and 1500.899.
+#[test]
+fn review_a_cell_that_is_held_twice_does_not_hide_one_that_is_fixed() {
+    for formula in [
+        "=AVERAGE(big!A2:A1001,$A$1)+SUMIFS(big!B2:B1001,big!A2:A1001,\">\"&$A$1)",
+        "=AVERAGE(big!A2:A1001,$A$1,SUMIFS(big!B2:B1001,big!A2:A1001,\">\"&$A$1))",
+    ] {
+        let mut b = book();
+        with_values(&mut b);
+        b.set("J1", formula);
+        let right = truth(&mut b);
+        if b.make().is_ok() {
+            assert_eq!(b.results(), plain([&right[0], &right[1]]), "{formula}");
+        }
+    }
+}
+
+/// R3. The values of a data table are formulas with its own input cell (`=A1+100`). Its results move with `A1`.
+#[test]
+fn review_a_data_table_whose_values_read_its_input() {
+    let mut b = book();
+    b.set("I2", "=$A$1+100");
+    b.set("I3", "=$A$1+900");
+    b.set("J1", "=$A$1*2");
+    b.make().unwrap();
+    assert_eq!(b.results(), plain(["200", "1800"]));
+    b.set("M1", "=J2");
+    b.set("A1", "50");
+    assert_eq!(b.shows("M1"), "300", "the workbook itself follows");
+    b.set("A1", "0");
+    // Right is 200 in A1.
+    let sought = b.seek("M1", 600.0);
+    assert!(sought.is_err() || sought.as_ref().is_ok_and(|s| s.value == 200.0), "{:?}", sought.map(|s| s.value));
+    let scenario = Scenario { name: "fifty".into(), note: String::new(), cells: vec![ScenarioCell { row: 0, column: 0, value: "50".into() }] };
+    b.t.wb.set_scenario(b.calc, None, scenario).unwrap();
+    let report = b.t.wb.report_scenarios(b.calc, &[CellSpot { row: 0, column: 12 }]).unwrap();
+    let s = b.t.wb.sheets();
+    let shown: Vec<String> = (0..12).flat_map(|r| (0..5).map(move |c| (r, c))).map(|(r, c)| s.shown_text(report.index, r, c).unwrap()).collect();
+    assert!(shown.iter().any(|t| t == "300" || t.starts_with("not worked out")), "{shown:?}");
+}
+
+/// R4. A schedule over 24 periods: the opening amount (row 5) is the closing one (row 9) of the period before. No
+/// formula over the Table reads `A1`. 0.7.0 gives the right numbers; now it is refused with "too many formulas".
+#[test]
+fn review_a_schedule_over_many_periods_goes_on_working() {
+    let mut b = book();
+    with_values(&mut b);
+    for c in b'C'..=b'Z' {
+        let (c, before) = (c as char, (c - 1) as char);
+        b.set(&format!("{c}4"), "7");
+        b.set(&format!("{c}5"), &if c == 'C' { "=$A$1".to_string() } else { format!("={before}9") });
+        b.set(&format!("{c}6"), &format!("=COUNTIFS(big[k],{c}$4)"));
+        b.set(&format!("{c}9"), &format!("={c}5+{c}6"));
+    }
+    b.set("J1", "=Z9");
+    b.make().unwrap();
+    assert_eq!(b.results(), plain(["124", "924"]));
+    assert_eq!(b.seek("J1", 124.0).unwrap().value, 100.0);
+}
+
+/// R5. Right in 0.7.0: another column of the Table reads `A1`, and the formula does not take it.
+#[test]
+fn review_a_column_that_is_not_read_is_no_obstacle() {
+    let mut wrong = Vec::new();
+    for (formula, right) in [
+        ("=VLOOKUP(5,big,2,FALSE)+$A$1", ["101", "901"]),
+        ("=INDEX(big,3,2)+$A$1", ["101", "901"]),
+        ("=SUM(big!B2:B1001)+$A$1", ["1100", "1900"]),
+        ("=XLOOKUP(5,big[k],big[amount])+$A$1", ["101", "901"]),
+    ] {
+        let mut b = book();
+        with_values(&mut b);
+        b.column("big", "priced", "=[@amount]*Calc!$A$1");
+        b.set("J1", formula);
+        match b.make() {
+            Err(e) => wrong.push(format!("{formula}: {e:#}")),
+            Ok(()) if b.results() != plain(right) => wrong.push(format!("{formula}: {:?}", b.results())),
+            Ok(()) => {}
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// R6. A formula over a Table that reads a marked result is built on a wrong number, and so is what reads it.
+#[test]
+fn review_a_table_formula_over_a_marked_result_is_marked() {
+    let mut b = book();
+    with_values(&mut b);
+    b.set("D1", "=$A$1*2+SUM(big[amount])");
+    b.set("J1", "=D1");
+    b.make().unwrap();
+    b.set("F1", "=J2*2");
+    b.set("K5", "=COUNTIFS(big[k],\">\"&$J$2)");
+    b.set("K6", "=K5+1");
+    b.set("D1", ABOVE);
+    assert!(b.marked("J2") && b.marked("F1"));
+    assert!(b.marked("K5"), "the formula over the Table");
+    assert!(b.marked("K6"), "what reads it");
+}
+
+/// R7. Above the formula limit, INDIRECT between the tried cell and the Table formula.
+#[test]
+fn review_a_computed_reference_above_the_formula_limit() {
+    let mut b = book();
+    b.set("E1", "=INDIRECT(\"A1\")");
+    b.set("D1", "=SUMIFS(big[amount],big[k],\">\"&$E$1)");
+    b.set("J1", "=D1+$A$1*0");
+    MOST_FORMULAS.set(1);
+    let sought = b.seek("J1", 500.0);
+    assert!(sought.is_err(), "{:?}", sought.map(|s| s.value));
+}
+
+/// R8. The mark goes as soon as the results that were in the way are plain values.
+#[test]
+fn review_the_mark_goes_when_the_other_data_table_is_removed() {
+    let mut b = book();
+    with_values(&mut b);
+    b.set("C8", "1");
+    b.set("C9", "2");
+    b.set("D7", "=$B$1*1");
+    let area = CellArea { row: 6, column: 2, rows: 3, columns: 2 };
+    b.t.wb.set_data_table(b.calc, DataTable::new(area, None, Some(CellSpot { row: 0, column: 1 }))).unwrap();
+    b.set("J1", "=D8*2");
+    b.make().unwrap();
+    b.set("D7", "=$A$1+$B$1");
+    assert_eq!(b.results(), marked(["2", "2"]));
+    b.t.wb.delete_data_table(b.calc, area, false).unwrap();
+    assert_eq!(b.results(), plain(["2", "2"]), "D8 is a plain 1 now");
+}
+
+/// A net: refused, or what the workbook gives with the value in the cell.
+#[test]
+fn review_more_formulas_are_right_or_refused() {
+    let mut wrong = Vec::new();
+    for formula in [
+        "=LET(a,$A$1,a*2+SUMIFS(big[amount],big[k],\">\"&a))",
+        "=LET(a,$A$1,a*2+SUMIFS(big!B2:B1001,big!A2:A1001,\">\"&a))",
+        "=SUM(MAP(big[k],LAMBDA(x,IF(x>$A$1,1,0))))",
+        "=CHOOSE(1+($A$1>500),SUM(big[amount]),COUNT(big[k]),$A$1)",
+        "=XLOOKUP($A$1+2000,big[k],big[amount],$A$1)",
+        "=XLOOKUP($A$1,big!A2:A1001,big!B2:B1001,$A$1)+$A$1",
+        "=VLOOKUP($A$1+1,big!A2:B1001,2)+$A$1",
+        "=INDEX(big!A2:A1001,$A$1+1)+$A$1",
+        "=MATCH($A$1+1,big!A2:A1001,0)+$A$1",
+        "=COUNTBLANK(big!B2:B1001)+COUNTA(big!B2:B1001,$A$1)+$A$1",
+        "=SUBTOTAL(9,big!B2:B1001)+$A$1",
+        "=ROWS(FILTER(big[k],big[k]>$A$1))",
+        "=IFERROR(big!A5/$A$1,0)+COUNTIF(big!A2:A1001,\">\"&$A$1)",
+        "=AVERAGE(big[k],$A$1)+SUMIFS(big[amount],big[k],\">\"&$A$1)",
+        "=AVERAGE(big!A2:A1001,$A$1)+COUNTIF(big!A2:A1001,\">\"&$A$1)",
+    ] {
+        let mut b = book();
+        with_values(&mut b);
+        let (row, column) = at("J1");
+        if let Err(e) = b.t.wb.set_sheet_cells(b.calc, &[sheet_input(row, column, formula)]) {
+            eprintln!("{formula}: not taken: {e:#}");
+            continue;
+        }
+        let right = truth(&mut b);
+        match b.make() {
+            Err(e) => eprintln!("{formula}: refused: {e:#}"),
+            Ok(()) if b.results() != plain([&right[0], &right[1]]) => wrong.push(format!("{formula}: {:?}, right is {right:?}", b.results())),
+            Ok(()) => eprintln!("{formula}: right"),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// T1. One edit beside 200,000 formulas and 20 data tables, each with an input cell of its own and a Table formula
+/// behind it. The three of `time_of_an_edit_with_many_formulas` all try `A1`, so they share one answer. Run by hand, here and on main.
+#[test]
+#[ignore]
+fn review_time_with_many_different_input_cells() {
+    let mut b = book();
+    let many: Vec<_> = (0..200_000u32).map(|i| sheet_input(200 + i % 20_000, 20 + i / 20_000, &format!("=$B$1+{i}"))).collect();
+    b.t.wb.set_sheet_cells(b.calc, &many).unwrap();
+    b.set("B2", "=OFFSET($B$1,0,0)");
+    for count in [1u32, 5, 10, 20] {
+        for k in b.t.wb.data_tables(b.calc).unwrap().len() as u32..count {
+            let row = 30 + 4 * k;
+            b.t.wb.set_sheet_cells(b.calc, &[sheet_input(row, 0, "1"), sheet_input(row + 2, 0, "3"), sheet_input(row + 1, 1, &format!("=$A${}*2+COUNTIFS(big[k],$B$1)", row + 1))]).unwrap();
+            b.t.wb.set_data_table(b.calc, DataTable::new(CellArea { row: row + 1, column: 0, rows: 2, columns: 2 }, None, Some(CellSpot { row, column: 0 }))).unwrap_or_else(|e| panic!("{k}: {e:#}"));
+        }
+        let times: Vec<u128> = (0..5).map(|i| {
+            let now = std::time::Instant::now();
+            b.set("A9", &i.to_string());
+            now.elapsed().as_millis()
+        }).collect();
+        eprintln!("TIME {count} data tables: {times:?} ms");
+    }
+}
+
+/// T2. Running totals: 10,000 ranges that overlap are each looked through formula by formula, now twice.
+#[test]
+#[ignore]
+fn review_time_with_running_totals() {
+    let mut b = book();
+    with_values(&mut b);
+    let rows: Vec<_> = (0..10_000u32).flat_map(|i| [sheet_input(20 + i, 1, &format!("=$A$1+{i}")), sheet_input(20 + i, 2, &format!("=SUM(B$21:B{})", 21 + i))]).collect();
+    b.t.wb.set_sheet_cells(b.calc, &rows).unwrap();
+    b.set("D1", "=SUMIFS(big[amount],big[k],\">\"&$B$1)");
+    b.set("J1", "=SUM(C21:C10020)");
+    b.make().unwrap();
+    let times: Vec<u128> = (0..5).map(|i| {
+        let now = std::time::Instant::now();
+        b.set("E9", &i.to_string());
+        now.elapsed().as_millis()
+    }).collect();
+    eprintln!("TIME running totals: {times:?} ms");
+}
