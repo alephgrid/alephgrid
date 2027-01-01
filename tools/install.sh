@@ -1,10 +1,10 @@
 #!/bin/sh
 # Install Alephgrid as a service on this machine (docs/OPERATIONS.md, "Install").
 #
-#   sh install.sh --version 0.6.0                       # download, check, install, start
-#   sh install.sh --version 0.6.0 --auth accounts --host 0.0.0.0 --public-url https://grid.example.com
-#   sh install.sh --version 0.6.0 --archive dist/alephgrid-0.6.0-aarch64-apple-darwin.tar.gz
-#   sh install.sh --version 0.6.0 --dry-run              # show what it would do, change nothing
+#   sh install.sh --version 0.7.0                       # download, check, install, start
+#   sh install.sh --version 0.7.0 --auth accounts --host 0.0.0.0 --public-url https://grid.example.com
+#   sh install.sh --version 0.7.0 --archive dist/alephgrid-0.7.0-aarch64-apple-darwin.tar.gz
+#   sh install.sh --version 0.7.0 --dry-run              # show what it would do, change nothing
 #
 # It downloads the release archive for this OS and CPU, checks its SHA-256, installs the
 # binary, and runs it as a service: a systemd unit on Linux (as the system user `alephgrid`)

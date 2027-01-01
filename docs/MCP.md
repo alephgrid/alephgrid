@@ -94,10 +94,10 @@ take some seconds (#322):
 ```
 
 Each entry is `[row, column]` in the sheet, counted from 0: `[0, 1]` is B1. Read the range again to
-get the new values, except when they come from a slow data table (see below). `waiting_cells` is the number of such cells in the whole result, and `stale` lists
-those among the rows shown. Each page of `fetch_result` lists the cells among its own rows, and says
-`"exact": false` even if it has none. Both are absent when no cell waited. The receipt, the ledger
-entry and `verify_result` give only the number: `"exact": false, "waiting_cells": 1`.
+get the new values, except when they come from a slow data table (see below). `waiting_cells` is the number of such
+cells in the whole result, and `stale` lists those among the rows shown. Each page of `fetch_result` lists the
+cells among its own rows, and says `"exact": false` even if it has none. Both are absent when no cell waited. The
+receipt, the ledger entry and `verify_result` give only the number: `"exact": false, "waiting_cells": 1`.
 
 A Table can have a formula column that reads a sheet cell. While that cell waits, the rows hold values
 worked out from its earlier result. `preview_table`, `read_range`, `run_query`, `run_saved_query` and

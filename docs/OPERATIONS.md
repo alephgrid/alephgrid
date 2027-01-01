@@ -181,9 +181,9 @@ Two ways for a server you run yourself: the install script (a service on the hos
 checks its SHA-256, installs the binary and runs it as a service:
 
 ```bash
-sh tools/install.sh --version 0.6.0                      # Linux: accounts on 127.0.0.1:7878
-sh tools/install.sh --version 0.6.0 --host 0.0.0.0 --public-url https://grid.example.com
-sh tools/install.sh --version 0.6.0 --dry-run            # print every step, change nothing
+sh tools/install.sh --version 0.7.0                      # Linux: accounts on 127.0.0.1:7878
+sh tools/install.sh --version 0.7.0 --host 0.0.0.0 --public-url https://grid.example.com
+sh tools/install.sh --version 0.7.0 --dry-run            # print every step, change nothing
 ```
 
 - **Linux** (systemd): the system user `alephgrid`, data in `/var/lib/alephgrid`, backups in
@@ -238,8 +238,8 @@ as [tools/release/package.sh](../tools/release/package.sh) writes them:
 
 ```bash
 cargo build --release -p alephgrid-server
-tools/release/package.sh 0.6.0 aarch64-apple-darwin target/release/alephgrid dist
-sh tools/install.sh --version 0.6.0 --archive dist/alephgrid-0.6.0-aarch64-apple-darwin.tar.gz
+tools/release/package.sh 0.7.0 aarch64-apple-darwin target/release/alephgrid dist
+sh tools/install.sh --version 0.7.0 --archive dist/alephgrid-0.7.0-aarch64-apple-darwin.tar.gz
 ```
 
 To remove it: Linux `sudo systemctl disable --now alephgrid` and delete the unit, the env file
@@ -313,9 +313,9 @@ match shows that you have the file that is on that page. It does not show who bu
 
 ## Docker
 
-The image (`ghcr.io/alephgrid/alephgrid`) is published with the first release; until then,
-build it from a checkout with `docker build -t ghcr.io/alephgrid/alephgrid .` (the Compose
-files below then use it). The [Dockerfile](../Dockerfile) has three stages: the web UI, the
+The image (`ghcr.io/alephgrid/alephgrid`) is published with each release. To build it from a
+checkout instead, run `docker build -t ghcr.io/alephgrid/alephgrid .` (the localhost and team
+Compose files below use that build when `ALEPHGRID_VERSION` is not set). The [Dockerfile](../Dockerfile) has three stages: the web UI, the
 server binary with the UI embedded, and a small Debian image that runs it. It runs as the user
 `alephgrid`, uid and gid 10001, never as root. Data lives in `/data` (`ALEPHGRID_DATA_DIR`);
 `/backups` is for backups (`ALEPHGRID_BACKUP_DIR=/backups` for scheduled ones, `--backup-to
