@@ -34,7 +34,7 @@ thread_local! {
     /// How many rounds of data tables and pivots were made on this thread.
     pub(crate) static FOLLOW_ROUNDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
-fn follow_time() -> Duration {
+pub(crate) fn follow_time() -> Duration {
     #[cfg(test)]
     return LONGEST_FOLLOW.with(std::cell::Cell::get);
     #[cfg(not(test))]
@@ -173,7 +173,22 @@ impl DataTable {
         let here = |a: &CellArea| Block { sheet, ..Block::of(0, a) };
         let cells = self.formulas().into_iter().map(|c| CellArea { row: c.row, column: c.column, rows: 1, columns: 1 });
         let from: Vec<Block> = cells.chain(self.values()).map(|a| here(&a)).collect();
-        judge.circle(s, &from, &here(&self.results()))
+        judge.circle(s, &from, &here(&self.results()), &self.tries(s, sheet))
+    }
+
+    /// The values it tries, each with the input cells they go into.
+    fn tries(&self, s: &Sheets, sheet: u32) -> Vec<Vec<(CellPlace, String)>> {
+        let a = &self.area;
+        let value = |row: u32, column: u32| s.held(sheet, row, column).map(|v| v.input()).unwrap_or_default();
+        let into = |spot: CellSpot, v: &String| (CellPlace { sheet, row: spot.row, column: spot.column }, v.clone());
+        let top: Vec<String> = (1..a.columns).map(|c| value(a.row, a.column + c)).collect();
+        let left: Vec<String> = (1..a.rows).map(|r| value(a.row + r, a.column)).collect();
+        match (self.row_input, self.column_input) {
+            (Some(ri), Some(ci)) => left.iter().flat_map(|l| top.iter().map(move |t| vec![into(ri, t), into(ci, l)])).collect(),
+            (None, Some(ci)) => left.iter().map(|l| vec![into(ci, l)]).collect(),
+            (Some(ri), None) => top.iter().map(|t| vec![into(ri, t)]).collect(),
+            (None, None) => Vec::new(),
+        }
     }
 
     /// Keep the results and say that they may be wrong.

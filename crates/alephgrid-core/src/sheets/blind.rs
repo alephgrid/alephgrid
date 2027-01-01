@@ -15,11 +15,13 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::time::Instant;
 
 use anyhow::Result;
 use ironcalc::base::types::Cell;
 
 use super::trace::{computes, moves, Block, DataTableCells, Formulas, Once};
+use super::whatif::{late, Trial, SPOILS};
 use super::walk::{Fixed, Ground, Marks, Parts, Place, Walk, MOST, REACHES};
 use super::{column_name, Sheets, LINK_SHEET, SPILL_PREFIX};
 use crate::formula_route::Places;
@@ -244,10 +246,11 @@ impl Judge {
         self.way_back(s, from, own, &mut Vec::new())
     }
 
-    /// Whether what stands in the cells `own` goes by itself: it is worked out from the cells `from`. Random
-    /// numbers on the way never come to rest. So where they are, and nobody can tell whether there is a circle
-    /// too, nothing speaks for one.
-    pub(crate) fn circle(&self, s: &Sheets, from: &[Block], own: &Block) -> Option<bool> {
+    /// Whether what stands in the cells `own` goes by itself: it is worked out from the cells `from`. Where a
+    /// reference on the way is worked out as the formula runs, comparing two results tells it, but not beside
+    /// random numbers, which never come to rest. There a copy of the sheets tells it. `tries` are the values that
+    /// are tried on the way, each with its cells.
+    pub(crate) fn circle(&self, s: &Sheets, from: &[Block], own: &Block, tries: &[Vec<(CellPlace, String)>]) -> Option<bool> {
         let mut met = Vec::new();
         let found = self.way_back(s, from, &[*own], &mut met);
         if found.is_some() {
@@ -259,7 +262,57 @@ impl Judge {
             let text = s.model().ok().and_then(|m| m.get_cell_content(sheet, row, column).ok()).unwrap_or_default();
             moves(&text) || slots.by.get(i).is_some_and(|slot| moves(&s.held_content(*slot)))
         });
-        random.then_some(false)
+        if random { self.spoils_itself(s, f, slots, from, own, tries).ok().flatten() } else { None }
+    }
+
+    /// Spoil the cells `own` in a copy of the sheets, and see whether the cells `from` are spoiled by it, also
+    /// through Tables, data tables and pivots. `None` when it takes too long.
+    fn spoils_itself(&self, s: &Sheets, f: &Formulas, slots: &Slots, from: &[Block], own: &Block, tries: &[Vec<(CellPlace, String)>]) -> Result<Option<bool>> {
+        let until = Instant::now() + crate::datatables::follow_time() / 2;
+        let bytes = s.for_trial("a data table")?;
+        let mut clean = Trial::open(&bytes)?;
+        if !clean.work_out() {
+            return Ok(None);
+        }
+        for spoil in SPOILS {
+            let mut trial = Trial::open(&bytes)?;
+            let (mut next, mut done) = (vec![*own], HashSet::from([*own]));
+            while !next.is_empty() {
+                let cells: Vec<CellPlace> = next.iter().flat_map(|b| trial.filled(b)).collect();
+                for c in cells {
+                    trial.put(c, spoil)?;
+                }
+                if late(until) || !trial.work_out() {
+                    return Ok(None);
+                }
+                let spoiled: Vec<Block> = trial.spoiled(&clean).iter().map(|c| one(place(c))).collect();
+                let hit = |blocks: &[Block]| blocks.iter().any(|b| spoiled.iter().any(|c| c.meets(b)));
+                if hit(from) {
+                    return Ok(Some(true));
+                }
+                // The copy holds these as fixed values.
+                let fixed = slots.fixed.iter().filter(|x| hit(&x.under) || hit(&x.reads)).map(|x| x.area);
+                let over_tables = slots.by.iter().filter(|(_, slot)| hit(&self.parts[*slot].fixed)).map(|(i, _)| one(f.reads[*i].0));
+                next = fixed.chain(over_tables).filter(|b| done.insert(*b)).collect();
+            }
+            for values in tries {
+                for (at, value) in values {
+                    trial.put(*at, value)?;
+                    clean.put(*at, value)?;
+                }
+                if late(until) || !trial.work_out() || !clean.work_out() {
+                    return Ok(None);
+                }
+                if trial.spoiled(&clean).iter().any(|c| from.iter().any(|b| b.meets(&one(place(c))))) {
+                    return Ok(Some(true));
+                }
+            }
+            clean = Trial::open(&bytes)?;
+            if !clean.work_out() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(false))
     }
 
     /// [`Self::comes_back`], with the formulas `met` on the way, by their place among all.
@@ -297,7 +350,7 @@ impl Judge {
 
     /// Whether the pivot in this area goes by its own numbers (see [`Self::circle`]).
     pub(crate) fn pivot_comes_back(&self, s: &Sheets, sheet: u32, area: &crate::CellArea) -> Option<bool> {
-        self.pivot_at(s, sheet, area).map_or(Some(false), |p| self.circle(s, &p.reads, &p.area))
+        self.pivot_at(s, sheet, area).map_or(Some(false), |p| self.circle(s, &p.reads, &p.area, &[]))
     }
 
     /// Whether any pivot that is still worked out may go by the numbers of the pivots in these areas.
@@ -317,7 +370,7 @@ impl Judge {
         let pivots: Vec<(Block, Vec<Block>)> = self.through.pivots.iter().filter(|p| !p.restless).filter_map(|p| p.fixed(s)).map(|p| (p.area, p.reads)).collect();
         let areas: Vec<Block> = pivots.iter().map(|(area, _)| *area).collect();
         let over = tables.iter().filter(|(_, reads)| self.comes_back(s, reads, &areas) != Some(false)).count();
-        (over, tables.iter().chain(&pivots).any(|(area, reads)| self.circle(s, reads, area) != Some(false)))
+        (over, tables.iter().chain(&pivots).any(|(area, reads)| self.circle(s, reads, area, &[]) != Some(false)))
     }
 
     /// Whether the workbook has no fixed value at all that could go by another cell than its own inputs.

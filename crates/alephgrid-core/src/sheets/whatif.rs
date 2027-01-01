@@ -8,11 +8,16 @@ use ironcalc::base::cell::CellValue;
 use ironcalc::base::types::CellType;
 use ironcalc::base::UserModel;
 
+use super::trace::Block;
 use super::{CellArea, SheetInput, Sheets, MAX_ROWS};
 use crate::goalseek::CellPlace;
 
 /// Workbooks with more cells are not copied to try numbers on.
 const MAX_CELLS: usize = 500_000;
+
+/// What is put into cells of a copy to see where it goes: an error goes through nearly every function, and a
+/// number through those that catch errors.
+pub(super) const SPOILS: [&str; 2] = ["#N/A", "1E+100"];
 
 /// What a cell shows, before its number format.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +52,15 @@ impl Held {
 
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self, Held::Empty)
+    }
+
+    /// An error, or a number so large that it was made from one put there ([`SPOILS`]).
+    pub(super) fn is_spoiled(&self) -> bool {
+        match self {
+            Held::Error(_) => true,
+            Held::Number(n) => !n.is_finite() || n.abs() > 1e50,
+            _ => false,
+        }
     }
 
     /// The input that gives a cell this value: text is marked as text.
@@ -224,6 +238,20 @@ impl Trial {
 
     pub(crate) fn held(&self, at: CellPlace) -> Held {
         Held::of(&self.model, at.sheet, at.row, at.column)
+    }
+
+    /// The cells in `b` that exist, counted from 0.
+    pub(super) fn filled(&self, b: &Block) -> Vec<CellPlace> {
+        let w = self.model.get_model().workbook.worksheets.get(b.sheet as usize);
+        let cells = w.into_iter().flat_map(|w| w.sheet_data.cells().map(|(row, column, _)| (row, column)));
+        cells.filter(|(r, c)| (b.r0..=b.r1).contains(r) && (b.c0..=b.c1).contains(c)).map(|(r, c)| CellPlace { sheet: b.sheet, row: r as u32 - 1, column: c as u32 - 1 }).collect()
+    }
+
+    /// The cells, counted from 0, that hold an error or an enormous number here and not in `clean`.
+    pub(super) fn spoiled(&self, clean: &Trial) -> Vec<CellPlace> {
+        let sheets = self.model.get_model().workbook.worksheets.iter().enumerate();
+        let cells = sheets.flat_map(|(i, w)| w.sheet_data.cells().map(move |(row, column, _)| CellPlace { sheet: i as u32, row: row as u32 - 1, column: column as u32 - 1 }));
+        cells.filter(|c| self.held(*c).is_spoiled() && !clean.held(*c).is_spoiled()).collect()
     }
 }
 
