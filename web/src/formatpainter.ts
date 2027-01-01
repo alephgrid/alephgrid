@@ -8,6 +8,7 @@ import { codeOfFormat, formatFromCode } from "./presentation";
 import type { CellArea, CellStyle, Column, ColumnColorRule, DisplayFormat, PastedCell, Presentation } from "./protocol";
 import type { TableArea } from "./sheetmodel";
 import type { Rpc } from "./api";
+import { nextTurn } from "./cache";
 import { conditionsFor } from "./shell/columnrules";
 import { el } from "./ui";
 
@@ -125,17 +126,18 @@ export class FormatPainter {
   private paint(): void {
     const source = this.source, at = this.host.sheet();
     if (!source || !at) return;
-    const target = this.host.grid().selection(), once = !this.stays;
+    const target = this.host.grid().selection(), once = !this.stays, made = nextTurn();
     if (once) this.stop();
     this.queue = this.queue.then(async () => {
       try {
-        const done = await this.apply(source, at.id, target);
+        const done = await this.apply(source, at.id, target, made);
         if (done && this.source === source) this.show(`Painted ${done}. Stays on until Esc`);
       } catch (e) { await this.host.failed(e); }
     });
   }
 
-  private async apply(source: Source, sheetId: number, to: Range): Promise<string | null> {
+  /** `made`: when the person painted. Nobody checks what look the cells have by then. */
+  private async apply(source: Source, sheetId: number, to: Range, made: number): Promise<string | null> {
     const sheet = this.host.indexOf(sheetId), from = this.host.indexOf(source.sheet);
     if (sheet === null || from === null) { this.host.refuse("Nothing was painted: the sheet is gone."); return null; }
     const { area } = source, one = to.r0 === to.r1 && to.c0 === to.c1;
@@ -152,7 +154,7 @@ export class FormatPainter {
       const cut = { ...area, rows: Math.min(area.rows, size.rows), columns: Math.min(area.columns, size.columns) };
       const large = this.host.tooLarge(cells, null);
       if (large) { this.host.refuse(large); return null; }
-      await this.host.inOrder(() => this.host.rpc().call("sheet_paste", { from_sheet: from, source: cut, sheet, row: size.row, column: size.column, rows: size.rows, columns: size.columns, mode: "formats", layout, ...(source.layout !== null ? { source_layout: source.layout } : {}) }));
+      await this.host.inOrder(() => this.host.rpc().request("sheet_paste", { from_sheet: from, source: cut, sheet, row: size.row, column: size.column, rows: size.rows, columns: size.columns, mode: "formats", layout, ...(source.layout !== null ? { source_layout: source.layout } : {}) }, { made }));
     } else {
       // The copied cells are repeated over the larger selection, in one change.
       const pattern = [source.columns.map((c): PastedCell => ({ value: "", ...(c.code || c.style ? { style: { ...c.style, ...(c.code ? { num_fmt: c.code } : {}) } } : {}) }))];
@@ -163,7 +165,7 @@ export class FormatPainter {
       const all = Array.from({ length: size.rows }, (_, i) => Array.from({ length: size.columns }, (_, j) => pattern[i % pattern.length][j % pattern[0].length]));
       const large = this.host.tooLarge(cells, { op: "sheet_paste_cells", ...params, cells: all });
       if (large) { this.host.refuse(large); return null; }
-      await this.host.inOrder(() => this.host.rpc().call("sheet_paste_cells", { ...params, cells: all }));
+      await this.host.inOrder(() => this.host.rpc().request("sheet_paste_cells", { ...params, cells: all }, { made }));
     }
     await this.host.painted(size);
     return address(target);

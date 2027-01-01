@@ -147,15 +147,22 @@ export type GridEdit = { r: number; c: number; value: string | null; base?: Cell
 /** A row that entries of ours add to a Table: its record, once it was added, and the row it follows. */
 export interface NewRow { record?: number; refused?: boolean; after?: NewRow }
 /** Where an edit stood when it began: rows and columns can move while the person types. `lay`: the
- *  stamp of the sheet's rows and columns, and the revision known to be in it. In a Table its column, and its record or new row;
+ *  stamp of the sheet's rows and columns, and the revision known to be in it; `own`: what this person moved
+ *  since counts too. In a Table its column, and its record or new row;
  *  `order` until its first rows are read: what is known of their order (`TableArea.order`). */
 export interface Began {
-  lay?: { layout: number; at: number };
+  lay?: { layout: number; at: number; own?: boolean };
   table?: string; column?: string; record?: number; generation?: number; order?: string; added?: NewRow;
   /** The entry of ours in an ordinary cell that was saved and not read since, when its text does not tell
    *  what the server has now. */
   over?: Write;
 }
+
+/** What an edit is checked against: what its cell had when it began, and where that stood. */
+export interface EditStart { base?: CellValue; began?: Began }
+/** The same for one that was refused and goes on: it is saved after rows that this person moved since. Every
+ *  other edit is saved before them. */
+export const goesOn = ({ lay, ...began }: Began): Began => ({ ...began, lay: lay && { ...lay, own: true } });
 
 /** What a press is for: cells, whole columns, or all of the sheet. */
 export type PressedOn = "cells" | "columns" | "all";
@@ -2424,23 +2431,27 @@ export class Grid {
     else e.stopPropagation();
   }
 
-  /** Go on with an edit that was refused: its cell, what was typed, and the caret where it went wrong. */
-  resumeEdit(cell: Cell, text: string, caret: number): boolean {
+  /** Go on with an edit that was refused: its cell, what was typed, and the caret where it went wrong. It is
+   *  still checked against what the cell had, and where it was, when the person typed it (`from`): as far as
+   *  that is known, or else as they are now. */
+  resumeEdit(cell: Cell, text: string, caret: number, from: EditStart): boolean {
     this.select(cell);
     this.startEdit(text);
     if (!this.editing) return false;
+    if (from.base !== undefined || from.began?.over) this.editingBase = from.base;
+    if (from.began) this.editingBegan = goesOn(from.began);
     this.editor.setSelectionRange(caret, caret);
     return true;
   }
 
   /** Close the editor without saving, and give back what was in it: the edit goes on elsewhere. */
-  takeDraft(): { cell: Cell; text: string; start: number; end: number } | null {
+  takeDraft(): { cell: Cell; text: string; start: number; end: number; from: EditStart } | null {
     if (!this.editing) return null;
     const { value, selectionStart, selectionEnd } = this.editor, cell = this.editing;
     this.editing = null;
     this.editorRow.hidden = true;
     this.editor.style.display = "none";
-    return { cell, text: value, start: selectionStart ?? value.length, end: selectionEnd ?? value.length };
+    return { cell, text: value, start: selectionStart ?? value.length, end: selectionEnd ?? value.length, from: { base: this.editingBase, began: this.editingBegan } };
   }
 
   /** The shown cell next to `cell`, or the cell itself at the edge of the sheet. */

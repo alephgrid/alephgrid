@@ -1,3 +1,4 @@
+import { nextTurn } from "./cache";
 import { RevisionTracker } from "./revisions";
 import type { AssistantSettings, ComputeProfile, ErrorCode, ProfileChoice, RuntimeRequest, RuntimeStatus, SheetsExported } from "./protocol";
 import type {
@@ -342,8 +343,9 @@ const OVERLOAD_RETRIES = [200, 400, 800];
  *  or a format is not, so one that comes late could replace their newer work. */
 const MUTATION_KEEP_MS = 30_000;
 /** After the workbook was closed for being idle. A full server makes room for it only once another one
- *  was not used for 30 seconds, and a start waits in line for up to 60: this covers both. Nobody goes
- *  on with the workbook meanwhile, as this page is back within seconds when somebody opens it. */
+ *  was not used for 30 seconds, and a start waits in line for up to 60: this covers both. It does less
+ *  harm than after another loss: others go on with the workbook meanwhile only when this page cannot
+ *  reach the server. */
 const IDLE_KEEP_MS = 90_000;
 /** On this computer the server comes back when its owner starts it again: wait longer for it. Hardly
  *  anybody else works in the workbook meanwhile, and it remembers a change by its id (for its last
@@ -378,6 +380,14 @@ export type CallOptions = {
   label?: string;
   /** A question that a change waits for: kept and asked again after a reconnect, as the change would be. */
   keep?: boolean;
+  /** When the person made the change, if it waited in the page since: its place among all changes of this
+   *  page (`nextTurn`). Without it that is now. */
+  made?: number;
+  /** The server compares every cell with what the person saw. So the change goes on when one that was made
+   *  before it is lost. Every other change is given up with that one (see `Rpc.behindLost`). */
+  checked?: boolean;
+  /** What the change is called when it is lost. Without it that comes from `op`. */
+  name?: string;
 };
 
 type Pending = {
@@ -386,21 +396,30 @@ type Pending = {
   mutation: boolean;
   attempt: number;
   opts: CallOptions;
+  made: number;
   resolve: (v: any) => void;
   reject: (e: Error) => void;
-  /** When it was kept for resending first, and how long it is. */
-  keptAt?: number;
+  /** When it was kept for resending first, and how long it is. Two clocks tell the time: the computer's can
+   *  be set back, and the page's own can stand still while the computer sleeps. */
+  keptAt?: { clock: number; page: number };
   keepMs?: number;
 };
 
 /** Whether it waits for the connection to come back: a change does, and what a change waits for. */
 const waits = (p: Pending): boolean => p.mutation || !!p.opts.keep;
 
+/** What a lost change is called: “77” in A1, insert rows, delete sheet. */
+const nameOf = (p: Pending): string => p.opts.name ?? String(p.frame.op).replace(/^sheet_(set|move)$/, "$1_cells")
+  .replace(/^(.+)_(create|delete|rename|reorder|hide|unhide|duplicate|color|set|add|save|refresh|resolve)$/, "$2_$1")
+  .replace(/^(sheet|table|step)_/, "").replaceAll("_", " ");
+/** The names of lost changes in one line: of many the latest ones, as each was named when it was lost. */
+const listed = (names: string[]): string => [...(names.length > 20 ? [`${names.length - 20} earlier ones`] : []), ...names.slice(-20)].join(", ");
+
 /**
  * Whether this page's changes are saved: "saved" when every change it sent was acknowledged
  * (the server acknowledges after commit, docs/PROTOCOL.md), "saving" while some are in flight,
  * "unsaved" while some wait for the connection, "failed" when one was dropped unsaved (until
- * the next change is acknowledged).
+ * one that was made after that is acknowledged).
  */
 type SaveState = "saved" | "saving" | "unsaved" | "failed";
 
@@ -445,16 +464,30 @@ export class Rpc {
   onStatus: (s: "connecting" | "open" | "closed") => void = () => {};
   /** Called when `saveState` changes. */
   onSaveState: (s: SaveState) => void = () => {};
-  private lastSave: SaveState = "saved";
-  private lostChange = false;
+  /** The state that was told last, and how many changes were lost then. */
+  private lastSave = "saved 0";
+  /** The changes that were lost: when each was made, and when it was given up (see `nextTurn`). */
+  private losses: { made: number; at: number }[] = [];
+  /** What was lost and not followed by a saved change yet, by name. */
+  private gone: string[] = [];
 
   /** See `SaveState`. */
   get saveState(): SaveState {
     const unacked = this.drafts + [...this.pending.values()].filter((p) => p.mutation).length
       + this.kept.length + this.connecting.filter((p) => p.mutation).length;
     if (unacked) return this.ws?.readyState === WebSocket.OPEN && !(this.held && this.kept.length) ? "saving" : "unsaved";
-    return this.lostChange ? "failed" : "saved";
+    return this.gone.length ? "failed" : "saved";
   }
+
+  /** What was lost, in words, until a change is saved that was made after that; empty when nothing was. */
+  get lost(): string {
+    const n = this.gone.length;
+    return n && `${n === 1 ? "A change was" : `${n} changes were`} lost while the connection was down: ${listed(this.gone)}. Check the last edits and make them again.` || "";
+  }
+
+  /** Whether a change made at `turn` waited behind one that was lost since. It was made on top of something
+   *  that is not there. */
+  behindLost(turn: number): boolean { return this.losses.some((l) => l.made < turn && turn < l.at); }
 
   private drafts = 0;
   /** A change is on its way to being sent (its formula is checked first): not saved until the
@@ -468,16 +501,27 @@ export class Rpc {
 
   private notifySave(): void {
     if (this.closed) return;
-    const s = this.saveState;
-    if (s !== this.lastSave) { this.lastSave = s; this.onSaveState(s); }
+    const s = this.saveState, now = `${s} ${this.gone.length}`;
+    if (now !== this.lastSave) { this.lastSave = now; this.onSaveState(s); }
   }
 
-  /** A change was given up without being saved (the connection did not come back in time). */
-  private lose(p: Pending, message: string): void {
-    this.lostChange = true;
-    this.refused = { count: this.refused.count + 1, why: message };
-    p.reject(new RpcError(message, "unavailable"));
+  /** Changes are given up without being saved (the connection did not come back in time), and with them the
+   *  ones behind them that the server would not check: a fill would copy a cell that did not get its value,
+   *  over what somebody else entered meanwhile. One message names all, as the page shows one at a time. */
+  private lose(over: Pending[], why?: string): void {
+    const all: Pending[] = [], at = nextTurn(), take = (p: Pending) => { all.push(p); this.losses.push({ made: p.made, at }); };
+    over.forEach(take);
+    // Each takes along what was made after it: they are in that order.
+    for (const p of this.kept) if (!all.includes(p) && this.goesToo(p)) take(p);
+    if (!all.length) return;
+    this.kept = this.kept.filter((p) => !all.includes(p));
+    this.gone.push(...all.map(nameOf));
+    const n = this.gone.length, message = why ?? `connection lost: ${n === 1 ? "the change" : `${n} changes`} could not be saved (${listed(this.gone)})`;
+    this.refused = { count: this.refused.count + all.length, why: message };
+    for (const p of all) p.reject(new RpcError(message, "unavailable"));
+    this.notifySave();
   }
+  private goesToo(p: Pending): boolean { return p.mutation && !p.opts.checked && this.behindLost(p.made); }
   /** Called after a reconnect so views can be reopened; kept changes are resent once it settles. */
   onReconnect: () => void | Promise<void> = () => {};
   /** Called when a (re)connect attempt fails before the socket opened. */
@@ -614,8 +658,9 @@ export class Rpc {
     if (opts.timeoutMs) frame.timeout_ms = opts.timeoutMs;
     if (opts.label) frame.step_label = opts.label;
     return new Promise<Results[O]>((resolve, reject) => {
-      const p: Pending = { frame, mutation, attempt: 0, opts, resolve, reject };
-      if (this.ws?.readyState === WebSocket.OPEN) this.send(p);
+      const p: Pending = { frame, mutation, attempt: 0, opts, made: opts.made ?? nextTurn(), resolve, reject };
+      if (this.goesToo(p)) this.lose([p]);
+      else if (this.ws?.readyState === WebSocket.OPEN) this.send(p);
       else if (waits(p) && this.opened && !this.closed) {
         this.keep(p);
         // Nobody tries to connect to a paused workbook, and now there is a reason to.
@@ -648,25 +693,25 @@ export class Rpc {
 
   /** Keep a change for resending once the connection is back (bounded in time and count). */
   private keep(p: Pending): void {
-    p.keptAt ??= Date.now();
+    p.keptAt ??= { clock: Date.now(), page: performance.now() };
     p.keepMs = Math.max(p.keepMs ?? 0, localSecret() ? LOCAL_KEEP_MS : this.keepMs);
+    // In the order in which they were made: an older one without an answer comes only when the connection ends.
     this.kept.push(p);
-    while (this.kept.length > MUTATION_KEEP_MAX) {
-      this.lose(this.kept.shift()!, "connection lost: too many unsaved changes");
-    }
+    this.kept.sort((a, b) => a.made - b.made);
+    // The newest one: the others would be given up with an older one.
+    if (this.kept.length > MUTATION_KEEP_MAX) this.lose([this.kept.pop()!], "connection lost: too many unsaved changes");
     this.giveUp();
   }
 
   /** Give up what was kept for too long, and look again when the time of the next one is over. The
-   *  clock decides, not the timer: that one stands still while the computer sleeps. */
+   *  clocks decide, whichever says so first, and not the timer: that one stands still while the computer
+   *  sleeps. */
   private giveUp(): void {
     clearTimeout(this.keptTimer);
-    const left = (p: Pending) => p.keptAt! + p.keepMs! - Date.now();
-    const over = this.kept.filter((p) => left(p) <= 0);
-    this.kept = this.kept.filter((p) => !over.includes(p));
-    for (const p of over) this.lose(p, "connection lost: the change could not be saved");
+    const clock = Date.now(), page = performance.now();
+    const left = (p: Pending) => Math.ceil(p.keepMs! - Math.max(clock - p.keptAt!.clock, page - p.keptAt!.page));
+    this.lose(this.kept.filter((p) => left(p) <= 0));
     if (this.kept.length) this.keptTimer = window.setTimeout(() => this.giveUp(), Math.min(...this.kept.map(left)));
-    if (over.length) this.notifySave();
   }
 
   /** The socket closed: keep unacknowledged changes, fail reads. */
@@ -722,7 +767,8 @@ export class Rpc {
     this.pending.delete(msg.id);
     if (msg.ok) {
       if (p.mutation) {
-        this.lostChange = false;
+        // One that was made before the loss says nothing about that.
+        if (p.made > (this.losses.at(-1)?.at ?? 0)) this.gone = [];
         if (typeof msg.revision === "number") {
           this.made = Math.max(this.made, msg.revision);
           this.savedAt = msg.revision;

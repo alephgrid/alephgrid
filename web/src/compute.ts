@@ -164,15 +164,12 @@ export function waitForCompute(workbook: string, host: HTMLElement, leave: () =>
   });
 }
 
-/** What the paused screen says: what was released and what is kept. `state`: everything is saved,
- *  something typed still waits in the page, or a change was given up. */
-export function pausedText(s: RuntimeStatus | null, state: "saved" | "waiting" | "lost"): string {
+/** What the paused screen says: what was released and what is kept. `unsaved`: what was lost or still
+ *  waits in the page, in words; empty when everything is saved. */
+export function pausedText(s: RuntimeStatus | null, unsaved: string): string {
   const idle = s ? minutes(s.policy.idle_timeout_ms) : "a while";
   const size = s ? ` (${bytes(s.storage_bytes)} on disk)` : "";
-  const kept = state === "lost" ? "A change was lost while the connection was down. Check the last edits and make them again."
-    : state === "waiting" ? "Something you typed is not saved yet."
-    : `Everything is saved${size}.`;
-  return `This workbook was closed to free memory: it was not used for ${idle}, or the server needed room for another workbook. ${kept} Opening it again takes a moment.`;
+  return `This workbook was closed to free memory: it was not used for ${idle}, or the server needed room for another workbook. ${unsaved || `Everything is saved${size}.`} Opening it again takes a moment.`;
 }
 
 /**
