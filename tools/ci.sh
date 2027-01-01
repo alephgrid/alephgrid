@@ -59,6 +59,24 @@ app_url() { # pipeline number
   esac
 }
 
+# CircleCI reads the configuration only after it has answered. If it refuses it, no job ever starts, and
+# nothing else says so.
+refused() { # a pipeline as JSON; prints the reason
+  [ "$(jq -r .state <<<"$1")" = errored ] || return 1
+  echo "CircleCI refused the configuration, so nothing runs:"
+  jq -r '.errors[].message' <<<"$1" | head -n 6
+}
+
+started() { # pipeline number; waits until CircleCI has read the configuration
+  local pipeline
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 2
+    pipeline=$(call GET "/project/$SLUG/pipeline/$1") || continue
+    if refused "$pipeline" >&2; then exit 1; fi
+    [ "$(jq -r .state <<<"$pipeline")" != created ] || return 0
+  done
+}
+
 # ---- scope: what the PR tier runs for a change (docs/CI.md, "Scope"; tools/test-ci-scope.sh).
 # From narrow to wide: docs, web, server, all. A change gets the widest scope of its files, and
 # whatever no rule names is `all`: a mistake here may run too much, never too little.
@@ -162,6 +180,7 @@ case "${1:-}" in
     number=$(jq -r '.number' <<<"$reply")
     echo "Started $command on $branch: pipeline $number"
     app_url "$number"
+    started "$number"
     ;;
   release)
     need
@@ -189,17 +208,18 @@ case "${1:-}" in
     number=$(jq -r '.number' <<<"$reply")
     echo "Started release $tag: pipeline $number. Approve \"approve-publish\" there once the draft release looks right."
     app_url "$number"
+    started "$number"
     ;;
   status)
     need
     if [ -n "${2:-}" ]; then
-      id=$(call GET "/project/$SLUG/pipeline/$2" | jq -r '.id'); number=$2
+      pipeline=$(call GET "/project/$SLUG/pipeline/$2")
     else
-      latest=$(call GET "/project/$SLUG/pipeline" | jq '.items[0]')
-      id=$(jq -r '.id' <<<"$latest"); number=$(jq -r '.number' <<<"$latest")
+      pipeline=$(call GET "/project/$SLUG/pipeline" | jq '.items[0]')
     fi
+    id=$(jq -r '.id' <<<"$pipeline"); number=$(jq -r '.number' <<<"$pipeline")
     echo "Pipeline $number"
-    call GET "/pipeline/$id/workflow" | jq -r '.items[] | "  \(.name): \(.status)"'
+    refused "$pipeline" || call GET "/pipeline/$id/workflow" | jq -r '.items[] | "  \(.name): \(.status)"'
     app_url "$number"
     ;;
   *)

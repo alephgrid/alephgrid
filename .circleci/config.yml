@@ -1478,11 +1478,12 @@ jobs:
             rewrites='^url\..*\.(push)?insteadof$'
             for scope in global system local; do
               keys=$(git config --$scope --name-only --get-regexp "$rewrites" | sort -u) || keys=""
-              while IFS= read -r key; do
+              # No here-string: CircleCI reads its signs as a parameter and refuses the whole file.
+              printf '%s\n' "$keys" | while IFS= read -r key; do
                 [ -n "$key" ] || continue
-                echo "git ($scope) had: $(sed -E 's#//[^/@]*@#//(hidden)@#' <<<"$key")"
+                echo "git ($scope) had: $(printf '%s\n' "$key" | sed -E 's#//[^/@]*@#//(hidden)@#')"
                 git config --$scope --unset-all "$key"
-              done <<<"$keys"
+              done
             done
             if git config --name-only --get-regexp "$rewrites" >/dev/null; then echo "FAILED  git still rewrites an address"; exit 1; fi
             GIT_TERMINAL_PROMPT=0 git ls-remote https://github.com/ScoopInstaller/Scoop HEAD
