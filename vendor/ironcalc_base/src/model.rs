@@ -2243,7 +2243,7 @@ impl<'a> Model<'a> {
                 row: source.row,
                 column: source.column,
             };
-            let formula_str = move_formula(
+            let moved = move_formula(
                 &self.parser.parse(formula, &cell_reference),
                 &MoveContext {
                     source_sheet_name: &source_sheet_name,
@@ -2258,7 +2258,12 @@ impl<'a> Model<'a> {
                 self.locale,
                 self.language,
             );
-            Ok(format!("={formula_str}"))
+            Ok(match moved {
+                Some(formula) => format!("={formula}"),
+                // Alephgrid patch: no reference changes, so the text stays as it is
+                None if value.starts_with('=') => value.to_string(),
+                None => format!("={value}"),
+            })
         } else {
             Ok(value.to_string())
         }
