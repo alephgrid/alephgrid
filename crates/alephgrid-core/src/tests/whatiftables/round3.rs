@@ -318,7 +318,7 @@ fn a_pivot_over_a_table_with_a_moving_column_has_no_mark() {
 /// there with no mark, and a pivot grew with every edit. Both keep their numbers now, and are marked.
 #[test]
 fn a_hidden_circle_with_random_numbers_is_marked_and_does_not_grow() {
-    for f in ["=INDIRECT(\"D5\")+1+$B$1+RAND()", "=OFFSET($D$3,2,0)+1+$B$1+RAND()", "=INDIRECT(\"K6\")+1+$B$1+RAND()", "=$D$5+1+$B$1+RAND()"] {
+    for f in ["=INDIRECT(\"D5\")+1+$B$1+RAND()", "=OFFSET($D$3,2,0)+1+$B$1+RAND()", "=INDIRECT(\"K6\")+1+$B$1+RAND()", "=$D$5+1+$B$1+RAND()", "=IFERROR(INDIRECT(\"D5\"),0)+1+$B$1+RAND()", "=OFFSET($D$3,$B$1,0)+1+$B$1+RAND()"] {
         let mut b = book();
         one_and_two(&mut b, "=$B$1");
         pivot(&mut b, 3, "=D4", "=D5");
