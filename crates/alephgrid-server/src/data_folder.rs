@@ -1,32 +1,88 @@
-//! Where workbooks are kept when nobody names a folder.
+//! Where workbooks are kept when nobody names a folder: in `alephgrid-data`, in the folder Alephgrid
+//! is started in.
+//!
+//! A double-click on the program starts it in the program's own folder. A package manager deletes that
+//! folder, with everything in it, when it removes the program and after some updates. So there, new
+//! workbooks go to the person's home folder instead. An `alephgrid-data` that is there already stays in
+//! use, with a warning, so that nobody loses sight of their workbooks. One that is a link to another place
+//! was made to keep them, and is used as it is. Nothing is moved or copied here.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+const NAME: &str = "alephgrid-data";
 /// The folder in the usual case. `--help` shows it.
 const HERE: &str = "./alephgrid-data";
 
-/// Where the workbooks are when no flag and no environment variable says so.
+/// The folders that package managers keep programs in, in small letters, and whose they are.
+const OWNERS: [(&str, &str); 6] = [
+    ("/scoop/apps/", "Scoop"),
+    ("/winget/packages/", "winget"),
+    ("/winget/links/", "winget"),
+    ("/cellar/", "Homebrew"),
+    ("/node_modules/", "npm"),
+    ("/site-packages/", "your Python package manager"),
+];
+
+/// Where the workbooks are when no flag and no environment variable says so. Every command that looks for
+/// them asks here, so that all of them find the same folder.
 pub fn default() -> PathBuf {
     choose(Path::new("."), std::env::home_dir())
 }
 
-fn choose(_here: &Path, _home: Option<PathBuf>) -> PathBuf {
+fn choose(here: &Path, home: Option<PathBuf>) -> PathBuf {
+    if owner(here).is_some() && nothing_at(&here.join(NAME)) {
+        if let Some(home) = safe(home) {
+            return home.join(NAME);
+        }
+    }
     PathBuf::from(HERE)
 }
 
-/// What the person is told about the folder in use, under the line that names it. `named`: they named
-/// it themselves.
+/// What the person is told about the folder in use, under the line that names it. `named`: they named it
+/// themselves. Ask when the folder is there, so that its links can be followed.
 pub fn note(dir: &Path, named: bool) -> Option<String> {
     tell(Path::new("."), dir, named, std::env::home_dir())
 }
 
-fn tell(here: &Path, dir: &Path, _named: bool, _home: Option<PathBuf>) -> Option<String> {
-    owner(&here.join(dir)).map(str::to_string)
+fn tell(here: &Path, dir: &Path, named: bool, home: Option<PathBuf>) -> Option<String> {
+    let used = here.join(dir);
+    if let Some(owner) = owner(&used) {
+        let used = std::path::absolute(&used).unwrap_or(used);
+        let link = if used.is_symlink() { "the folder behind the link " } else { "" };
+        // In the home folder the next start finds it without a flag. But two such folders must not become
+        // one, and moving a link moves no workbooks.
+        let what_to_do = match safe(home).filter(|home| !named && link.is_empty() && nothing_at(&home.join(NAME))) {
+            Some(home) => format!("Stop Alephgrid and move {} to your home folder, {}.", used.display(), home.display()),
+            None => format!("Stop Alephgrid, move {link}{} to another folder, and name its new place with --data-dir.", used.display()),
+        };
+        return Some(format!("Your workbooks are in a folder that {owner} can delete when it updates or removes Alephgrid. {what_to_do}"));
+    }
+    if named || dir == Path::new(HERE) {
+        return None;
+    }
+    let owner = owner(here)?;
+    Some(format!("The folder you started Alephgrid in belongs to {owner}, which can delete it with the program. So your workbooks are kept in {}.", dir.display()))
 }
 
-/// The package manager that owns `place`.
-fn owner(_place: &Path) -> Option<&'static str> {
-    None
+/// The package manager whose folder holds `place`, with links followed. In the folder of one there can be
+/// the folder of another: the nearest one put the program there.
+fn owner(place: &Path) -> Option<&'static str> {
+    // What is not there, and some drives, have no real path to give: then what is written counts.
+    let real = place.canonicalize().or_else(|_| std::path::absolute(place)).ok()?;
+    let names: Vec<String> = real.iter().map(|name| name.to_string_lossy().to_lowercase()).collect();
+    let path = format!("/{}/", names.join("/"));
+    OWNERS.iter().filter_map(|(folder, owner)| Some((path.rfind(folder)?, *owner))).max().map(|(_, owner)| owner)
+}
+
+/// The home folder, if there is one and no package manager deletes it.
+fn safe(home: Option<PathBuf>) -> Option<PathBuf> {
+    home.filter(|home| home.is_dir() && owner(home).is_none())
+}
+
+/// Nothing has this name, not even a link whose target is gone: the drive behind it can come back.
+fn nothing_at(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
 #[cfg(test)]

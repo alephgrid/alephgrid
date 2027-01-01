@@ -5,8 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser};
 
+use alephgrid_server::data_folder;
 use alephgrid_server::http;
 use alephgrid_server::auth::oidc::OidcConfig;
 use alephgrid_server::auth::{AuthConfig, AuthMode};
@@ -19,7 +21,7 @@ struct Cli {
     files: Vec<PathBuf>,
 
     /// Where workbooks are stored.
-    #[arg(long, env = "ALEPHGRID_DATA_DIR", default_value = "./alephgrid-data")]
+    #[arg(long, env = "ALEPHGRID_DATA_DIR", default_value_os_t = data_folder::default())]
     data_dir: PathBuf,
 
     /// Interface to bind. Use 0.0.0.0 to serve your team (with --auth accounts).
@@ -674,7 +676,7 @@ async fn main() -> Result<()> {
         Some("reader") => return alephgrid_server::governance::lake::reader_main(),
         Some("arrow-reader") => return alephgrid_server::governance::adbc::reader_main(),
         Some("extensions") => {
-            let dir = std::env::args().skip(2).collect::<Vec<_>>().windows(2).find(|w| w[0] == "--dir").map(|w| PathBuf::from(&w[1])).unwrap_or_else(|| PathBuf::from("./alephgrid-data/extensions"));
+            let dir = std::env::args().skip(2).collect::<Vec<_>>().windows(2).find(|w| w[0] == "--dir").map(|w| PathBuf::from(&w[1])).unwrap_or_else(|| data_folder::default().join("extensions"));
             return alephgrid_server::governance::lake::install_extensions(&dir);
         }
         Some("receipts") => {
@@ -714,7 +716,9 @@ async fn main() -> Result<()> {
         }
         _ => {}
     }
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let folder_named = matches.value_source("data_dir") != Some(ValueSource::DefaultValue);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     alephgrid_server::diagnostics::init_logging(cli.log_format == LogFormat::Json, person_here(&cli));
     let master_key = master_key_source(&cli)?;
 
@@ -817,7 +821,8 @@ async fn main() -> Result<()> {
     let bound_port = listener.local_addr()?.port();
     let shown_host = if cli.host == "0.0.0.0" { "localhost" } else { cli.host.as_str() };
     let base = public_url.clone().unwrap_or_else(|| format!("http://{shown_host}:{bound_port}"));
-    println!("\n  Alephgrid is running → {base}/{open_path}\n  Data: {}\n", cli.data_dir.display());
+    let note = data_folder::note(&cli.data_dir, folder_named).map(|n| format!("  {n}\n")).unwrap_or_default();
+    println!("\n  Alephgrid is running → {base}/{open_path}\n  Data: {}\n{note}", cli.data_dir.display());
     if let Some(local) = &state.auth.local {
         local.record_address(&base)?;
         let page = local.launch_file(&base, &open_path)?;
@@ -1377,7 +1382,7 @@ fn keys_command() -> anyhow::Result<()> {
         #[command(subcommand)]
         command: KeysCommand,
         /// The server's data directory.
-        #[arg(long, env = "ALEPHGRID_DATA_DIR", default_value = "./alephgrid-data", global = true)]
+        #[arg(long, env = "ALEPHGRID_DATA_DIR", default_value_os_t = data_folder::default(), global = true)]
         data_dir: PathBuf,
         /// The master key file, when it is not `.control/keys/master.key`.
         #[arg(long, env = "ALEPHGRID_MASTER_KEY_FILE", global = true)]
@@ -1462,7 +1467,7 @@ fn open_command() -> anyhow::Result<()> {
     #[command(name = "alephgrid open", about = "Open Alephgrid in your browser, able to make changes (--auth local).")]
     struct OpenCli {
         /// The server's data directory.
-        #[arg(long, env = "ALEPHGRID_DATA_DIR", default_value = "./alephgrid-data")]
+        #[arg(long, env = "ALEPHGRID_DATA_DIR", default_value_os_t = data_folder::default())]
         data_dir: PathBuf,
         /// Print the launch page's path instead of opening it.
         #[arg(long)]
