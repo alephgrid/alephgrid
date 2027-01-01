@@ -509,19 +509,19 @@ async fn workbooks_in_scoops_folder_are_used_with_a_warning_until_somebody_moves
     let mut named = c.server(&c.root);
     named.arg("--data-dir").arg(&there);
     let p = start(named).await;
-    let wb = create(&p, "mine").await;
+    let mine = [create(&p, "mine").await];
     let what_to_do = format!("Stop Alephgrid, move {} to another folder, and name its new place with --data-dir.", there.display());
     assert_eq!(said(p).await, (there.display().to_string(), format!("{danger} {what_to_do}")));
 
     let p = start(c.server(&c.scoop)).await;
-    assert_eq!(workbooks(&p).await, [wb.clone()]);
+    assert_eq!(workbooks(&p).await, mine);
     let what_to_do = format!("Stop Alephgrid and move {} to your home folder, {}.", there.display(), c.home.display());
     assert_eq!(said(p).await, ("./alephgrid-data".to_string(), format!("{danger} {what_to_do}")));
     assert!(there.is_dir() && !home.exists(), "the program moves nothing itself");
 
     std::fs::rename(&there, &home).unwrap();
     let p = start(c.server(&c.scoop)).await;
-    assert_eq!(workbooks(&p).await, [wb]);
+    assert_eq!(workbooks(&p).await, mine);
     assert_eq!(said(p).await.0, home.display().to_string());
 }
 
