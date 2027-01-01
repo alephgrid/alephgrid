@@ -277,6 +277,40 @@ test.describe("a change that meets the closing", () => {
     await asBefore(page, server, wb);
   });
 
+  test("is saved too when it was typed long before and left open", async ({ page }) => {
+    await page.clock.install();
+    const { wb, line } = await open(page, server, "Left open"), cell = page.getByRole("combobox", { name: "Edit cell" });
+    await goTo(page, 0);
+    await page.keyboard.type("41");
+    await expect(cell).toHaveValue("41");
+    // Who typed just now goes on typing. After two minutes nobody does, and the page ends the entry.
+    await page.clock.fastForward(2 * 60_000);
+    line.tell();
+    line.cut();
+    await savedOnce(page, server, wb, line);
+    await expect(cell).toBeHidden();
+    await asBefore(page, server, wb);
+  });
+
+  test("is called not saved when it cannot be sent: a formula that was refused and is still open", async ({ page }) => {
+    await page.clock.install();
+    const { wb, line } = await open(page, server, "Refused before"), cell = page.getByRole("combobox", { name: "Edit cell" });
+    await enter(page, 0, "=40+");
+    await expect(page.locator(".formula-problem")).toBeVisible();
+    await page.clock.fastForward(2 * 60_000);
+    line.tell();
+    line.cut();
+    await expect(panel(page)).toContainText("This workbook is paused");
+    await expect(panel(page)).toContainText("not saved yet");
+    expect(line.tries).toBe(1);
+    // It is still there, and the person corrects it.
+    await expect(cell).toHaveValue("=40+");
+    await cell.fill("=40+1");
+    await cell.press("Enter");
+    await savedOnce(page, server, wb, line);
+    await asBefore(page, server, wb);
+  });
+
   test("is saved too when it is a formula that was still being checked", async ({ page }) => {
     const { wb, line } = await open(page, server, "Formula");
     // Before the page sends a formula it asks whether it can be read. This time the question meets the closing.
@@ -344,6 +378,27 @@ test.describe("a change that meets the closing", () => {
     await expect(status(page)).toHaveText("Saved");
     expect(line.sent).toHaveLength(2);
     expect(await stored(server, wb)).toEqual([null, "5"]);
+  });
+
+  test("is still said to be lost when the workbook is closed again after it was given up", async ({ page }) => {
+    await page.clock.install();
+    const { line } = await open(page, server, "Given up, then paused");
+    await enterLate(page, line);
+    await stopClock(page);
+    line.down = true;
+    refusedThenTold(line);
+    await expect(status(page)).toHaveText(/^Not saved yet/);
+    await page.clock.runFor(31_000);
+    await expect(status(page)).toHaveText("Not saved");
+    line.down = false;
+    await page.clock.resume();
+    await goOn(page);
+    line.tell();
+    line.cut();
+    await expect(panel(page)).toContainText("This workbook is paused");
+    await expect(panel(page)).toContainText("A change was lost");
+    await expect(status(page)).toHaveText("Not saved");
+    await honest(page);
   });
 
   test("is a reason to come back, and nothing else is: a page with nothing to save waits for the person", async ({ page }) => {
