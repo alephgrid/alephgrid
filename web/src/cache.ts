@@ -17,6 +17,8 @@ export const MAX_SHEET_ROWS = 1_048_576;
 /** What the cache needs from the connection (an `Rpc`, or a fake in tests). */
 export interface FetchRpc {
   call(op: "fetch", params: Params<"fetch">): Promise<RowBlock>;
+  /** The latest change of the workbook that was announced. */
+  revisions?: { readonly last: number };
 }
 
 /** One change of ours to a cell, from when it was made. A later one over it is checked against what it
@@ -45,17 +47,28 @@ class OwnWrites<V> {
   /** `sent`: what is on its way, oldest first. `truth`: what the server has as far as this client
    *  knows, which is not `value` while that is on its way; undefined when it cannot be told. */
   private map = new Map<string, { value: V; until: number; sent: V[]; truth: V | undefined; saved: boolean; last?: Write }>();
+  /** A picture has the same map: it is copied before it changes. What it holds is replaced, never changed. */
+  private lent = false;
+  /** These writes as they are now (see `BlockCache.picture`). */
+  picture(): OwnWrites<V> {
+    this.lent = true;
+    return Object.assign(new OwnWrites<V>(), this);
+  }
+  private get mine() {
+    if (this.lent) { this.map = new Map(this.map); this.lent = false; }
+    return this.map;
+  }
   /** `base`: what the server had when the cell is written for the first time. */
   write(key: string, value: V, base?: V, last?: Write): void {
     // An earlier write of the cell may still be on its way: its answer is not this one's.
     const e = this.map.get(key), waits = !!e?.sent.length;
-    this.map.set(key, { value, until: Infinity, sent: [...(e?.sent ?? []), value], truth: waits ? e!.truth : base, saved: waits && e!.saved, last });
+    this.mine.set(key, { value, until: Infinity, sent: [...(e?.sent ?? []), value], truth: waits ? e!.truth : base, saved: waits && e!.saved, last });
   }
   /** Cells of ours have another place now. */
   move(keys: [string, string][]): void {
     const held = keys.map(([from, to]) => [to, this.map.get(from)] as const);
-    for (const [from] of keys) this.map.delete(from);
-    for (const [to, e] of held) if (e) this.map.set(to, e);
+    for (const [from] of keys) this.mine.delete(from);
+    for (const [to, e] of held) if (e) this.mine.set(to, e);
   }
   waits(key: string): boolean { return !!this.map.get(key)?.sent.length; }
   /** The latest write of the cell, while it is on its way. */
@@ -74,25 +87,24 @@ class OwnWrites<V> {
     for (const k of keys) {
       const e = this.map.get(k);
       if (!e?.sent.length) continue;
-      const value = e.sent.shift()!;
-      if (ok) { e.truth = value; e.saved = true; }
-      if (e.sent.length) continue;
-      if (!e.saved) { this.map.delete(k); continue; }
-      e.value = e.truth!;
-      e.until = generation;
+      const [value, ...sent] = e.sent, saved = ok || e.saved, truth = ok ? value : e.truth;
+      if (sent.length) this.mine.set(k, { ...e, sent, saved, truth });
+      else if (saved) this.mine.set(k, { ...e, sent, saved, truth, value: truth!, until: generation });
+      else this.mine.delete(k);
     }
   }
   /** Keep only what is still on its way. */
-  forget(): void { for (const [k, e] of this.map) if (!e.sent.length) this.map.delete(k); }
+  forget(): void { for (const [k, e] of this.map) if (!e.sent.length) this.mine.delete(k); }
   clear(): void {
-    this.map.clear();
+    this.map = new Map();
+    this.lent = false;
   }
   /** The value written, unless the block (loaded at `loadedAt`) already has it. */
   get(key: string, loadedAt: number | undefined): V | undefined {
     const e = this.map.get(key);
     if (!e) return undefined;
     if (loadedAt !== undefined && loadedAt >= e.until) {
-      this.map.delete(key);
+      this.mine.delete(key);
       return undefined;
     }
     return e.value;
@@ -125,13 +137,16 @@ const inside = (rects: Rect[], k: number): boolean => {
   return rects.some((v) => rb >= v.r0 && rb <= v.r1 && cb >= v.c0 && cb <= v.c1);
 };
 
-interface CachedBlock {
-  /** The cache generation its load started at. */
+/** How things stood when the load of a block started. */
+interface Start {
+  /** The cache generation. */
   loadedAt: number;
-  bytes: number;
   /** When the grid last wanted it (for least-recently-used eviction). */
   used: number;
+  /** The latest change of the workbook that was announced: it is in the block, and so is all before it. */
+  rev: number;
 }
+interface CachedBlock extends Start { bytes: number }
 
 /**
  * Blocks of ROW_BLOCK rows by COL_BLOCK columns. Fetches only what the grid shows, plus one
@@ -142,6 +157,10 @@ interface CachedBlock {
 abstract class BlockCache<B extends CachedBlock> {
   protected blocks = new Map<number, B>();
   protected stale = new Map<number, B>();
+  /** A picture has the same maps: they are copied before they change. */
+  private lent = false;
+  /** The latest change by somebody else for which its cells are read again. */
+  theirs = 0;
   private queue: number[] = [];
   private inFlight = new Set<number>();
   protected generation = 0;
@@ -149,7 +168,7 @@ abstract class BlockCache<B extends CachedBlock> {
   protected total = 0;
   /** Blocks wanted (visible plus margin), and those actually visible. */
   private wanted: Rect[] = [];
-  private visible: Rect[] = [];
+  protected visible: Rect[] = [];
   /** The first scrolled row of the last frame, and the way it moved (0 after a jump). */
   private lastRow = 0;
   private direction = 0;
@@ -164,7 +183,29 @@ abstract class BlockCache<B extends CachedBlock> {
   }
 
   /** Read block `k` completely. `live` says whether its reply still counts; null drops it. */
-  protected abstract read(k: number, rb: number, cb: number, loadedAt: number, used: number, live: () => boolean): Promise<B | null>;
+  protected abstract read(k: number, rb: number, cb: number, start: Start, live: () => boolean): Promise<B | null>;
+  /** The latest change of the workbook that was announced. */
+  protected abstract get heard(): number;
+
+  /** This cache as it is now: what is read or dropped later changes nothing in it. Its blocks are the same ones, so an
+   *  entry of this client in a Table's row is in both. */
+  picture(): this {
+    let upTo = this.heard;
+    for (const v of this.visible) for (let rb = v.r0; rb <= v.r1; rb++) for (let cb = v.c0; cb <= v.c1; cb++) {
+      const k = key(rb, cb);
+      upTo = Math.min(upTo, (this.blocks.get(k) ?? this.stale.get(k))?.rev ?? upTo);
+    }
+    this.lent = true;
+    return Object.assign(Object.create(Object.getPrototypeOf(this)) as this, this, { upTo });
+  }
+  /** Of a picture: what was on the screen had every change of the workbook up to this one. */
+  upTo = 0;
+  private keep(): void {
+    if (!this.lent) return;
+    this.blocks = new Map(this.blocks);
+    this.stale = new Map(this.stale);
+    this.lent = false;
+  }
 
   /** The block to show for cell (r, c): fresh, else the stale copy. */
   protected blockAt(r: number, c: number): B | undefined {
@@ -229,8 +270,9 @@ abstract class BlockCache<B extends CachedBlock> {
   /** Drop everything. */
   protected clear(): void {
     this.generation++;
-    this.blocks.clear();
-    this.stale.clear();
+    this.blocks = new Map();
+    this.stale = new Map();
+    this.lent = false;
     this.total = 0;
     this.queue = [];
     this.inFlight.clear();
@@ -261,12 +303,14 @@ abstract class BlockCache<B extends CachedBlock> {
   /** Show the part of a block that arrived; the stale copy (if any) fills the rest meanwhile. */
   protected putPart(k: number, b: B): void {
     if (this.stale.has(k)) return;
+    this.keep();
     this.dropFresh(k);
     this.blocks.set(k, b);
     this.total += b.bytes;
   }
 
   private putFresh(k: number, b: B): void {
+    this.keep();
     this.dropFresh(k);
     this.dropStale(k);
     this.blocks.set(k, b);
@@ -274,6 +318,7 @@ abstract class BlockCache<B extends CachedBlock> {
   }
 
   private putStale(k: number, b: B): void {
+    this.keep();
     this.dropStale(k);
     this.stale.set(k, b);
     this.total += b.bytes;
@@ -281,12 +326,12 @@ abstract class BlockCache<B extends CachedBlock> {
 
   protected dropFresh(k: number): void {
     const b = this.blocks.get(k);
-    if (b) { this.total -= b.bytes; this.blocks.delete(k); }
+    if (b) { this.keep(); this.total -= b.bytes; this.blocks.delete(k); }
   }
 
   private dropStale(k: number): void {
     const b = this.stale.get(k);
-    if (b) { this.total -= b.bytes; this.stale.delete(k); }
+    if (b) { this.keep(); this.total -= b.bytes; this.stale.delete(k); }
   }
 
   /** Evict least recently wanted blocks, those outside the wanted region first, never visible ones. */
@@ -319,7 +364,7 @@ abstract class BlockCache<B extends CachedBlock> {
     const gen = this.generation;
     this.inFlight.add(k);
     try {
-      const block = await this.read(k, rowBlockOf(k), colBlockOf(k), gen, this.tick, () => gen === this.generation);
+      const block = await this.read(k, rowBlockOf(k), colBlockOf(k), { loadedAt: gen, used: this.tick, rev: this.heard }, () => gen === this.generation);
       if (gen !== this.generation || !block) return;
       this.putFresh(k, block);
       this.evict();
@@ -356,6 +401,13 @@ export class RowCache extends BlockCache<RowsBlock> {
 
   constructor(private rpc: FetchRpc, onLoaded: () => void, onError: (e: Error) => void, options: { maxBytes?: number } = {}) {
     super(onLoaded, onError, options);
+  }
+
+  protected get heard(): number { return this.rpc.revisions?.last ?? 0; }
+  override picture(): this {
+    const out = super.picture();
+    out.own = this.own.picture();
+    return out;
   }
 
   /** Cached value, or undefined while loading. */
@@ -463,8 +515,8 @@ export class RowCache extends BlockCache<RowsBlock> {
     put(value);
   }
 
-  protected async read(k: number, rb: number, cb: number, loadedAt: number, used: number, live: () => boolean): Promise<RowsBlock | null> {
-    const block: RowsBlock = { rows: [], ids: [], gen: NaN, loadedAt, bytes: 0, used };
+  protected async read(k: number, rb: number, cb: number, start: Start, live: () => boolean): Promise<RowsBlock | null> {
+    const block: RowsBlock = { rows: [], ids: [], gen: NaN, bytes: 0, ...start };
     // A reply may stop short of the rows asked for (`truncated`): keep what came and ask for
     // the rest.
     for (;;) {
@@ -521,6 +573,13 @@ export class SheetCache extends BlockCache<CellsBlock> {
     this.rows = MAX_SHEET_ROWS;
   }
 
+  protected get heard(): number { return this.rpc.revisions.last; }
+  override picture(): this {
+    const out = super.picture();
+    out.own = this.own.picture();
+    return out;
+  }
+
   /** The style of a sheet cell, if it has one and its block is loaded. */
   style(r: number, c: number): CellStyle | undefined {
     return this.blockAt(r, c)?.styles.get(cellKey(r, c));
@@ -570,14 +629,15 @@ export class SheetCache extends BlockCache<CellsBlock> {
     return block && (cell ? cell[2] ?? cell[0] : "");
   }
 
-  /** Layouts of the rows [r0, r1] on screen; see `RowCache.generations`. */
+  /** Layouts of the rows [r0, r1] on screen; see `RowCache.generations`. Of rows that are not on screen, the ones
+   *  they were read in. */
   layoutsIn(r0: number, r1: number): Set<number> {
-    const out = new Set<number>();
+    const shown = new Set<number>(), out = new Set<number>();
     const [b0, b1] = [Math.floor(r0 / ROW_BLOCK), Math.floor(r1 / ROW_BLOCK)];
     for (const map of [this.stale, this.blocks]) {
-      for (const [k, b] of map) if (rowBlockOf(k) >= b0 && rowBlockOf(k) <= b1) out.add(b.layout);
+      for (const [k, b] of map) if (rowBlockOf(k) >= b0 && rowBlockOf(k) <= b1) { out.add(b.layout); if (inside(this.visible, k)) shown.add(b.layout); }
     }
-    return out;
+    return shown.size ? shown : out;
   }
 
   reset(id: number, sheet: number, columns: number): void {
@@ -612,7 +672,7 @@ export class SheetCache extends BlockCache<CellsBlock> {
   /** Show an edit before the server confirms it. `base`: what the cell had. */
   patch(r: number, c: number, value: string, base?: string, last?: Write): void { this.own.write(cellKey(r, c), value, base, last); }
 
-  protected async read(_k: number, rb: number, cb: number, loadedAt: number, used: number, live: () => boolean): Promise<CellsBlock | null> {
+  protected async read(_k: number, rb: number, cb: number, start: Start, live: () => boolean): Promise<CellsBlock | null> {
     const res = await this.rpc.call("sheet_fetch", {
       sheet: this.sheet, row_start: rb * ROW_BLOCK, row_count: ROW_BLOCK, column_start: cb * COL_BLOCK, column_count: COL_BLOCK,
     });
@@ -622,6 +682,6 @@ export class SheetCache extends BlockCache<CellsBlock> {
     for (const row of res.rows) for (const cell of row) if (cell) bytes += 48 + 2 * (cell[0].length + (cell[2]?.length ?? 0));
     const waiting = new Set((res.stale ?? []).map(([r, c]) => cellKey(r, c)));
     const numbers = new Map((res.numbers ?? []).map(([r, c, n]) => [cellKey(r, c), n]));
-    return { rows: res.rows, styles, waiting, numbers, layout: res.layout, loadedAt, bytes, used };
+    return { rows: res.rows, styles, waiting, numbers, layout: res.layout, bytes, ...start };
   }
 }

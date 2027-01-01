@@ -11,7 +11,7 @@ import { dialogParts, el, FieldError, formErrors, openModal, toast } from "./ui"
 const inside = (a: CellArea, s: CellSpot) => s.row >= a.row && s.row < a.row + a.rows && s.column >= a.column && s.column < a.column + a.columns;
 
 export async function dataTableDialog(host: SheetHost): Promise<void> {
-  const sheet = host.sheet()!.index, tables = await host.rpc.call("sheet_data_tables", { sheet });
+  const { id, index: sheet } = host.sheet()!, tables = await host.rpc.call("sheet_data_tables", { sheet });
   const here = tables.find((t) => inside(t.area, host.cell())), block = here?.area ?? await host.block();
   const area = textInput(block ? areaText(block) : "", "A4:D10");
   const across = textInput(here?.row_input ? spotText(here.row_input) : "", "B1"), down = textInput(here?.column_input ? spotText(here.column_input) : "", "B2");
@@ -27,7 +27,7 @@ export async function dataTableDialog(host: SheetHost): Promise<void> {
     ], async () => {
       const at = areaHere(host, area);
       const table: DataTable = { area: at, ...(across.value.trim() ? { row_input: spotHere(host, across) } : {}), ...(down.value.trim() ? { column_input: spotHere(host, down) } : {}) };
-      await host.rpc.call("sheet_data_table_set", { sheet, table });
+      await host.rpc.call("sheet_data_table_set", { sheet, table, layout: host.layout(id, at) });
       await host.changed();
       return `Data table ${areaText(at)} filled`;
     }, here ? { label: "Remove table", run: async () => {

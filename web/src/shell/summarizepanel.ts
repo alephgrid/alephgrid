@@ -3,6 +3,7 @@
 // every record (the `report` analysis); only the result comes here. Where a formula can say the
 // same, the block holds formulas over the Table, so it follows the Table; otherwise its values.
 
+import { sure } from "../aim";
 import type { Rpc } from "../api";
 import { columnLetter, formatCount, isNumericKind } from "../format";
 import { icon } from "../icons";
@@ -260,7 +261,7 @@ export class SummarizePanel {
     if (short > 0) widths[0] += short;
     const wanted = this.formulas(plan, { ...at, rows: height, columns: width }, body, total);
     const write = (formulas: SheetInput[]) => rpc.call("sheet_place_summary", {
-      ...(added ? { new_sheet: this.host.freeName(heading) } : { sheet: open.index, layout: open.layout }), ...at, cells, formulas, widths, total: !!total });
+      ...(added ? { new_sheet: this.host.freeName(heading) } : { sheet: open.index }), layout: added ? undefined : sure(open.layout, "the free place was looked for in it"), ...at, cells, formulas, widths, total: !!total });
     // One change, one undo: the cells, their formats and the formulas over them.
     let placed: Awaited<ReturnType<typeof write>>, live = wanted.length > 0;
     try {
@@ -325,7 +326,7 @@ export class SummarizePanel {
         return typeof v === "number" && typeof got === "number" && Math.abs(v - got) <= 1e-9 * Math.max(1, Math.abs(v));
       }))) return true;
     } catch { /* no answer in time: keep what was counted */ }
-    await rpc.call("sheet_set", { sheet: sheet.index, layout: sheet.layout, inputs: inputs.map((x) => ({ ...x, value: String(wanted[x.row - measured.row][x.column - measured.column] ?? "") })) });
+    await rpc.call("sheet_set", { sheet: sheet.index, layout: sure(sheet.layout, "the block was just put there"), inputs: inputs.map((x) => ({ ...x, base: undefined, value: String(wanted[x.row - measured.row][x.column - measured.column] ?? "") })) });
     return false;
   }
 

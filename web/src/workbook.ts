@@ -1,3 +1,4 @@
+import { Aim, among, sure, type Seen } from "./aim";
 import { CellTools } from "./celltools";
 import { insertLineBreak, isLineBreak } from "./textlines";
 import { TableLooks } from "./tablelook";
@@ -78,7 +79,7 @@ import { lockPopover, type LockReason } from "./shell/lockpopover";
 import { groupAt, OutlineStrips, type LineAxis } from "./outline";
 import { areaContains, areaOf, rangeOf } from "./sheetarea";
 import { Grid, goesOn, sameRange, type AgentOutline, type Began, type Cell, type GridEdit, type GridPlace, type NewRow, type PressedOn, type Range } from "./grid";
-import type { HistoryEntry, RowHeights, RuleAnswer, SheetRange, SheetShows } from "./protocol";
+import type { AreaRead, HistoryEntry, RowHeights, RuleAnswer, SheetRange, SheetShows } from "./protocol";
 import type {
   ColumnLabel, ServerEvent, SheetCopy, SheetInfo, ViewSpec, WorkbookMeta,
 } from "./types";
@@ -128,11 +129,18 @@ import { restoreVersion, saveVersion, versionsDialog } from "./versions";
 const SHEET_NAME_MAX = 31;
 const MAX_COPY_CELLS = 100_000;
 const ROWS_MOVED = "The rows changed while you were working; they are being refreshed. Try again in a moment.";
+/** What the person does to give a command, and a menu that opens (see `takeAim`). The end of a press is none: what is
+ *  dragged is for what was there when the press began. */
+const PRESSES = ["pointerdown", "keydown", "click", "contextmenu", "copy", "cut", "paste", "drop", "menuopens"];
 /** Not every browser sends a pointerup for every press. */
 const TAB_ENDS = ["pointerup", "pointercancel", "dragend", "mouseup", "click"];
 /** Steps whose Undo and Redo leave every cell in its place. */
 const STAYS = /^(edit|fill|paste|clear cells|format|clear format|replace)$/i;
 const MOVED = "rows, columns or cells of the sheet were added, deleted or moved before it was saved.";
+const SHEET_MOVED = "The sheet changed while you were working; it is being refreshed. Try again in a moment.";
+const TAKEN = "Nothing was changed: sheets, rows, columns or cells were added, deleted or moved meanwhile. Look at it and try again.";
+/** What a change names a place of a sheet with, when it has no layout to tell how the cells lay. */
+const PLACES = ["area", "row", "start", "into", "rows", "columns"];
 /** Cells of a table by row and column name, with the record each one belongs to. */
 type ShownCells = Map<string, { record: number; value: CellValue }>;
 const GO_ON = " Click a cell or press Escape to go on.";
@@ -357,7 +365,7 @@ export class WorkbookScreen {
   /** Cells last copied or cut in this workbook, so pasting their text pastes the cells
    *  (formulas, formats) rather than the displayed values; with the sheet's layout when
    *  copied (a paste is refused once it moved). */
-  private clip: { sheet: number; range: Range; text: string; cut: boolean; layout?: number } | null = null;
+  private clip: { sheet: number; range: Range; text: string; cut: boolean; layout?: Seen<number> } | null = null;
   /** Cells last copied from a Table, with their types, so pasting them elsewhere keeps
    *  text as text (leading zeros) and numbers as numbers; kept only up to the edit limit. */
   private valueClip: { text: string; cells: PastedCell[][]; sheet: number; rows: { row: number; rows: number }; columns: number[] } | null = null;
@@ -575,7 +583,8 @@ export class WorkbookScreen {
       now: (at) => (at.sheet === this.active?.index ? this.model.cells.number(at.row, at.column) : null),
       like: (at, n) => writtenLike(shown(at), n),
       write: async (at, value, from) => {
-        await this.rpc.call("sheet_set", { sheet: at.sheet, inputs: [{ row: at.row, column: at.column, value: String(value) }], reads: [{ sheet: from.sheet, area: { row: from.row, column: from.column, rows: 1, columns: 1 } }] });
+        const { aim } = this, id = aim.sheets.find((s) => s.index === at.sheet)?.id ?? -1, { row, column } = at;
+        await this.rpc.call("sheet_set", { sheet: at.sheet, layout: this.stamp(id, at), inputs: [{ row, column, value: String(value), base: id === aim.sheet ? this.sheetHost.had(at) : undefined }], reads: [{ sheet: from.sheet, area: { row: from.row, column: from.column, rows: 1, columns: 1 } }] });
         await this.refreshSheet();
         toast(`${columnLetter(at.column)}${at.row + 1} changed to ${writtenLike(shown(at), value)}`, "success", 5000, this.back());
         this.grid.focus();
@@ -599,6 +608,8 @@ export class WorkbookScreen {
     },
     text: (r, c) => this.model.cells.cell(r, c)?.[0] ?? "",
     like: (at, n) => writtenLike(this.model.cells.cell(at.row, at.column)?.[0] ?? "", n),
+    layout: (id, at) => this.stamp(id, at),
+    had: ({ row, column }) => { const { model } = this.aim, base = model.at(column) ? undefined : model.base(row, column); return base === undefined ? undefined : String(base); },
     changed: async () => { await this.rearranging(() => Promise.all([this.refreshSheet(), this.loadSheetLayout()])); },
     moving: (work) => this.rearranging(work),
     open: async (sheet) => { await this.loadItems(); await this.chooseSheet(sheet.index); },
@@ -740,7 +751,7 @@ export class WorkbookScreen {
     sheet: () => (this.active ? { id: this.active.id, index: this.active.index, rows: this.model.info?.rows ?? 1 } : null),
     indexOf: (id) => this.sheets.find((s) => s.id === id)?.index ?? null,
     over: (c0, c1) => this.model.over(c0, c1),
-    layout: (sheet, r0, r1) => this.pasteLayout(sheet, r0, r1),
+    layout: (sheet, r0, r1) => this.pasteLayout(sheet, r0, r1, this.aim),
     tooLarge: (cells, frame) => {
       if (cells <= this.maxEditCells && (!frame || new TextEncoder().encode(JSON.stringify(frame)).length + 100 <= this.maxMessageBytes)) return null;
       return `Nothing was painted: ${Number.isFinite(cells) ? `${formatCount(cells)} cells` : "this"} is too much for one change. Select fewer rows.`;
@@ -1005,6 +1016,7 @@ export class WorkbookScreen {
         dragFill: (source, target) => void self.dragFill(source, target),
         copyCancelled: () => { self.clip = null; },
         region: (at) => self.sheetRegion(at),
+        again: () => self.aimNow(),
         began: ({ r, c }) => self.began(r, c),
         seen: (range, on) => self.seenAt(range, on),
         others: (range) => self.changedByOthers(range),
@@ -1043,7 +1055,7 @@ export class WorkbookScreen {
             if (!held && shown) window.setTimeout(() => shown.remove(), 30_000);
           }
         },
-        paste: (at, text, html) => self.somewhere(() => self.paste(at, text, html)),
+        paste: (at, text, html) => { const { aim } = self; return self.somewhere(() => self.paste(aim, at, text, html)); },
         columnResized: (c, w) => self.columnResized(c, w),
         rowResized: (r, h) => void self.resizeLines("rows", r, 1, h),
         autoFit: (c) => self.autoFitSheetColumn(c),
@@ -1194,6 +1206,7 @@ export class WorkbookScreen {
       active: () => this.grid.active,
       canEdit: () => !readOnly(this.role),
       pick: (label) => this.pickText(label),
+      layout: (sheet, row) => this.stamp(sheet.id, { row }),
       refuse: (m) => this.refuse(m),
       refresh: () => this.refreshSheet(),
       openSheet: async (index) => { await this.openMade(index); },
@@ -1261,6 +1274,7 @@ export class WorkbookScreen {
       if (s === "open") { this.failureEl.hidden = true; this.undoLog.refresh(); }
     };
     this.rpc.onEvent = (e) => this.onEvent(e);
+    this.rpc.before = (params) => this.stillThere(params);
     this.rpc.mayChange = async () => {
       if (!features().accounts && localSecret()) this.restarted = (await api.me()).kind === "local_reader";
       return !this.restarted;
@@ -1587,6 +1601,8 @@ export class WorkbookScreen {
   /** Leave the screen: close the socket, drop pending replies, stop timers and listeners. */
   dispose(): void {
     this.disposed = true;
+    for (const type of PRESSES) this.root.ownerDocument.removeEventListener(type, this.takeAim, true);
+    this.root.ownerDocument.removeEventListener("menuruns", this.menuRuns);
     this.root.ownerDocument.removeEventListener("keydown", this.keyOnTab, true);
     this.root.ownerDocument.removeEventListener("keydown", this.keyOnTool, true);
     for (const type of ["mousedown", "click"] as const) this.root.ownerDocument.removeEventListener(type, this.pressWaits, true);
@@ -2108,6 +2124,9 @@ export class WorkbookScreen {
     this.tabsObserver = new ResizeObserver(() => this.showTab());
     this.tabsObserver.observe(this.tabsEl);
     this.tabsEl.addEventListener("pointerdown", () => this.holdTabs());
+    // Before all others: they carry commands out.
+    for (const type of PRESSES) root.ownerDocument.addEventListener(type, this.takeAim, true);
+    root.ownerDocument.addEventListener("menuruns", this.menuRuns);
     root.ownerDocument.addEventListener("keydown", this.keyOnTab, true);
     root.ownerDocument.addEventListener("keydown", this.keyOnTool, true);
     for (const type of ["mousedown", "click"] as const) root.ownerDocument.addEventListener(type, this.pressWaits, true);
@@ -2560,20 +2579,68 @@ export class WorkbookScreen {
     const ours = e.event === "resync" ? Date.now() < this.ourTurn && revision > this.heardTo
       : ["sheet_changed", "table_changed", "tables_changed"].includes(e.event) && "origin" in e ? e.origin === this.rpc.session : null;
     if (missed || ours !== null) this.heard = [...this.heard.slice(-500), { revision, ours: !!ours && !missed }];
+    this.theirs(e, revision, missed || ((e.event === "resync" || e.event === "hello") && !ours && revision > this.heardTo));
     this.heardTo = Math.max(this.heardTo, revision);
+  }
+  /** What somebody else changed is read again: until then the screen shows what was there before (see `Aim.past`). */
+  private theirs(e: ServerEvent, revision: number, all: boolean): void {
+    if (all) { this.model.changed(revision, "all"); return; }
+    if (!("origin" in e) || e.origin === this.rpc.session) return;
+    if (e.event === "tables_changed") this.model.changed(revision, "all");
+    if (e.event === "cells_changed" || e.event === "table_changed" || e.event === "table_view_changed") this.model.changed(revision, { table: e.table });
+    if (e.event === "table_changed" || (e.event === "sheet_changed" && (e.sheet === null || e.sheet === this.active?.index))) this.model.changed(revision, "cells");
   }
 
   /** The latest lists of sheets, the newest first, each with its `listedAt`. */
   private lists: { at: number; sheets: SheetInfo[] }[] = [];
 
+  /** What the command is for that the person gives now: what the page showed at the last press, or when the open
+   *  menu or dialog was opened. Every command that names cells or records asks it (see aim.ts). One that waits, for
+   *  an answer or in a queue, takes it along. */
+  private get aim(): Aim { return this.taken ??= new Aim(this.rpc, this.model, () => ({ sheets: this.sheets, at: this.listedAt })); }
+  private taken: Aim | null = null;
+  private aimNow(): void { this.taken = null; this.rpc.outdated = false; void this.aim; }
+  /** A press, or a menu that opens. In a menu, a dialog and any other box over the page the person goes on with what
+   *  was there when it opened, also while they pick cells for a field of it, unless they were told that this is not
+   *  there any more. */
+  private readonly takeAim = (e: Event): void => {
+    // The click at the end of a press with the pointer is for what was there when that began.
+    if (e.type === "click" && (e as MouseEvent).detail) return;
+    const on = e.target instanceof Element ? e.target : document.body;
+    const here = on === document.body || on === document.documentElement || this.root.contains(on) || !!on.closest(".toasts");
+    if (this.rpc.outdated || (here && !document.querySelector(".backdrop"))) this.aimNow();
+  };
+  /** A command of a menu can look up the column that it is for when it is chosen. So nothing in the menu is done once
+   *  another sheet is open, or the columns of a Table have other places. */
+  private readonly menuRuns = (e: Event): void => {
+    const { aim } = this, columns = (m: SheetModel) => JSON.stringify(m.tables.map((a) => [a.name, a.c0, a.info.columns.map((c) => c.name)]));
+    if (!aim.past || (this.active?.id === aim.sheet && columns(this.model) === columns(aim.model))) return;
+    e.preventDefault();
+    this.moved(SHEET_MOVED);
+  };
+
+  /** Asked before a change goes (`Rpc.before`). One that names a sheet or its cells by their place, and has no layout
+   *  for the server to compare, is stopped here when others are there by now: nobody else would notice. */
+  private stillThere(params: { sheet?: unknown }): Promise<void> | null {
+    const { aim } = this, now = this.sheets.find((s) => s.index === params.sheet);
+    if (!now || "layout" in params || !aim.past) return null;
+    const there = aim.sheets.find((s) => s.index === now.index)?.id === now.id;
+    if (there && !PLACES.some((k) => k in params)) return null;
+    // The sheet that is open can be another one than the person saw.
+    const lay = there && (now.id !== this.active?.id || now.id === aim.sheet) ? this.lay(now.id, 0, aim) : undefined;
+    return (async () => {
+      if (!lay || !await this.sameCells(now.id, { ...lay, own: true })) throw Object.assign(new RpcError(TAKEN, "conflict"), { moved: true });
+    })();
+  }
+
   /** How the sheets lay when an entry was typed in row `r` of sheet `id`. */
-  private lay(id: number, r: number): Lay | undefined {
-    const info = this.sheets.find((s) => s.id === id);
+  private lay(id: number, r: number, aim: Pick<Aim, "model" | "sheets" | "listedAt"> = this.aim): Lay | undefined {
+    const info = aim.sheets.find((s) => s.id === id);
     if (!info) return undefined;
     // The cells on the screen can be older than the list.
-    const layout = this.active?.id === id ? Math.min(info.layout, ...this.model.cells.layoutsIn(r, r)) : info.layout;
+    const layout = aim.model.info?.id === id ? Math.min(info.layout, ...aim.model.cells.layoutsIn(r, r)) : info.layout;
     const was = layout === info.layout ? undefined : this.lists.find((l) => l.sheets.some((s) => s.id === id && s.layout <= layout));
-    return { layout, at: was?.at ?? (layout === info.layout ? this.listedAt : layout) };
+    return { layout, at: was?.at ?? (layout === info.layout ? aim.listedAt : layout) };
   }
 
   /** Whether the cells of sheet `id` have the same addresses now as when they lay so (`was`), as
@@ -2631,7 +2698,8 @@ export class WorkbookScreen {
     const { name } = this.active, text = this.grid.takeDraft()?.text, home = this.sheets.find((s) => s.index === this.formulaOrigin?.index);
     // Cells of it were being picked for a formula of another sheet, which goes on.
     if (home) void this.showSheetForPicking(home.index);
-    else if (this.sheets.length) this.showSheet(this.sheets[Math.min(this.tabAt, this.sheets.length - 1)].index);
+    // What the person is about to do is still for the one that is gone.
+    else if (this.sheets.length) this.showSheet(this.sheets[Math.min(this.tabAt, this.sheets.length - 1)].index, false);
     else this.renderEmpty();
     if (Date.now() < this.ourTurn) return;
     toast(`The sheet ${name} is gone: it was deleted or hidden elsewhere.${this.active ? ` This is ${this.active.name}.` : ""}`, "info", 15_000);
@@ -2929,7 +2997,7 @@ export class WorkbookScreen {
   /** A sheet that carries its Table's name is renamed with it. */
   private renameSheet(s: SheetInfo): void {
     if (s.tables?.[0]?.name === s.name) void this.renameTable(s.name);
-    else void this.renameDialog("Rename sheet", s.name, (name) => this.rpc.call("sheet_rename", { sheet: s.index, name, layout: s.layout }));
+    else void this.renameDialog("Rename sheet", s.name, (name) => this.rpc.call("sheet_rename", { sheet: s.index, name, layout: this.aim.layout(s.id) ?? undefined }));
     // Typing replaces the old name.
     const field = document.activeElement;
     if (field instanceof HTMLInputElement) field.select();
@@ -3222,10 +3290,10 @@ export class WorkbookScreen {
   }
   /** What a cell of a table showed before its sheet was opened again, while its rows are not read. */
   private before(area: TableArea, r: number, c: number): { record: number; value: CellValue } | undefined {
-    return area.generation === undefined && area.record(r - 1) === undefined ? this.shownBefore.get(area)?.get(`${r} ${area.column(c)?.name}`) : undefined;
+    return area.generation === undefined && area.record(r - 1) === undefined ? this.shownBefore.get(this.model.named(area.name) ?? area)?.get(`${r} ${area.column(c)?.name}`) : undefined;
   }
 
-  private showSheet(index: number): boolean {
+  private showSheet(index: number, chosen = true): boolean {
     const info = this.sheets.find((s) => s.index === index);
     if (!info) return false;
     // Keys that wait for a cell of this sheet (after Mod+arrow) are not for the next one.
@@ -3248,6 +3316,7 @@ export class WorkbookScreen {
     this.checks?.soon(0);
     this.commentCells.clear();
     this.applySheet(info, true);
+    if (chosen) this.aimNow();
     for (const area of this.model.tables) { const left = this.leftShown.get(info.id)?.get(area.name); if (left) this.shownBefore.set(area, left); }
     this.renderTabs();
     this.showAgentMarks();
@@ -3701,79 +3770,92 @@ export class WorkbookScreen {
   }
 
   private toggleCheck(cell: Cell): void {
-    const area = this.model.at(cell.c);
+    const { model } = this.aim, area = model.at(cell.c);
     const value = area?.value(cell.r, cell.c);
     if (!area) {
-      const own = this.model.cell(cell.r, cell.c), text = this.model.editText(cell.r, cell.c);
+      const own = model.cell(cell.r, cell.c), text = model.editText(cell.r, cell.c);
       if (own?.kind !== "check" || !this.beforeEdit(cell)) return;
       if (text.startsWith("=")) { this.refuse("This checkbox follows a formula. Change the formula, or the cells it reads."); return; }
-      void this.commitEdits([{ ...cell, value: own.on ? "FALSE" : "TRUE", base: this.model.base(cell.r, cell.c) }]);
+      void this.commitEdits([{ ...cell, value: own.on ? "FALSE" : "TRUE", base: model.base(cell.r, cell.c) }]);
       return;
     }
     if (typeof value !== "boolean" || !this.beforeEdit(cell)) return;
     void this.commitEdits([{ ...cell, value: value ? "false" : "true", base: value }]);
   }
 
-  /** The Table generation of rows [r0, r1] as shown (see `ViewInfo.generation`), undefined when
-   *  none is loaded, or null while the rows on screen mix two arrangements (a refresh is under
-   *  way): then the change is not sent. */
-  private shownGeneration(area: TableArea, r0: number, r1: number): number | undefined | null {
-    const shown = area.cache.generations(Math.max(0, r0 - 1), Math.max(0, r1 - 1));
-    if (shown.size === 0) return area.generation;
-    if (shown.size === 1 && shown.has(area.generation ?? NaN)) return area.generation;
-    toast(ROWS_MOVED);
+  /** The rows that a command is for are not there as they were shown: nothing was sent. */
+  private moved(why: string, records = false): null {
+    toast(why, "error");
     this.turnedDown++;
-    void this.refreshSheet(true);
+    this.rpc.outdated = true;
+    void this.refreshSheet(records);
     return null;
   }
 
-  /** The ids of the records in sheet rows [r0, r1] as the user sees them now, so a change lands
-   *  on those records wherever they are by then. Rows never loaded are looked up, in the
-   *  arrangement on screen; null (said to the user) when that one is gone. */
-  private async recordIds(area: TableArea, r0: number, r1: number): Promise<number[] | null> {
+  /** The same for a dialog, which shows it. */
+  private gone(why: string, records = false): Error {
+    this.rpc.outdated = true;
+    void this.refreshSheet(records);
+    return new Error(why);
+  }
+
+  /** The row that the record has now that was in row `r` of a Table, and the arrangement it is in; null when that
+   *  cannot be told any more. */
+  private rowNow(area: TableArea, r: number, aim: Aim): { r: number; generation: Seen<number> | undefined } | null {
+    const record = aim.past ? aim.table(area)?.record(r - 1) : undefined;
+    const now = !aim.past ? r : record === undefined ? undefined : this.rowOf(area, record, r);
+    const shown = now === undefined ? undefined : area.cache.generations(now - 1, now - 1);
+    if (now === undefined || (shown!.size && !(shown!.size === 1 && shown!.has(area.generation ?? NaN)))) return null;
+    return { r: now, generation: area.generation === undefined ? undefined : sure(area.generation, "the record is in it") };
+  }
+
+  /** Put `count` empty rows into a Table, before the record that the person saw in row `r`, or after it. */
+  private async insertRecords(area: TableArea, r: number, count: number, after: boolean, made: number, aim: Aim): Promise<boolean> {
+    // What somebody else changed is read first: that record can be in another row now.
+    if (aim.past) { await this.refreshRun; await this.rowsRead(); }
+    area = this.model.named(area.name) ?? area;
+    const now = this.rowNow(area, r, aim);
+    if (!now) { this.moved(ROWS_MOVED, true); return false; }
+    const at = now.r + (after ? 1 : 0), { view_id, view_rev } = area.info;
+    if (this.made) this.made = { ...this.made, r0: at, r1: at + count - 1 };
+    await this.rpc.request("insert_rows", { view_id, view_rev, generation: now.generation, at: at - 1, count }, { made });
+    return true;
+  }
+
+  /** The ids of the records in sheet rows [r0, r1] as the user saw them, so a change lands on those
+   *  records wherever they are by then. Rows never loaded are looked up, in the arrangement that was
+   *  on screen; null (said to the user) when that one is gone. */
+  private async recordIds(area: TableArea, r0: number, r1: number, aim: Aim): Promise<Seen<number[]> | null> {
     const count = r1 - r0 + 1;
     if (count > MAX_COPY_CELLS) {
       this.refuse(`Nothing was changed: that is ${formatCount(count)} rows, and at most ${formatCount(MAX_COPY_CELLS)} are changed at once.`);
       return null;
     }
-    const known = Array.from({ length: count }, (_, i) => area.record(r0 + i - 1));
-    if (known.every((id): id is number => id !== undefined)) return known;
-    const generation = this.shownGeneration(area, r0, r1);
-    if (generation === null) return null;
-    const { view_id, view_rev } = area.info;
-    let now;
-    try { now = await this.rpc.call("view_records", { view_id, start: r0 - 1, count }); }
+    try { return await aim.records(area, r0, r1) ?? this.moved(ROWS_MOVED, true); }
     catch (e) { toastError(e); return null; }
-    if (now.view_rev === view_rev && (generation === undefined || now.generation === generation) && now.ids.length === count
-      && known.every((id, i) => id === undefined || id === now.ids[i])) return now.ids;
-    toast(ROWS_MOVED);
-    this.turnedDown++;
-    void this.refreshSheet(true);
-    return null;
   }
 
   /** [`shownLayout`] for a paste, which waits instead of giving up: when the shown rows come
    *  from two layouts (an undo or a change by someone else is still arriving), the sheet is
    *  refreshed first and the layout looked up again. */
-  private async pasteLayout(index: number, r0: number, r1: number): Promise<number | null> {
-    if (this.active?.index === index && this.model.cells.layoutsIn(r0, Math.max(r0, r1)).size > 1) {
-      await this.refreshSheet();
-    }
-    return this.shownLayout(index, r0, r1);
+  private async pasteLayout(index: number, r0: number, r1: number, aim: Aim): Promise<Seen<number> | null> {
+    if (this.active?.index === index && aim.layout(this.active.id, r0, r1) === null) { await this.refreshSheet(); await this.cellsRead(); }
+    return this.shownLayout(index, r0, r1, aim);
   }
 
-  /** Sheet `index`'s layout for rows [r0, r1] as shown (see `SheetInfo.layout`), or null
-   *  while a refresh mixes layouts (or the sheet is unknown). */
-  private shownLayout(index: number, r0: number, r1: number): number | null {
-    const info = this.sheets.find((s) => s.index === index);
-    if (this.active?.index !== index) return info?.layout ?? null;
-    const shown = this.model.cells.layoutsIn(r0, Math.max(r0, r1));
-    if (shown.size === 1) return [...shown][0];
-    if (shown.size === 0) return info?.layout ?? null;
-    toast("The sheet changed while you were working; it is being refreshed. Try again in a moment.");
-    this.turnedDown++;
-    void this.refreshSheet();
-    return null;
+  /** Sheet `index`'s layout for rows [r0, r1] as shown (see `SheetInfo.layout`), or null (said to the user)
+   *  while a refresh mixes layouts, or when the sheet is not the one that was there. */
+  private shownLayout(index: number, r0: number, r1: number, aim = this.aim): Seen<number> | null {
+    return this.layoutSeen(this.idOf(index), r0, r1, aim) ?? this.moved(SHEET_MOVED);
+  }
+  private layoutSeen(id: number, r0: number, r1: number, aim: Aim): Seen<number> | null | undefined {
+    return id === this.active?.id && id !== aim.sheet ? undefined : aim.layout(id, r0, r1);
+  }
+  /** The same for a dialog or a panel, which has its sheet by the id and shows itself why nothing was sent. */
+  private stamp(id: number, { row, rows = 1 }: { row: number; rows?: number }): Seen<number> {
+    const layout = this.layoutSeen(id, row, row + rows - 1, this.aim);
+    if (layout !== null && layout !== undefined) return layout;
+    throw this.gone(SHEET_MOVED);
   }
 
   /** Report a refused change. A conflict over values offers to overwrite them (`retry`
@@ -3793,10 +3875,14 @@ export class WorkbookScreen {
   /** Save edits: of a Table's records, of a column's name (its header cell), and of ordinary
    *  cells; records and ordinary cells together are one step. What cannot be edited is left out
    *  and said; with `whole` (what the message starts with) nothing is saved then. */
-  private async commitEdits(edits: GridEdit[], force = false, whole = ""): Promise<boolean> {
+  private async commitEdits(edits: GridEdit[], force = false, whole = "", aim = this.aim): Promise<boolean> {
     if (!this.active || !edits.length) return true;
     const { id } = this.active;
-    if (edits.length === 1 && edits[0].began && !force) {
+    if (!force && aim.past && !edits.some((e) => e.began)) {
+      const now = aim.sheet === id ? this.nowAt(aim, id, edits) : null;
+      if (!now) { this.moved(whole ? `${whole} ${SHEET_MOVED}` : SHEET_MOVED, true); return false; }
+      edits = now;
+    } else if (edits.length === 1 && edits[0].began && !force) {
       const now = this.whereNow(edits[0]);
       if (!now) return this.strayed(id, edits[0]);
       edits = [now];
@@ -3845,13 +3931,13 @@ export class WorkbookScreen {
     if (area && list && plain.length) {
       const over = (list: GridEdit[]) => list.map((e): GridEdit => { const over = this.overWhat(e.r, e.c); return over && over !== "undo" ? { ...e, over, base: undefined } : !area.isRecord(e.r) && this.model.at(e.c) === area ? { ...e, added: {} } : e; });
       const [records, cells] = [over(list), over(plain)];
-      ok = await this.inTableOrder((made) => this.inSheetOrder(() => this.commitAcross(id, area, records, cells, force, whole, made)));
+      ok = await this.inTableOrder((made) => this.inSheetOrder(() => this.commitAcross(id, area, records, cells, force, whole, made, aim)));
     } else if (area && list) {
       const held = this.showRows(area, list);
-      ok = await this.inTableOrder((made) => this.commitTableEdits(area, held, force, whole, made));
+      ok = await this.inTableOrder((made) => this.commitTableEdits(area, held, force, whole, made, aim));
     } else if (plain.length) {
       // Shown at once, though an earlier entry is still being saved: the next edit starts from it.
-      const held = this.showCells(plain), lay = plain[0].began?.lay ?? this.lay(id, plain.reduce((r, e) => Math.min(r, e.r), Infinity));
+      const held = this.showCells(plain), lay = plain[0].began?.lay ?? this.lay(id, plain.reduce((r, e) => Math.min(r, e.r), Infinity), aim);
       const [only] = plain, formula = plain.length === 1 && only.value?.trimStart().startsWith("=") ? only.value : null;
       // In the order in which they were typed, with an Undo among them.
       ok = await this.inSheetOrder(async (made) => {
@@ -3868,21 +3954,21 @@ export class WorkbookScreen {
 
   /** What an edit of the cell that begins now is checked against; undefined while that is not known
    *  (see `GridEdit.over`): then it is settled when the edit is sent. */
-  private baseOf(r: number, c: number): CellValue | undefined {
-    if (this.overWhat(r, c)) return undefined;
-    const area = this.model.at(c), base = this.model.base(r, c);
+  private baseOf(r: number, c: number, { model } = this.aim): CellValue | undefined {
+    if (this.overWhat(r, c, model)) return undefined;
+    const area = model.at(c), base = model.base(r, c);
     return base === undefined && area ? this.before(area, r, c)?.value : base;
   }
   /** The latest change of ours in the cell that is still on its way. */
-  private overWhat(r: number, c: number): GridEdit["over"] {
-    const last = [this.model.last(r, c), ...[...this.filling].filter((p) => p.id === this.active?.id && p.area && areaContains(p.area, r, c)).map((p) => p.write)]
+  private overWhat(r: number, c: number, model = this.model): GridEdit["over"] {
+    const last = [model.last(r, c), ...[...this.filling].filter((p) => p.id === this.active?.id && p.area && areaContains(p.area, r, c)).map((p) => p.write)]
       .reduce((a, b) => (b && (!a || b.turn > a.turn) ? b : a), undefined);
-    return this.flipped && !this.model.at(c) && !(last && last.turn > this.flippedAt) ? "undo" : last ?? this.untold(r, c);
+    return this.flipped && !model.at(c) && !(last && last.turn > this.flippedAt) ? "undo" : last ?? this.untold(r, c, model);
   }
   /** An entry of ours in an ordinary cell that is saved, but the server wrote it in another way and that
    *  was not read yet. What a record is checked against is read as its column's kind. */
-  private untold(r: number, c: number): Write | undefined {
-    const w = this.model.at(c) ? undefined : this.model.cells.unread(r, c);
+  private untold(r: number, c: number, model: SheetModel): Write | undefined {
+    const w = model.at(c) ? undefined : model.cells.unread(r, c);
     return w && told(w.text) === undefined ? w : undefined;
   }
   /** Whether what an edit of the cell starts from is known: it was read, or typed here, and no other
@@ -4005,10 +4091,10 @@ export class WorkbookScreen {
   }
 
   /** Where an edit that begins in a cell stands. */
-  private began(r: number, c: number): Began {
-    const area = this.model.at(c), lay = this.lay(this.active!.id, r);
-    if (!area) return { lay, over: this.untold(r, c) };
-    const record = area.isRecord(r) ? area.record(r - 1) ?? (this.overWhat(r, c) ? undefined : this.before(area, r, c)?.record) : undefined;
+  private began(r: number, c: number, aim = this.aim, lay = this.lay(this.active!.id, r, aim)): Began {
+    const { model } = aim, area = model.at(c);
+    if (!area) return { lay, over: this.untold(r, c, model) };
+    const record = area.isRecord(r) ? area.record(r - 1) ?? (this.overWhat(r, c, model) ? undefined : this.before(area, r, c)?.record) : undefined;
     const added = r > area.lastRow ? this.newRows(area).find((e) => e.r === r)?.added ?? {} : undefined;
     return { lay, table: area.name, column: area.column(c)?.name, record, generation: area.generation, order: area.order, added };
   }
@@ -4032,6 +4118,23 @@ export class WorkbookScreen {
     if (!added) return (began.generation === undefined ? began.order === area.order : began.generation === area.generation) ? { ...e, c } : null;
     if (added.refused || !area.canAppend) return null;
     return { ...e, c, added, r: this.newRows(area).find((x) => x.added === added)?.r ?? this.rowsEnd(area) + 1 };
+  }
+
+  /** The edits of a command that was given before somebody else changed the sheet: each where its cell is now, with what
+   *  the person saw in it. Null when that cannot be told of one: then none is made. */
+  private nowAt(aim: Aim, id: number, edits: GridEdit[]): GridEdit[] | null {
+    const lay = this.lay(id, edits.reduce((r, e) => Math.min(r, e.r), Infinity), aim), out: GridEdit[] = [];
+    for (const e of edits) {
+      const was = aim.model.at(e.c), over = this.overWhat(e.r, e.c, aim.model);
+      // Rows after the last one: they come after the last one there is now.
+      let last = was?.lastRow ?? 0;
+      while (was && e.r > last && was.info.columns.some((_, j) => was.cache.pending(last, j))) last++;
+      const after = was && e.r > last ? e.r - last : 0, began = this.began(e.r, e.c, aim, lay);
+      const now = this.whereNow({ ...e, ...(after ? { r: 0 } : {}), base: e.base !== undefined ? e.base : this.baseOf(e.r, e.c, aim), began: over && over !== "undo" ? { ...began, over } : began });
+      if (!now) return null;
+      out.push(after ? { ...now, r: this.rowsEnd(this.model.at(now.c)!) + after, base: undefined, began: undefined } : now);
+    }
+    return out;
   }
 
   /** Edits of Tables' records that are still being saved. */
@@ -4109,7 +4212,7 @@ export class WorkbookScreen {
    *  lands on the right one even if rows moved meanwhile; rows after the end append by position.
    *  Each cell carries the value the user saw, so a collaborator's change to it is not silently
    *  overwritten. Null (said to the user) when the records can no longer be told. */
-  private async tableEdits(area: TableArea, edits: GridEdit[], force: boolean): Promise<{ cellEdits: CellEdit[]; generation: number | undefined } | null> {
+  private async tableEdits(area: TableArea, edits: GridEdit[], force: boolean, aim: Aim): Promise<{ cellEdits: (CellEdit & { base: CellEdit["base"] })[]; generation: Seen<number> | undefined } | null> {
     const last = area.lastRow;
     const ids = new Map<number, number>();
     const unknown: number[] = [];
@@ -4120,17 +4223,14 @@ export class WorkbookScreen {
     }
     const seen = edits.map((e) => (force || e.r > last ? undefined : e.base));
     const names = edits.map((e) => area.column(e.c)!.name);
-    const generation = edits.some((e) => e.r > last) ? area.generation : undefined;
+    const generation = area.generation !== undefined && edits.some((e) => e.r > last) ? sure(area.generation, "new rows come after the last one there is now") : undefined;
     if (unknown.length) {
       const first = unknown.reduce((a, r) => Math.min(a, r)), end = unknown.reduce((a, r) => Math.max(a, r));
-      const found = await this.recordIds(area, first, end);
+      const found = await this.recordIds(area, first, end, aim);
       if (!found) return null;
       for (const r of unknown) ids.set(r, found[r - first]);
     }
-    const cellEdits = edits.map((e, i): CellEdit => {
-      const record = ids.get(e.r), base = seen[i];
-      return { row: e.r - 1, column: names[i], value: e.value, ...(record !== undefined ? { record } : {}), ...(base !== undefined ? { base } : {}) };
-    });
+    const cellEdits = edits.map((e, i) => ({ row: e.r - 1, column: names[i], value: e.value, record: ids.get(e.r), base: seen[i] }));
     return { cellEdits, generation };
   }
 
@@ -4163,19 +4263,19 @@ export class WorkbookScreen {
   }
 
   /** Records and the ordinary cells beside them, as one step: all of it is saved, or nothing. */
-  private async commitAcross(id: number, area: TableArea, edits: GridEdit[], cells: GridEdit[], force: boolean, whole: string, made: number): Promise<boolean> {
+  private async commitAcross(id: number, area: TableArea, edits: GridEdit[], cells: GridEdit[], force: boolean, whole: string, made: number, aim: Aim): Promise<boolean> {
     const last = area.lastRow;
     const { view_id, view_rev } = area.info, sheet = this.indexOf(id);
     if (sheet === undefined) { this.refuse(`${whole || "Not saved."} The sheet is gone.`); return false; }
     if (edits.some((e) => e.added && e.r <= last)) { this.refuse(`${whole || "Not saved:"} ${MOVED}`); return false; }
     const [records, plain] = force ? [edits, cells] : [await this.checkedRows(area, edits), await this.checkedCells(id, cells)];
     if (typeof records === "string" || typeof plain === "string") { this.refuse(`${whole || "Not saved:"} ${typeof records === "string" ? records : plain as string}`); return false; }
-    const beside = this.sheetInputs(sheet, plain, force);
-    const own = beside && await this.tableEdits(area, records, force);
+    const beside = this.sheetInputs(sheet, plain, force, this.shownLayout(sheet, cells.reduce((a, e) => Math.min(a, e.r), Infinity), cells.reduce((a, e) => Math.max(a, e.r), 0), aim));
+    const own = beside && await this.tableEdits(area, records, force, aim);
     if (!beside || !own) return false;
     const reads = [...new Set(cells.flatMap((e) => e.from ?? []))], copied = copiedInto(area, edits);
     const params = { sheet, view_id, edits: own.cellEdits, cells: beside.inputs, view_rev, ...(reads.length ? { reads } : {}), ...(copied ? { copied } : {}),
-      ...(beside.layout !== null ? { layout: beside.layout } : {}), ...(own.generation !== undefined ? { generation: own.generation } : {}) };
+      layout: beside.layout, generation: own.generation };
     if (!this.fits(edits.length + cells.length, { op: "area_write", ...params })) return false;
     const rows = this.showRows(area, edits);
     const shown = this.active?.id === id ? this.showCells(cells) : [];
@@ -4198,7 +4298,7 @@ export class WorkbookScreen {
     }
   }
 
-  private async commitTableEdits(area: TableArea, edits: GridEdit[], force: boolean, whole: string, made: number, rebased = false): Promise<boolean> {
+  private async commitTableEdits(area: TableArea, edits: GridEdit[], force: boolean, whole: string, made: number, aim: Aim, rebased = false): Promise<boolean> {
     // The rows typed before these are answered: these come after them, or are not saved without them.
     const rows = [...new Set(edits.flatMap((e) => e.added ?? []))], bad = rows.some((x) => x.refused || x.after?.refused);
     if (!bad) this.placeNew(area);
@@ -4213,11 +4313,11 @@ export class WorkbookScreen {
       if (whole || sheet === undefined || !this.lost(sheet, edits, now, bad)) this.refuse(`${whole || "Not saved:"} ${now}`);
       return false;
     }
-    const own = await this.tableEdits(area, now, force);
+    const own = await this.tableEdits(area, now, force, aim);
     if (!own) { this.rowsSettled(area, edits, false); if (sheet !== undefined) this.lost(sheet, edits, "the rows of the table changed meanwhile."); return false; }
     const { cellEdits, generation } = own;
     const copied = copiedInto(area, edits);
-    const params = { view_id, edits: cellEdits, view_rev, ...(copied ? { copied } : {}), ...(generation !== undefined ? { generation } : {}) };
+    const params = { view_id, edits: cellEdits, view_rev, ...(copied ? { copied } : {}), generation };
     if (!this.fits(cellEdits.length, { op: "edit", ...params })) { this.rowsSettled(area, edits, false); return false; }
     try {
       const saved = await this.rpc.request("edit", params, { label: editLabel(edits, whole), name: this.entryName(edits, whole), made, checked: !force && compared(now) });
@@ -4238,7 +4338,7 @@ export class WorkbookScreen {
         await this.refreshSheet(true);
         // The number of rows can be here before the word of which ones they are.
         for (let i = 0; i < 300 && area.generation === generation && !this.disposed; i++) await new Promise((ok) => setTimeout(ok, 10));
-        if (area.canAppend && area.lastRow > last) return this.commitTableEdits(area, edits, force, whole, made, true);
+        if (area.canAppend && area.lastRow > last) return this.commitTableEdits(area, edits, force, whole, made, aim, true);
       }
       if (err.code === "conflict") asked(edits);
       this.rowsSettled(area, edits, false);
@@ -4267,17 +4367,24 @@ export class WorkbookScreen {
 
   /** Edits of ordinary cells as they are sent. Each cell carries what it showed when editing
    *  began, and the request the sheet layout its addresses were read at, so a collaborator's
-   *  edit or inserted row is not overwritten. Null while the layout on screen is out of date. */
-  private sheetInputs(sheet: number, edits: GridEdit[], force: boolean, layout?: number): { inputs: SheetInput[]; layout: number | null } | null {
+   *  edit or inserted row is not overwritten. Null while the layout is not known. */
+  private sheetInputs(sheet: number, edits: GridEdit[], force: boolean, layout: Seen<number> | null): { inputs: (SheetInput & { base: string | undefined })[]; layout: Seen<number> } | null {
     // Only the open sheet's values are known: a formula can be saved while another one shows.
     const { cells } = this.model, open = this.active?.index === sheet;
-    const inputs = edits.map((e): SheetInput => {
+    const inputs = edits.map((e) => {
       const base = force ? undefined : e.base !== undefined ? e.base : (open ? cells.loaded(e.r, e.c) : undefined);
-      return { row: e.r, column: e.c, value: e.value ?? "", ...(base !== undefined ? { base: String(base ?? "") } : {}) };
+      return { row: e.r, column: e.c, value: e.value ?? "", base: base === undefined ? undefined : String(base ?? "") };
     });
-    const shown = layout ?? this.shownLayout(sheet, edits.reduce((a, e) => Math.min(a, e.r), Infinity), edits.reduce((a, e) => Math.max(a, e.r), 0));
-    return shown === null && this.sheets.some((s) => s.index === sheet) ? null : { inputs, layout: shown };
+    return layout === null ? null : { inputs, layout };
   }
+  /** The layout of sheet `id` now, whose cells were looked for (`sameCells`): they are where they were. */
+  private layoutNow(id: number): Seen<number> | null {
+    const info = this.sheets.find((s) => s.id === id);
+    return info ? sure(info.layout, "its cells are where they were") : null;
+  }
+  /** Why a change of ordinary cells was not saved: at the cell where something was typed, else in a message, as
+   *  the cells of a command are not always in view. */
+  private unsaved(edits: GridEdit[], why: string): void { if (edits.some((e) => e.typed)) this.refuse(why); else toast(why, "error"); }
 
   /** Save edits of ordinary cells of sheet `id`, whichever is shown; they are on the screen already
    *  (see `showCells`). `lay`: how the sheets lay when they were typed, `made`: when that was. */
@@ -4295,11 +4402,11 @@ export class WorkbookScreen {
     for (let turn = 0; ; turn++) {
       // Its place now: sheets may have moved since it was typed.
       const sheet = this.indexOf(id), same = !lay || await this.sameCells(id, lay);
-      const own = sheet === undefined || !same ? null : this.sheetInputs(sheet, now, force, lay && this.sheets.find((s) => s.id === id)?.layout);
+      const own = sheet === undefined || !same ? null : this.sheetInputs(sheet, now, force, this.layoutNow(id));
       if (sheet === undefined || !own) {
         settle(false);
         this.grid.invalidate();
-        if (!this.lost(id, edits, MOVED)) this.refuse(sheet === undefined ? "Not saved: the sheet is hidden or gone." : `Not saved: ${MOVED}`);
+        if (!this.lost(id, edits, MOVED)) this.unsaved(edits, sheet === undefined ? "Not saved: the sheet is hidden or gone." : `Not saved: ${MOVED}`);
         return false;
       }
       const { inputs, layout } = own;
@@ -4308,7 +4415,7 @@ export class WorkbookScreen {
       const tall = this.active?.id === id ? edits.filter((e) => e.value?.includes("\n") && !e.value.trimStart().startsWith("=")).slice(0, 1000) : [];
       const heights = [...new Map(tall.flatMap((e) => this.grownRows({ row: e.r, column: e.c, rows: 1, columns: 1 }, { wrap: true })).sort((a, b) => a.size - b.size).map((h) => [h.start, h])).values()];
       try {
-        const info = await this.rpc.request("sheet_set", { sheet, inputs, ...(reads.length ? { reads } : {}), ...(heights.length ? { heights } : {}), ...(layout !== null ? { layout } : {}) },
+        const info = await this.rpc.request("sheet_set", { sheet, inputs, ...(reads.length ? { reads } : {}), ...(heights.length ? { heights } : {}), layout },
           { label: editLabel(edits), name: this.entryName(edits), made, checked: !force && compared(now) });
         this.sheetReplied(info);
         settle(true);
@@ -4356,12 +4463,12 @@ export class WorkbookScreen {
       const now = force || !beside ? [e] : await this.checkedCells(id, [e]);
       if (typeof now === "string") { settle(false); this.lost(id, [{ ...e, value: typed }], now, false); return false; }
       const sheet = this.indexOf(id), same = !lay || await this.sameCells(id, lay);
-      const own = sheet === undefined || !same ? null : this.sheetInputs(sheet, now, force || !beside, this.sheets.find((s) => s.id === id)?.layout);
+      const own = sheet === undefined || !same ? null : this.sheetInputs(sheet, now, force || !beside, this.layoutNow(id));
       if (sheet === undefined || !own) { settle(false); this.lost(id, [{ ...e, value: typed }], MOVED); return false; }
       try {
         if (to && this.active?.id === id) await this.makeRoom(to, 1);
         // In a calculated column it replaces the formula of all rows, whatever that is by then.
-        const column = await this.rpc.request("calculated_column", { sheet, input: own.inputs[0], ...(own.layout !== null ? { layout: own.layout } : {}) },
+        const column = await this.rpc.request("calculated_column", { sheet, input: own.inputs[0], layout: own.layout },
           { name: this.entryName([{ ...e, value: typed }]), made, checked: beside && !force && compared(now) });
         settle(true);
         await this.refreshSheet(true);
@@ -4906,7 +5013,7 @@ export class WorkbookScreen {
 
   private async copyNow(range: Range): Promise<void> {
     if (!this.active) return;
-    const sheet = this.active.index;
+    const sheet = this.active.index, { aim } = this;
     // Down to the last row with something in these columns; whole rows end at the last used column.
     const tables = this.model.tables.filter((a) => a.c0 <= range.c1 && a.c1 >= range.c0);
     // Taken now: another sheet may be open when the values are here.
@@ -4922,6 +5029,9 @@ export class WorkbookScreen {
       return;
     }
     try {
+      // How the cells lie that are read now: a paste of them tells it.
+      const layout = tables.length ? undefined : await this.pasteLayout(sheet, range.r0, r1, aim);
+      if (layout === null) return;
       // Hidden rows and columns (a filter's included) are left out, as the paste does.
       const hidden = await this.hiddenLines();
       const shownRows = Array.from({ length: rows }, (_, i) => range.r0 + i).filter((r) => !hidden.rows.has(r));
@@ -4929,11 +5039,15 @@ export class WorkbookScreen {
       if (!shownRows.length || !columns.length) { toast("Every selected cell is hidden: show the rows or columns first", "error"); return; }
       // The displayed values as text, and an HTML table with raw values and formats for other
       // spreadsheets.
-      const out = await this.readOut(sheet, range, shownRows, columns, kinds);
+      const out = await this.readOut(sheet, range, shownRows, columns, kinds, (got) => {
+        // Others are in these rows by now than the ones that were selected.
+        if (!aim.past || (got.cells.layout === (layout ?? got.cells.layout) && got.tables.every((t) => { const a = tables.find((x) => x.name === t.table), was = a && aim.generation(a, range.r0, r1); return was === undefined || was === t.records.generation; }))) return;
+        throw this.gone(SHEET_MOVED, true);
+      });
       const cellCount = out.length * columns.length;
       const text = out.map((row) => row.map((c) => tsvCell(c.display)).join("\t")).join("\n");
       await writeClipboard(text, clipboardHtml(out));
-      this.clip = tables.length ? null : { sheet, range, text, cut: false, layout: this.shownLayout(sheet, range.r0, r1) ?? undefined };
+      this.clip = tables.length ? null : { sheet, range, text, cut: false, layout };
       this.valueClip = { text, cells: out.map((row) => row.map(pastedValue)), sheet: this.active.id, rows: { row: range.r0, rows }, columns };
       this.grid.setCopied(range);
       const lines = [shownRows.length < rows ? "rows" : "", columns.length < range.c1 - range.c0 + 1 ? "columns" : ""].filter(Boolean).join(" and ");
@@ -4945,9 +5059,11 @@ export class WorkbookScreen {
 
   /** The shown rows and columns of `range` for the clipboard, a Table's records and ordinary
    *  cells alike, read as they were at one moment: displayed values, kinds, computed numbers
-   *  (formulas included) and formats. `kinds`: what the Tables' columns hold. */
-  private async readOut(sheet: number, range: Range, shownRows: number[], columns: number[], kinds: Kinds): Promise<OutCell[][]> {
+   *  (formulas included) and formats. `kinds`: what the Tables' columns hold. `check` fails when what was
+   *  read is not what was meant. */
+  private async readOut(sheet: number, range: Range, shownRows: number[], columns: number[], kinds: Kinds, check?: (got: AreaRead) => void): Promise<OutCell[][]> {
     const area = await this.rpc.call("area_read", { sheet, range: gridRange(range) });
+    check?.(area);
     const { cells, numbers } = area;
     const styles = new Map((cells.styles ?? []).map((st) => [cellKey(st.row, st.column), st.style]));
     const ordinary = (r: number, c: number): OutCell => {
@@ -5041,7 +5157,7 @@ export class WorkbookScreen {
   /** Paste special waiting for the clipboard (see `pasteSpecial`). */
   private pendingPaste: PasteSpecial | null = null;
 
-  private async paste(at: Cell, text: string, html?: string, special?: PasteSpecial): Promise<void> {
+  private async paste(aim: Aim, at: Cell, text: string, html?: string, special?: PasteSpecial): Promise<void> {
     // The clipboard had something older when these keys were pressed: a copy of ours was under way.
     const waits = this.copying > 0, had = this.valueClip;
     await this.clipboardWork;
@@ -5071,42 +5187,42 @@ export class WorkbookScreen {
     const cells = ours ? null : typed ?? parsed?.cells ?? plain();
     const size = cells ? { rows: cells.length, columns: cells.reduce((n, r) => Math.max(n, r.length), 0) } : areaOf(ours!.range);
     if (size.rows * size.columns > this.maxEditCells) { this.refuse(tooMany); return; }
-    if (this.model.over(at.c, at.c + (transpose ? size.rows : size.columns) - 1)) {
+    if (aim.model.over(at.c, at.c + (transpose ? size.rows : size.columns) - 1)) {
       if (ours?.cut) { this.refuse("Nothing was moved: cut cells cannot move into a Table. Copy them instead."); return; }
       if (special && mode !== "values" && mode !== "all") { this.refuse("Nothing was pasted: a Table takes values only."); return; }
       // Plain text from outside may hold formulas for the ordinary cells beside the Table.
       const outside = !ours && !copied && !parsed && mode !== "values";
-      if (outside && cells!.some((r) => r.some((c) => c.value.startsWith("=")))) { await this.pasteTyped(at, cells!, transpose); return; }
-      await this.pasteValues(at, copied ?? cells ?? plain(), transpose, false, from);
+      if (outside && cells!.some((r) => r.some((c) => c.value.startsWith("=")))) { await this.pasteTyped(aim, at, cells!, transpose); return; }
+      await this.pasteValues(aim, at, copied ?? cells ?? plain(), transpose, false, from);
       return;
     }
-    if (ours) { await this.pasteCells(at, mode, transpose, special?.widths); return; }
-    if (typed) { await this.pasteForeign(at, typed, false, mode, transpose, false, {}, from); return; }
+    if (ours) { await this.pasteCells(aim, at, mode, transpose, special?.widths); return; }
+    if (typed) { await this.pasteForeign(aim, at, typed, false, mode, transpose, false, {}, from); return; }
     if (parsed) {
       // ⌘V takes their formulas when each reads only cells pasted with it; else they would read
       // other cells here than there, and their values paste. Paste special takes them all.
       const leaves = !special && parsed.cells.some((r, i) => r.some((c, j) => c.formula && !staysInside(c.formula, i, j, size.rows, size.columns)));
       const own = leaves ? parsed.cells.map((r) => r.map(({ formula: _, ...c }) => c)) : parsed.cells;
-      await this.pasteForeign(at, own, true, mode, transpose, leaves, { merged: parsed.merged, borders: parsed.borders, ...(special?.widths ? { widths: parsed.widths } : {}) });
+      await this.pasteForeign(aim, at, own, true, mode, transpose, leaves, { merged: parsed.merged, borders: parsed.borders, ...(special?.widths ? { widths: parsed.widths } : {}) });
       return;
     }
     // Text from other apps, one undo step. What starts with = is entered as if it was typed;
     // Paste special, Values keeps it as text.
     if (mode === "formats") { this.refuse("Nothing was pasted: the clipboard holds plain text, which has no formats."); return; }
-    if (mode !== "values" && cells!.some((r) => r.some((c) => c.value.startsWith("=")))) { await this.pasteTyped(at, cells!, transpose); return; }
-    await this.pasteForeign(at, cells!, false, "values", transpose);
+    if (mode !== "values" && cells!.some((r) => r.some((c) => c.value.startsWith("=")))) { await this.pasteTyped(aim, at, cells!, transpose); return; }
+    await this.pasteForeign(aim, at, cells!, false, "values", transpose);
   }
 
   /** Paste plain text with formulas in it, as if each cell was typed. What does not read as a
    *  formula stays text, and so does other text that typing would calculate (`+A1`, a phone
    *  number). */
-  private async pasteTyped(at: Cell, cells: PastedCell[][], transpose: boolean): Promise<void> {
+  private async pasteTyped(aim: Aim, at: Cell, cells: PastedCell[][], transpose: boolean): Promise<void> {
     if (!this.active) return;
     const index = this.active.index;
     let kept = 0;
     const own = await Promise.all(cells.map((row, i) => Promise.all(row.map(async (cell, j): Promise<PastedCell> => {
       const r = at.r + (transpose ? j : i), c = at.c + (transpose ? i : j), { value } = cell;
-      if (this.model.at(c)) return cell;
+      if (aim.model.at(c)) return cell;
       if (/^[+-]/.test(value) && !/^[+-]\s*[$€£¥₹]?\d[\d,]*(\.\d*)?(e[+-]?\d+)?%?$/i.test(value)) return { value: `'${value}` };
       if (!value.startsWith("=")) return cell;
       // A line of ==== in a pasted note is no formula.
@@ -5116,7 +5232,7 @@ export class WorkbookScreen {
       return { value: `'${value}` };
     }))));
     if (this.active?.index !== index) return;
-    await this.pasteValues(at, own, transpose, true);
+    await this.pasteValues(aim, at, own, transpose, true);
     if (kept) toast(`${formatCount(kept)} pasted cell${kept === 1 ? " starts" : "s start"} with = but ${kept === 1 ? "is not a formula" : "are not formulas"} this app can read, so ${kept === 1 ? "it stays" : "they stay"} text.`, "info", 8000);
   }
 
@@ -5130,8 +5246,8 @@ export class WorkbookScreen {
   /** Paste where a Table is under some of the cells: raw values (1234.5, not $1,234.50), into
    *  its records and the cells beside them, as one step. One value that does not fit its
    *  column, or a computed column, and nothing is pasted. `typed`: formulas are taken. */
-  private async pasteValues(at: Cell, cells: PastedCell[][], transpose: boolean, typed = false, from: SheetRange[] = []): Promise<void> {
-    const edits: GridEdit[] = [];
+  private async pasteValues(aim: Aim, at: Cell, cells: PastedCell[][], transpose: boolean, typed = false, from: SheetRange[] = []): Promise<void> {
+    const edits: GridEdit[] = [], { model } = aim;
     let r1 = at.r, c1 = at.c;
     cells.forEach((row, i) => row.forEach((cell, j) => {
       const r = at.r + (transpose ? j : i), c = at.c + (transpose ? i : j);
@@ -5139,14 +5255,15 @@ export class WorkbookScreen {
       c1 = Math.max(c1, c);
       let value = cell.value === "" ? null : cell.value;
       // Text stays text in an ordinary cell too: no formula, and no number made of "007".
-      if (value !== null && !typed && !this.model.at(c) && (value.startsWith("=") || (cell.text && /^[\s+\-'(.$€£\d]|^(true|false)$/i.test(value)))) value = `'${value}`;
+      if (value !== null && !typed && !model.at(c) && (value.startsWith("=") || (cell.text && /^[\s+\-'(.$€£\d]|^(true|false)$/i.test(value)))) value = `'${value}`;
       edits.push({ r, c, value, ...(from.length && value !== null ? { from: transpose ? from : [from[j]] } : {}) });
     }));
-    if (at.r === 0 && edits.length > 1 && edits.some((e) => this.model.at(e.c))) { this.refuse("Nothing was pasted: row 1 holds the column names. Paste from row 2 down."); return; }
+    if (at.r === 0 && edits.length > 1 && edits.some((e) => model.at(e.c))) { this.refuse("Nothing was pasted: row 1 holds the column names. Paste from row 2 down."); return; }
     if (!edits.length || !this.active) return;
     const sheet = this.active.index, before = this.grid.selection();
-    if (!await this.commitEdits(edits, false, "Nothing was pasted.")) return;
-    this.selectPasted(before, sheet, { row: at.r, column: at.c, rows: r1 - at.r + 1, columns: c1 - at.c + 1 });
+    if (!await this.commitEdits(edits, false, "Nothing was pasted.", aim)) return;
+    // They can be in other rows by now than those that were selected.
+    if (!aim.past) this.selectPasted(before, sheet, { row: at.r, column: at.c, rows: r1 - at.r + 1, columns: c1 - at.c + 1 });
     toast(`Pasted ${formatCount(edits.length)} cell${edits.length === 1 ? "" : "s"}`, "success");
   }
 
@@ -5154,7 +5271,7 @@ export class WorkbookScreen {
    *  `mode` says; one undo step. `transpose` swaps rows and columns (formulas from other
    *  apps are not transposed: their values are). `formulasLeft`: the clipboard had formulas
    *  this paste took as values. `shape`: its merged cells, borders and column widths. */
-  private async pasteForeign(at: Cell, cells: PastedCell[][], formats: boolean, mode: PasteMode = "all", transpose = false, formulasLeft = false, shape: PasteShape = {}, reads: SheetRange[] = []): Promise<void> {
+  private async pasteForeign(aim: Aim, at: Cell, cells: PastedCell[][], formats: boolean, mode: PasteMode = "all", transpose = false, formulasLeft = false, shape: PasteShape = {}, reads: SheetRange[] = []): Promise<void> {
     if (!this.active) return;
     const sheet = this.active.index;
     if (transpose) {
@@ -5172,7 +5289,7 @@ export class WorkbookScreen {
     if (!rows || !columns) return;
     if (rows * columns > this.maxEditCells) { this.refuse(`Nothing was pasted: that is more than ${formatCount(this.maxEditCells)} cells.`); return; }
     const before = this.grid.selection();
-    const layout = await this.pasteLayout(sheet, at.r, at.r + rows - 1);
+    const layout = await this.pasteLayout(sheet, at.r, at.r + rows - 1, aim);
     if (layout === null) return;
     const params = { sheet, row: at.r, column: at.c, cells, mode, layout, ...(reads.length ? { reads } : {}), ...(shape.merged?.length || shape.borders?.length || shape.widths?.some((w) => w) ? { shape } : {}) };
     if (!this.fitsMessage(rows * columns, { op: "sheet_paste_cells", ...params })) return;
@@ -5275,7 +5392,8 @@ export class WorkbookScreen {
     this.made = this.grid.still && makes && this.active ? { sheet: this.active.id, ...makes } : null;
     const { active } = this, refused = this.turnedDown + this.rpc.refused.count, others = this.othersMoved, { drops } = this.rpc;
     if (this.grid.still && !this.grid.keeping) this.movedSince = this.heardTo;
-    const lay = active && this.lay(active.id, this.grid.active.r);
+    // What waits is for what there is now, which can be later than the press.
+    const lay = active && this.lay(active.id, this.grid.active.r, { model: this.model, sheets: this.sheets, listedAt: this.listedAt });
     /** Why what waits is for no cell that is known, if it is not. */
     const lost = async () => {
       if (this.turnedDown + this.rpc.refused.count !== refused) return this.rpc.refused.why || "The rows or columns were not moved";
@@ -5406,7 +5524,7 @@ export class WorkbookScreen {
 
   /** Paste the copied (or cut) cells at `at`: formulas are translated, cut cells move (to
    *  this or another sheet of the workbook). */
-  private async pasteCells(at: Cell, mode: PasteMode, transpose: boolean, widths = false): Promise<void> {
+  private async pasteCells(aim: Aim, at: Cell, mode: PasteMode, transpose: boolean, widths = false): Promise<void> {
     const clip = this.clip;
     if (!clip || !this.active) return;
     const sheet = this.active.index;
@@ -5420,21 +5538,22 @@ export class WorkbookScreen {
         if (mode !== "all" || transpose) { this.refuse("Nothing was pasted: paste special applies to copied cells. Cut cells move as they are."); return; }
         const other = clip.sheet !== sheet;
         const layout = other
-          ? await this.pasteLayout(sheet, at.r, at.r + source.rows - 1)
-          : await this.pasteLayout(sheet, Math.min(source.row, at.r), Math.max(source.row, at.r) + source.rows - 1);
+          ? await this.pasteLayout(sheet, at.r, at.r + source.rows - 1, aim)
+          : await this.pasteLayout(sheet, Math.min(source.row, at.r), Math.max(source.row, at.r) + source.rows - 1, aim);
         if (layout === null) return;
+        // Within a sheet the server hears only how the cells lie now.
+        if (!other && clip.layout !== layout) throw Object.assign(new RpcError("rows, columns or cells of the sheet were inserted, deleted or moved since you cut these; cut them again", "conflict"), { moved: true });
         area = await this.filled(sheet, { ...source, row: at.r, column: at.c }, (made) => this.rpc.request("sheet_move", {
           sheet, source, row: at.r, column: at.c, layout,
-          ...(other ? { from_sheet: clip.sheet, ...(clip.layout !== undefined ? { source_layout: clip.layout } : {}) } : {}),
+          ...(other ? { from_sheet: clip.sheet } : {}), source_layout: other ? clip.layout : undefined,
         }, { made }));
         this.clip = null;
         this.grid.setCopied(null);
       } else {
-        const layout = await this.pasteLayout(sheet, at.r, at.r + (transpose ? source.columns : source.rows) - 1);
+        const layout = await this.pasteLayout(sheet, at.r, at.r + (transpose ? source.columns : source.rows) - 1, aim);
         if (layout === null) return;
         area = await this.filled(sheet, { row: at.r, column: at.c, rows: transpose ? source.columns : source.rows, columns: transpose ? source.rows : source.columns }, (made) => this.rpc.request("sheet_paste", {
-          from_sheet: clip.sheet, source, sheet, row: at.r, column: at.c, mode, transpose, layout, ...(widths ? { widths } : {}),
-          ...(clip.layout !== undefined ? { source_layout: clip.layout } : {}),
+          from_sheet: clip.sheet, source, sheet, row: at.r, column: at.c, mode, transpose, layout, source_layout: clip.layout, ...(widths ? { widths } : {}),
         }, { made }));
       }
       this.selectPasted(before, sheet, area);
@@ -5454,8 +5573,10 @@ export class WorkbookScreen {
     const work = (async () => {
       if (readOnly(this.role)) { this.refuse("Nothing was cut: you can only view this workbook."); return; }
       if (this.overTable("Cut")) return;
+      const had = this.clip;
       await this.copyNow(this.grid.selection());
-      if (this.clip) {
+      // Not the cells of an earlier copy, when these were not copied.
+      if (this.clip && this.clip !== had) {
         this.clip.cut = true;
         toast("Cut. Paste to move these cells, on this or another sheet; formulas that refer to them follow.");
       }
@@ -5497,13 +5618,13 @@ export class WorkbookScreen {
   /** Paste the clipboard at `at` as `mode` says. The page reads the clipboard when the
    *  browser lets it; otherwise cells copied here paste, and else the next ⌘V does. */
   private async pasteSpecial(at: Cell, special: PasteSpecial): Promise<void> {
-    const { mode, transpose, widths } = special;
+    const { mode, transpose, widths } = special, { aim } = this;
     // Back to the grid from the menu (Safari does not focus a clicked menu item).
     this.grid.focus();
     if (this.copying) await this.clipboardWork;
     const read = await readClipboard();
-    if (read && (read.text || read.html)) { await this.paste(at, read.text, read.html, special); return; }
-    if (this.clip && !this.clip.cut) { if (!this.viewOnly()) await this.pasteCells(at, mode, transpose, widths); return; }
+    if (read && (read.text || read.html)) { await this.paste(aim, at, read.text, read.html, special); return; }
+    if (this.clip && !this.clip.cut) { if (!this.viewOnly()) await this.pasteCells(aim, at, mode, transpose, widths); return; }
     this.pendingPaste = special;
     const key = navigator.platform.toLowerCase().includes("mac") ? "⌘V" : "Ctrl+V";
     this.grid.showNote(`Press ${key} to paste ${WorkbookScreen.PASTE_LABELS[mode]}${transpose ? ", transposed" : widths ? " and the column widths" : ""}: this browser lets the page read the clipboard only from a paste.`,
@@ -5521,7 +5642,7 @@ export class WorkbookScreen {
       const r0 = Math.max(1, s.r0), r1 = Math.min(s.r1, this.here()!.lastRow);
       if (r0 === r1 && r0 === 1) { toast("There is no row above to fill down from"); return; }
       const from = r0 === r1 ? r0 - 1 : r0;
-      await this.fillColumn({ ...s, r0: from, r1: from }, { ...s, r0: from, r1 }, false);
+      await this.fillColumn(this.aim, { ...s, r0: from, r1: from }, { ...s, r0: from, r1 }, false);
       return;
     }
     let area = areaOf(s);
@@ -5566,19 +5687,21 @@ export class WorkbookScreen {
   }
 
   /** Fill records of one Table column: `target` holds `source` and the rows to fill above or
-   *  below it. They are named by id as they are on screen now. */
-  private async fillColumn(source: Range, target: Range, series: boolean): Promise<boolean> {
-    const area = this.model.at(source.c0)!;
+   *  below it. They are the records that the person saw there, and named by id. */
+  private async fillColumn(aim: Aim, source: Range, target: Range, series: boolean): Promise<boolean> {
+    const area = aim.model.at(source.c0);
+    if (!area) { this.moved(SHEET_MOVED); return false; }
     const clip = (r: number) => Math.max(1, Math.min(area.lastRow, r));
     const s0 = clip(source.r0), s1 = clip(source.r1), t0 = clip(target.r0), t1 = clip(target.r1);
     const up = t0 < s0;
     if (!up && t1 <= s1) return false;
-    const { view_id } = area.info, column = area.column(source.c0)!.name;
+    const column = area.column(source.c0)!.name;
     return this.inTableOrder(async (made) => {
-      const ids = await this.recordIds(area, t0, t1);
+      const now = this.model.named(area.name) ?? area, { view_id } = now.info;
+      const ids = await this.recordIds(now, t0, t1, aim);
       if (!ids) return false;
       try {
-        await this.rpc.request("table_fill", { view_id, column, source: ids.slice(s0 - t0, s1 - t0 + 1), target: up ? ids.slice(0, s0 - t0) : ids.slice(s1 - t0 + 1), up, series }, { made });
+        await this.rpc.request("table_fill", { view_id, column, source: among(ids, s0 - t0, s1 - t0 + 1), target: up ? among(ids, 0, s0 - t0) : among(ids, s1 - t0 + 1), up, series }, { made });
         this.personEdited({ row: t0, column: source.c0, rows: t1 - t0 + 1, columns: 1 });
         await this.refreshSheet(true);
         return true;
@@ -5597,7 +5720,7 @@ export class WorkbookScreen {
     if (this.model.over(target.c0, target.c1)) {
       const why = this.model.over(source.c0, source.c1) ? this.noTableFill(target) : "A fill stops at the edge of a Table.";
       if (why) this.refuse(why);
-      if (why || !await this.fillColumn(source, target, true)) back();
+      if (why || !await this.fillColumn(this.aim, source, target, true)) back();
       return;
     }
     const t = areaOf(target);
@@ -5913,7 +6036,7 @@ export class WorkbookScreen {
 
   /** The open sheet, its selected ordinary cells and the layout they are shown in; null when no
    *  sheet is open, a Table is under the selection, or the layout is out of date. */
-  private selectedSheetArea(what: string, range?: Range): { sheet: number; area: CellArea; layout: number } | null {
+  private selectedSheetArea(what: string, range?: Range): { sheet: number; area: CellArea; layout: Seen<number> } | null {
     const sel = { ...range ?? this.grid.selection() };
     if (!this.active || this.overTable(what, sel.c0, sel.c1)) return null;
     const sheet = this.active.index;
@@ -5933,7 +6056,7 @@ export class WorkbookScreen {
   private async applyStyle(patch: StylePatch | null): Promise<void> {
     const sel = this.grid.selection();
     const area = this.model.over(sel.c0, sel.c1);
-    if (area) { await this.formatColumns(area, patch, sel); return; }
+    if (area) { await this.formatColumns(area, patch, this.columnNames(area, sel)); return; }
     const at = this.selectedSheetArea("This format");
     if (!at) return;
     const { sheet, area: cells, layout } = at;
@@ -5949,17 +6072,22 @@ export class WorkbookScreen {
     }
   }
 
-  /** Format the selected columns of a Table, each for every row; null clears their formats. */
-  private async formatColumns(area: TableArea, patch: StylePatch | null, sel: Range): Promise<void> {
+  /** The columns of a Table that the person saw in `sel`. */
+  private columnNames(area: TableArea, sel: Range): string[] {
+    const was = this.aim.table(area) ?? area;
+    return was.info.columns.filter((_, i) => was.c0 + i >= sel.c0 && was.c0 + i <= sel.c1).map((c) => c.name);
+  }
+
+  /** Format these columns of a Table, each for every row; null clears their formats. */
+  private async formatColumns(area: TableArea, patch: StylePatch | null, names: string[]): Promise<void> {
     if (readOnly(this.role)) { this.refuse("You can only view this workbook."); return; }
     const formats = { ...area.presentation.formats }, styles = { ...area.presentation.styles };
     const { num_fmt: code = patch ? undefined : "", ...text } = patch ?? {};
-    for (let c = Math.max(sel.c0, area.c0); c <= Math.min(sel.c1, area.c1); c++) {
-      const name = area.column(c)!.name, next = columnStyle({ ...styles[name], ...text } as CellStyle);
+    for (const name of names) {
+      const next = columnStyle({ ...styles[name], ...text } as CellStyle);
       if (patch && next) styles[name] = next; else delete styles[name];
     }
-    for (let c = Math.max(sel.c0, area.c0); c <= Math.min(sel.c1, area.c1); c++) {
-      const name = area.column(c)!.name;
+    for (const name of names) {
       if (code === undefined) break;
       const f = formatFromCode(code, formats[name]);
       if (f === undefined) { this.refuse(`Nothing changed: a Table's column takes formats such as #,##0.00, 0, 0.0%, $#,##0.00, [$€]#,##0.00 or yyyy-mm-dd, not ${code}.`); return; }
@@ -5992,7 +6120,7 @@ export class WorkbookScreen {
     if (!table && !at) return;
     const cell = this.model.cell(r, c), name = table?.column(c)?.name ?? "";
     const style = table ? { ...table.presentation.styles?.[name], num_fmt: codeOfFormat(table.presentation.formats[name]) || undefined } as CellStyle : this.model.cells.style(r, c);
-    const sheet = this.active.index, area = areaOf(sel);
+    const sheet = this.active.index, area = areaOf(sel), names = table ? this.columnNames(table, sel) : [];
     openFormatCells({
       rpc: this.rpc, sheet, row: r, column: c, text: cell?.text ?? "", align: cell?.align ?? "left", style, table: !!table,
       name: table ? (sel.c0 === sel.c1 ? `column ${name}` : `columns of ${table.name}`) : areaText(area),
@@ -6001,7 +6129,7 @@ export class WorkbookScreen {
       merged: !!this.sheetLayout?.merged.some((m) => m.row <= r && r < m.row + m.rows && m.column <= c && c < m.column + m.columns),
       apply: async (format) => {
         if (this.active?.index !== sheet) return "Another sheet is open now. Nothing was changed.";
-        if (table) { if (format.style) await this.formatColumns(table, format.style, sel); this.formatBarEl.sync?.(); return null; }
+        if (table) { if (format.style) await this.formatColumns(table, format.style, names); this.formatBarEl.sync?.(); return null; }
         const heights = format.style ? this.grownRows(at!.area, format.style) : [];
         try {
           await this.rpc.call("sheet_format_cells", { sheet, area: at!.area, format: { ...format, ...(heights.length ? { heights } : {}) }, layout: at!.layout });
@@ -6364,7 +6492,8 @@ export class WorkbookScreen {
       isText: (r, c) => !!this.model.cells.cell(r, c)?.[0] && this.model.cells.number(r, c) === null,
       edit: (text, from, to) => { this.grid.focus(); this.grid.startEdit(this.look.shown(text, this.grid.active.r, this.grid.active.c)); const field = this.grid.editField(); if (field && field.value === text) field.setSelectionRange(from, to); this.updateReferenceHints(); },
       settled: () => this.inSheetOrder(() => this.afterUndo()),
-      commit: (edits) => this.commitEdits(edits),
+      aim: () => this.aim,
+      commit: (edits, aim) => this.commitEdits(edits, false, "", aim),
       layout: (sheet, r0, r1) => this.shownLayout(sheet, r0, r1),
       over: (c0, c1) => this.model.over(c0, c1), table: () => this.table(),
       setView: (area, view) => this.setView(area, view),
@@ -6594,7 +6723,7 @@ export class WorkbookScreen {
       if (this.active?.index !== sheet) return;
       if (!list.values.length) { toast("The list for this cell is empty"); return; }
       const now = this.model.editText(r, c);
-      const set = (value: string) => { this.grid.focus(); if (value !== now) void this.commitEdits([{ r, c, value, base: this.model.base(r, c) }]); };
+      const set = (value: string) => { this.grid.focus(); if (value !== now) void this.commitEdits([{ r, c, value }]); };
       const several = area ? undefined : this.ruleView.list(r, c);
       if (several?.several) {
         pickSeveral({ label: `Values for ${columnLetter(c)}${r + 1}`, values: list.values, now: valuesIn(several, now), left: box.left, top: box.bottom + 2, above: box.top - 2, done: (v) => set(v.join(", ")), focus: () => this.grid.focus() });
@@ -6681,7 +6810,13 @@ export class WorkbookScreen {
     if (!this.active) return;
     const sheet = this.active.index;
     const people = await loadPeople(this.rpc);
-    if (!await commentDialog(`Comment on ${columnLetter(column)}${row + 1}`, people, (text, mentions) => this.rpc.call("add_comment", { sheet, row, column, text, mentions }))) return;
+    const send = async (text: string, mentions: string[]) => {
+      // On a Table it is for the record, which can be in another row by now.
+      const area = this.model.at(column), now = area?.isRecord(row) ? this.rowNow(area, row, this.aim) : { r: row };
+      if (!now) throw this.gone(ROWS_MOVED, true);
+      return this.rpc.call("add_comment", { sheet, row: now.r, column, text, mentions });
+    };
+    if (!await commentDialog(`Comment on ${columnLetter(column)}${row + 1}`, people, send)) return;
     this.openComments();
     await this.loadComments();
   }
@@ -7063,21 +7198,19 @@ export class WorkbookScreen {
 
   /** Insert cells and Delete cells over a table: they are whole rows of it. */
   private async tableRows(what: "insert" | "delete", area: TableArea): Promise<void> {
-    const sel = this.grid.selection(), first = Math.max(1, sel.r0), last = Math.min(sel.r1, area.lastRow), count = last - first + 1;
+    const { aim } = this, sel = this.grid.selection(), first = Math.max(1, sel.r0), last = Math.min(sel.r1, (aim.table(area) ?? area).lastRow), count = last - first + 1;
     if (sel.c0 < area.c0 || sel.c1 > area.c1) { this.refuse(`Some of these cells belong to the table “${area.name}”. Select cells inside the table, or cells outside it.`); return; }
     const locked = area.readOnly ? this.connectedNote(area) : count < 1 ? `Select rows of the table “${area.name}” first.` : what === "insert" && !area.canAppend ? `The table “${area.name}” is sorted or filtered. Clear that to insert rows.` : null;
     if (locked) { this.refuse(locked); return; }
-    const { view_id, view_rev } = area.info, n = `${formatCount(count)} ${count === 1 ? "row" : "rows"}`;
+    const n = `${formatCount(count)} ${count === 1 ? "row" : "rows"}`;
     await this.rearranging(() => this.inTableOrder(async (made) => {
       try {
         if (what === "insert") {
-          const generation = this.shownGeneration(area, first, first);
-          if (generation === null) return;
-          await this.rpc.request("insert_rows", { view_id, view_rev, ...(generation !== undefined ? { generation } : {}), at: first - 1, count }, { made });
+          if (!await this.insertRecords(area, first, count, false, made, aim)) return;
         } else {
-          const records = await this.recordIds(area, first, last);
+          const records = await this.recordIds(area, first, last, aim);
           if (!records) return;
-          await this.rpc.request("delete_rows", { view_id, start: first - 1, count, records }, { made });
+          await this.rpc.request("delete_rows", { view_id: area.info.view_id, start: first - 1, count, records, generation: undefined }, { made });
         }
         await this.refreshSheet(true);
         toast(`${n} ${what === "insert" ? "inserted in" : "deleted from"} the table “${area.name}”.`, "success", 5000, this.back());
@@ -7103,20 +7236,13 @@ export class WorkbookScreen {
         if ((e as RpcError).code === "conflict") await this.refreshSheet(true);
       }
     };
-    const insert = async (at: number) => {
-      // Positions name rows only in the arrangement they were read in.
-      const row = Math.max(1, Math.min(at, area.lastRow));
-      const generation = this.shownGeneration(area, row, row);
-      if (generation === null) return;
-      const { view_id, view_rev } = area.info;
-      await this.rearranging(() => this.inTableOrder((made) => run(() => this.rpc.request("insert_rows", { view_id, view_rev, ...(generation !== undefined ? { generation } : {}), at: at - 1, count: 1 }, { made }))), { r0: at, r1: at, c0: area.c0, c1: area.c1 });
-    };
-    // The records on screen now, by id: never whatever is at their positions later.
-    const remove = () => this.rearranging(() => this.inTableOrder(async (made) => {
-      const { view_id } = area.info;
-      const records = await this.recordIds(area, first, last);
-      if (records) await run(() => this.rpc.request("delete_rows", { view_id, start: first - 1, count, records }, { made }));
-    }));
+    const added = (at: number, add: (made: number) => Promise<unknown>) => this.rearranging(() => this.inTableOrder((made) => run(() => add(made))), { r0: at, r1: at, c0: area.c0, c1: area.c1 });
+    const insert = (row: number, after: boolean) => { const { aim } = this; return added(after ? row + 1 : row, (made) => this.insertRecords(area, row, 1, after, made, aim)); };
+    // The records that were on screen when the menu opened, by id: never whatever is at their positions later.
+    const remove = () => { const { aim } = this; return this.rearranging(() => this.inTableOrder(async (made) => {
+      const records = await this.recordIds(area, first, last, aim);
+      if (records) await run(() => this.rpc.request("delete_rows", { view_id: area.info.view_id, start: first - 1, count, records, generation: undefined }, { made }));
+    })); };
     const none = count < 1 && "No row of the table is selected";
     showMenu([
       { label: "Copy", hint: "⌘C", action: () => this.copy(sel) },
@@ -7124,14 +7250,14 @@ export class WorkbookScreen {
       "sep",
       // A connected Table takes new rows at its end, where they wait to be sent.
       ...(area.writeBack ? [{ label: "Add a row at the end", disabled: place, action: async () => {
-        await insert(last + 1);
+        await added(last + 1, (made) => this.rpc.request("insert_rows", { view_id: area.info.view_id, view_rev: area.info.view_rev, generation: undefined, at: last, count: 1 }, { made }));
         // It waits after the last row: bring it into view.
         const now = this.model.named(area.name);
         await now?.loadDrafts();
         if (now) this.grid.select({ r: now.lastRow, c: now.c0 });
       } }] : [
-        { label: "Insert row above", disabled: place || none, action: () => insert(first) },
-        { label: "Insert row below", disabled: place || none, action: () => insert(last + 1) },
+        { label: "Insert row above", disabled: place || none, action: () => insert(first, false) },
+        { label: "Insert row below", disabled: place || none, action: () => insert(last, true) },
       ]),
       { label: count > 1 ? `Delete ${formatCount(count)} rows` : "Delete row", danger: true, disabled: locked || none, action: remove },
       "sep",
@@ -7142,9 +7268,10 @@ export class WorkbookScreen {
 
   private pasteItem(sel: Range): Exclude<MenuItem, "sep"> {
     return { label: "Paste", hint: "⌘V", action: async () => {
+      const { aim } = this;
       if (this.copying) await this.clipboardWork;
       const read = await readClipboard();
-      if (read) void this.paste({ r: sel.r0, c: sel.c0 }, read.text, read.html);
+      if (read) void this.paste(aim, { r: sel.r0, c: sel.c0 }, read.text, read.html);
       else this.refuse("Paste with ⌘V: this browser does not let the page read the clipboard from a menu.");
     } };
   }
@@ -7316,10 +7443,10 @@ export class WorkbookScreen {
       ...(table ? [] : [
         { label: "Turn sheet into a table", icon: "table" as const, hint: "First row has column names", action: async () => {
           if (!this.leaveTyped()) return;
-          const since = this.chosen;
+          const since = this.chosen, { aim } = this;
           await this.whileAway({ ...MADE, why: "the table was still being made" }, async () => {
             if (!await this.saved()) return false;
-            const info = await this.rpc.call("sheet_to_table", { sheet: s.index, name: s.name, layout: s.layout });
+            const info = await this.rpc.call("sheet_to_table", { sheet: s.index, name: s.name, layout: aim.layout(s.id) ?? undefined });
             const went = await this.openMade(info.name, since);
             toast(`Created table ${info.name} (${formatCount(info.row_count)} rows)`, "success");
             return went;
@@ -7488,12 +7615,12 @@ export class WorkbookScreen {
   private async deleteSheet(s: SheetInfo): Promise<void> {
     // The places of the sheets change: what is still being saved is saved first.
     this.leaveTyped();
-    const made = nextTurn();
+    const made = nextTurn(), { aim } = this;
     await this.saved();
     this.ourTurn = Date.now() + 60_000;
     for (const t of s.tables ?? []) await this.rpc.request("drop_table", { table: t.name }, { made });
     const left = s.tables?.length ? (await this.rpc.call("sheets")).find((x) => x.id === s.id) : s;
-    if (left) await this.rpc.request("sheet_delete", { sheet: left.index, layout: left.layout }, { made });
+    if (left) await this.rpc.request("sheet_delete", { sheet: left.index, layout: left === s ? aim.layout(s.id) ?? undefined : sure(left.layout, "its tables were just dropped") }, { made });
     // The one shown next is there when the question closes.
     await this.loadItems();
     this.ourTurn = Date.now() + 2000;
@@ -7872,7 +7999,7 @@ export class WorkbookScreen {
         break;
       case "table_view_changed":
         // Someone sorted or filtered: everyone sees the same view.
-        if (e.origin !== this.rpc.session) await this.refreshSheet();
+        if (e.origin !== this.rpc.session) await this.refreshSheet(true);
         break;
       case "sheet_changed":
         if (e.sheet === null) this.calculation.soon(); else this.calculation.changed();
@@ -7940,6 +8067,12 @@ export class WorkbookScreen {
         break;
       case "tables_changed":
         await this.loadItems();
+        // An import, or changes of an agent that somebody accepted: cells and records can be others too.
+        if (e.origin !== this.rpc.session) {
+          this.model.cells.refresh();
+          for (const t of this.model.tables) t.cache.refresh();
+          this.grid.invalidate();
+        }
         break;
     }
   }

@@ -79,6 +79,7 @@ export class TableArea {
 
   constructor(public info: SheetTableInfo, sheet: () => number, private rpc: Rpc, private hooks: SheetModelHooks) {
     const read: FetchRpc = {
+      revisions: rpc.revisions,
       call: async (_op, p) => {
         const from = p.column_start ?? 0;
         const blocks = await rpc.call("sheet_table_fetch", {
@@ -102,6 +103,9 @@ export class TableArea {
     this.cache.rows = info.row_count;
     if (this.writeBack) void this.loadDrafts();
   }
+
+  /** This Table as it is shown now (see `SheetModel.picture`). */
+  picture(): TableArea { return Object.assign(Object.create(TableArea.prototype) as TableArea, this, { cache: this.cache.picture() }); }
 
   /** Read again what waits to be sent; done when the newest answer is in. */
   loadDrafts(): Promise<void> { return this.reading = this.readDrafts(); }
@@ -223,6 +227,22 @@ export class SheetModel {
 
   constructor(private rpc: Rpc, private hooks: SheetModelHooks) {
     this.cells = new SheetCache(rpc, hooks.loaded, hooks.error);
+  }
+
+  /** What is shown of the sheet now. Nothing that is read or written later changes it. */
+  picture(): SheetModel {
+    return Object.assign(Object.create(SheetModel.prototype) as SheetModel, this, { cells: this.cells.picture(), tables: this.tables.map((a) => a.picture()) });
+  }
+
+  /** Somebody else made this change: to the records of `table`, to ordinary cells, or to any of both. */
+  changed(revision: number, what: { table: string } | "cells" | "all"): void {
+    if (typeof what === "string") this.cells.theirs = Math.max(this.cells.theirs, revision);
+    for (const a of this.tables) if (what === "all" || (typeof what === "object" && a.name === what.table)) a.cache.theirs = Math.max(a.cache.theirs, revision);
+  }
+
+  /** Whether somebody else changed something since `was`, a picture of this, was on the screen. */
+  changedSince(was: SheetModel): boolean {
+    return this.cells.theirs > was.cells.upTo || was.tables.some((a) => (this.named(a.name)?.cache.theirs ?? Infinity) > a.cache.upTo);
   }
 
   /** Show `info`'s sheet from scratch, or nothing. */

@@ -7,6 +7,7 @@ import type { Grid, Range } from "./grid";
 import { codeOfFormat, formatFromCode } from "./presentation";
 import type { CellArea, CellStyle, Column, ColumnColorRule, DisplayFormat, PastedCell, Presentation } from "./protocol";
 import type { TableArea } from "./sheetmodel";
+import type { Seen } from "./aim";
 import type { Rpc } from "./api";
 import { nextTurn } from "./cache";
 import { conditionsFor } from "./shell/columnrules";
@@ -20,7 +21,8 @@ interface PainterHost {
   indexOf(id: number): number | null;
   /** The Table with a column among these, if any. */
   over(c0: number, c1: number): TableArea | undefined;
-  layout(sheet: number, r0: number, r1: number): Promise<number | null>;
+  /** How the rows lay that the person sees now; null when that is out of date, which is said. */
+  layout(sheet: number, r0: number, r1: number): Promise<Seen<number> | null>;
   /** Why a paint of this many cells, sent as this, is too large, or null. */
   tooLarge(cells: number, frame: unknown): string | null;
   /** Run a change of the sheet after the ones before it. */
@@ -39,7 +41,7 @@ interface Source {
   sheet: number;
   range: Range;
   area: CellArea;
-  layout: number | null;
+  layout: Seen<number> | null;
   /** A Table's columns: the number format, text format and colour rules of each. */
   columns: ColumnLook[] | null;
 }
@@ -126,27 +128,28 @@ export class FormatPainter {
   private paint(): void {
     const source = this.source, at = this.host.sheet();
     if (!source || !at) return;
-    const target = this.host.grid().selection(), once = !this.stays, made = nextTurn();
+    const to = this.host.grid().selection(), once = !this.stays, made = nextTurn(), { area } = source;
+    // One cell stands for as many as were copied.
+    const target = to.r0 === to.r1 && to.c0 === to.c1 ? { ...to, r1: to.r0 + area.rows - 1, c1: to.c0 + area.columns - 1 } : { ...to };
+    // Taken now: what was selected is painted, wherever it is once the paints before this one are done.
+    const table = this.host.over(target.c0, target.c1), layout = table ? null : this.host.layout(at.index, target.r0, target.r1);
+    const names = table ? table.info.columns.slice(Math.max(0, target.c0 - table.c0), target.c1 - table.c0 + 1).map((c) => c.name) : [];
+    layout?.catch(() => undefined);
     if (once) this.stop();
     this.queue = this.queue.then(async () => {
       try {
-        const done = await this.apply(source, at.id, target, made);
+        const done = await (table ? this.paintTable(source, table, names, Math.max(0, table.c0 - target.c0)) : this.apply(source, at.id, target, await layout, made));
         if (done && this.source === source) this.show(`Painted ${done}. Stays on until Esc`);
       } catch (e) { await this.host.failed(e); }
     });
   }
 
-  /** `made`: when the person painted. Nobody checks what look the cells have by then. */
-  private async apply(source: Source, sheetId: number, to: Range, made: number): Promise<string | null> {
-    const sheet = this.host.indexOf(sheetId), from = this.host.indexOf(source.sheet);
-    if (sheet === null || from === null) { this.host.refuse("Nothing was painted: the sheet is gone."); return null; }
-    const { area } = source, one = to.r0 === to.r1 && to.c0 === to.c1;
-    // One cell stands for as many as were copied.
-    const target = one ? { ...to, r1: to.r0 + area.rows - 1, c1: to.c0 + area.columns - 1 } : { ...to };
-    const table = this.host.over(target.c0, target.c1);
-    if (table) return this.paintTable(source, from, table, target);
+  /** `layout`: how the cells lay when the person painted them, and `made`: when that was. Nobody checks what look the
+   *  cells have by then. */
+  private async apply(source: Source, sheetId: number, target: Range, layout: Seen<number> | null, made: number): Promise<string | null> {
+    const sheet = this.host.indexOf(sheetId), from = this.host.indexOf(source.sheet), { area } = source;
+    if (sheet === null || from === null) return this.gone();
     const size = areaOf(target), cells = size.rows * size.columns;
-    const layout = await this.host.layout(sheet, target.r0, target.r1);
     if (layout === null) return null;
     if (!source.columns) {
       // A smaller selection takes the first of the copied cells; over a larger one the server
@@ -154,7 +157,7 @@ export class FormatPainter {
       const cut = { ...area, rows: Math.min(area.rows, size.rows), columns: Math.min(area.columns, size.columns) };
       const large = this.host.tooLarge(cells, null);
       if (large) { this.host.refuse(large); return null; }
-      await this.host.inOrder(() => this.host.rpc().request("sheet_paste", { from_sheet: from, source: cut, sheet, row: size.row, column: size.column, rows: size.rows, columns: size.columns, mode: "formats", layout, ...(source.layout !== null ? { source_layout: source.layout } : {}) }, { made }));
+      await this.host.inOrder(() => this.host.rpc().request("sheet_paste", { from_sheet: from, source: cut, sheet, row: size.row, column: size.column, rows: size.rows, columns: size.columns, mode: "formats", layout, source_layout: source.layout ?? undefined }, { made }));
     } else {
       // The copied cells are repeated over the larger selection, in one change.
       const pattern = [source.columns.map((c): PastedCell => ({ value: "", ...(c.code || c.style ? { style: { ...c.style, ...(c.code ? { num_fmt: c.code } : {}) } } : {}) }))];
@@ -171,6 +174,8 @@ export class FormatPainter {
     return address(target);
   }
 
+  private gone(): null { this.host.refuse("Nothing was painted: the sheet is gone."); return null; }
+
   /** A block's styles as the server has them: what is out of view is not on this page. */
   private async styles(sheet: number, a: CellArea): Promise<(CellStyle | undefined)[][]> {
     const block = await this.host.rpc().call("sheet_fetch", { sheet, row_start: a.row, row_count: a.rows, column_start: a.column, column_count: a.columns });
@@ -179,15 +184,18 @@ export class FormatPainter {
     return out;
   }
 
-  /** A Table's columns take the formats, each for every row. */
-  private async paintTable(source: Source, from: number, table: TableArea, to: Range): Promise<string | null> {
+  /** These columns of a Table take the formats, each for every row. `skip`: as many columns were selected before the
+   *  first of them. */
+  private async paintTable(source: Source, table: TableArea, names: string[], skip: number): Promise<string | null> {
+    const from = this.host.indexOf(source.sheet);
+    if (from === null) return this.gone();
     const columns = source.columns ?? (await this.styles(from, { ...source.area, rows: 1 }))[0].map((s): ColumnLook => ({ code: s?.num_fmt ?? "", style: columnStyle(s) }));
     const formats = { ...table.presentation.formats }, styles = { ...table.presentation.styles };
     let colors = [...(table.presentation.colors ?? [])];
-    const c0 = Math.max(to.c0, table.c0), c1 = Math.min(to.c1, table.c1);
-    let painted = 0;
-    for (let c = c0; c <= c1; c++) {
-      const col = table.column(c)!, { code, format, style, rules, table: from } = columns[(c - to.c0) % columns.length];
+    const painted: string[] = [];
+    for (const [i, name] of names.entries()) {
+      const col = table.info.columns.find((c) => c.name === name), { code, format, style, rules, table: from } = columns[(skip + i) % columns.length];
+      if (!col) continue;
       const next = format ?? formatFromCode(code, formats[col.name]);
       // A number format that a column cannot have, or that does not suit it, stays behind.
       if (next && suits(next, col)) formats[col.name] = { ...next }; else if (next === null) delete formats[col.name];
@@ -196,10 +204,11 @@ export class FormatPainter {
         const fits = conditionsFor(col), number = isNumericKind(col.kind);
         colors = [...colors.filter((x) => x.column !== col.name), ...rules.filter((x) => (x.condition === "scale" || x.condition === "bar" ? number : fits.includes(x.condition)) && (x.condition !== "formula" || from === table.name)).map((x) => ({ ...x, column: col.name }))];
       }
-      painted++;
+      painted.push(name);
     }
-    if (!painted) return null;
+    if (!painted.length) return null;
     await this.host.saveLook(table, { formats, styles, colors });
-    return c0 === c1 ? table.column(c0)!.name : `${columnLetter(c0)}:${columnLetter(c1)}`;
+    const place = (name: string) => columnLetter(table.c0 + table.info.columns.findIndex((c) => c.name === name));
+    return painted.length === 1 ? painted[0] : `${place(painted[0])}:${place(painted[painted.length - 1])}`;
   }
 }

@@ -351,6 +351,12 @@ export function carriedOut(opener: HTMLElement | null): void {
   if (opener && document.activeElement === opener && !openMenu) opener.dispatchEvent(new CustomEvent("carriedout", { bubbles: true }));
 }
 
+/** A menu opens (`menuopens`), or what was chosen in it is about to be done (`menuruns`): an event at what opened it
+ *  says so. What is chosen is for what the page showed when the menu opened: false when a listener says that this is
+ *  not there any more. */
+const tellMenu = (type: "menuopens" | "menuruns", opener: HTMLElement | null): boolean =>
+  (opener?.isConnected ? opener : document.body).dispatchEvent(new CustomEvent(type, { bubbles: true, cancelable: true }));
+
 interface MenuOptions {
   /** ArrowLeft / ArrowRight in the menu: move to the neighbouring menu of a menu bar. */
   onArrow?: (direction: -1 | 1) => void;
@@ -505,9 +511,12 @@ const SIDE_MIN = 228;
 export function showMenu(items: MenuItem[], x: number, y: number, opts: MenuOptions = {}): void {
   closeMenu();
   menuOpener = currentOpener();
+  tellMenu("menuopens", menuOpener);
   const act = (item: Exclude<MenuItem, "sep">) => {
     const opener = menuOpener;
     closeMenu();
+    // The options of a form control are for nothing on the page.
+    if (!opts.listbox && !tellMenu("menuruns", opener)) return;
     intoPanel(item.action);
     // "…" says that a question comes first.
     if (!item.label.endsWith("…")) carriedOut(opener);

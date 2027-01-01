@@ -188,6 +188,8 @@ export interface GridHandlers {
    *  `held`: what comes next is given up too, and added to this, until the person says to go on (see
    *  `goOn`). A call without it after such ones is the last. */
   notEntered?(entries: string[], commands: boolean, why?: string, pressed?: Cell, held?: boolean): void;
+  /** What the person did before is carried out now: it is for what the cells show now. */
+  again?(): void;
   /** Cells are pressed while rows are being moved: tells later whether they show the same. */
   seen?(range: Range, on: PressedOn): () => boolean;
   /** Whether somebody else changed one of these cells since the rows began to move, and so why nothing is
@@ -1843,7 +1845,7 @@ export class Grid {
     return typed + this.takeKept();
   }
 
-  private replay(keys: KeyboardEvent[]): void { for (const e of keys) this.press(e); }
+  private replay(keys: KeyboardEvent[]): void { for (const e of keys) { this.handlers.again?.(); this.press(e); } }
 
   /** A key that was pressed before, for the cell or for the editor that is open now. False when it is
    *  not known what it does. */
@@ -2126,6 +2128,7 @@ export class Grid {
       }
       this.kept.shift();
       entry.push(next);
+      this.handlers.again?.();
       let known = true;
       if ("press" in next) {
         if (next.gone) {

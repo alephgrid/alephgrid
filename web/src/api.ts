@@ -1,9 +1,10 @@
+import type { Sent } from "./aim";
 import { nextTurn } from "./cache";
 import { RevisionTracker } from "./revisions";
 import type { AssistantSettings, ComputeProfile, ErrorCode, ProfileChoice, RuntimeRequest, RuntimeStatus, SheetsExported } from "./protocol";
 import type {
   AgentActivity, AgentConnection, AgentProposal, AgentReadUsage, Label,
-  AuditEvent, AuthMode, ImportProblem, ImportRequest, Imported, Invite, JobStatus, MemberKind, Org, OrgMember, OrgRole, OpName, Params,
+  AuditEvent, AuthMode, ImportProblem, ImportRequest, Imported, Invite, JobStatus, MemberKind, Org, OrgMember, OrgRole, OpName,
   PublicUser, Results, ServerEvent, SheetInfo, Space, SpaceMember, SpaceRole, TableInfo, Token, UploadCreated, UploadPreview,
   WorkbookListing, WorkbookMeta, WorkbookPatch, WorkbookPreview, QuotaLimits, SpaceUsage, LibraryEntry, LibraryKind, SavedQuery, SavedView, WorkbookFunction,
 } from "./types";
@@ -645,13 +646,31 @@ export class Rpc {
     if (from !== to) this.viewAlias.set(from, to);
   }
 
+  /** Asked before a change goes: null to send it at once. Else it waits for this, which fails when what the change is
+   *  for is not in its place any more (see aim.ts). */
+  before: (params: object) => Promise<void> | null = () => null;
+  /** A change was refused because its cells or rows are others now, and the person was told. */
+  outdated = false;
+
   /** Send one operation; request and result types come from the generated protocol. */
-  call<O extends OpName>(op: O, ...params: {} extends Params<O> ? [Params<O>?] : [Params<O>]): Promise<Results[O]> {
-    return this.request(op, (params[0] ?? {}) as Params<O>, {});
+  call<O extends OpName>(op: O, ...params: {} extends Sent<O> ? [Sent<O>?] : [Sent<O>]): Promise<Results[O]> {
+    return this.request(op, (params[0] ?? {}) as Sent<O>, {});
   }
 
   /** `call` with options: the request id (to cancel it), progress, a server-side timeout. */
-  request<O extends OpName>(op: O, params: Params<O>, opts: CallOptions): Promise<Results[O]> {
+  request<O extends OpName>(op: O, params: Sent<O>, opts: CallOptions): Promise<Results[O]> {
+    const ask = READS.has(op) ? null : this.before(params);
+    if (!ask) return this.submit(op, params, opts);
+    // It was made now, and is not saved until it is sent and answered.
+    const made = opts.made ?? nextTurn(), answered = this.hold();
+    return ask.catch((e: RpcError) => { this.turnedDown(e); throw e; }).then(() => this.submit(op, params, { ...opts, made })).finally(answered);
+  }
+  private turnedDown(e: RpcError): void {
+    this.refused = { count: this.refused.count + 1, why: e.message };
+    if (e.code === "conflict") this.outdated = true;
+  }
+
+  private submit<O extends OpName>(op: O, params: object, opts: CallOptions): Promise<Results[O]> {
     const mutation = !READS.has(op);
     const frame: Record<string, unknown> = { op, ...params };
     if (mutation) frame.mutation_id = mutationId();
@@ -804,7 +823,7 @@ export class Rpc {
     // The sheet is named by its place, where another one can stand by now (a copy put before it).
     const err = new RpcError(msg.error.replace(/^(rows, columns or cells of )sheet ".*"( were inserted, deleted or moved)/, "$1the sheet$2"), msg.code);
     err.moved = !!msg.moved;
-    if (p.mutation) this.refused = { count: this.refused.count + 1, why: err.message };
+    if (p.mutation) this.turnedDown(err);
     p.reject(err);
   }
 }
