@@ -1102,8 +1102,9 @@ fn what_comes_back_by_undoing_a_restore_of_060_is_checked_too() {
         let mut version = TempWb::new();
         version.wb.create_table_from_query("sales", "SELECT i AS id, 'north' AS region, i::DOUBLE AS amount FROM range(1,51) t(i)").unwrap();
         version.wb.checkpoint().unwrap();
-        let file = version.dir.path().join("version.duckdb");
-        std::fs::copy(version.path(), &file).unwrap();
+        // Closed: on Windows nobody else can read the file of an open workbook.
+        version.wb = Workbook::open_in_memory().unwrap();
+        let file = version.path();
         let mut t = written_by_060(case);
         t.wb.restore_version(&file, crate::Mutation { id: None, op: "restore_version", actor: None, summary: "restore".into() }).unwrap();
         // 0.6.0 has neither note, and the state it replaced is kept as it was.
