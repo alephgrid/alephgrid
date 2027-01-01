@@ -50,3 +50,7 @@ After it is merged, try `winget install --id Alephgrid.Alephgrid -e` on a Window
 terminal, not one started with "Run as administrator": winget refuses there. If you have only an
 administrator's terminal, add `--scope machine`, also when you remove it. Only after this test put the
 line into the README, as [RELEASING.md](../../docs/RELEASING.md#winget-and-scoop) says.
+
+winget leaves Windows' mark for downloaded files on the program. Started from a terminal, it runs without
+a question. After you remove it, a folder for the version stays in `%TEMP%\WinGet`, without the zip and
+the program.

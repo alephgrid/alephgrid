@@ -495,13 +495,17 @@ winget install --id Alephgrid.Alephgrid -e
 Put this sentence with the winget line: "Use a normal terminal, not one started with *Run as
 administrator*. If you have only an administrator's terminal, add `--scope machine`, also when you remove it."
 
+winget leaves Windows' mark for downloaded files on the program. Started from a terminal, it runs without
+a question.
+
 ```powershell
 scoop bucket add alephgrid https://github.com/alephgrid/scoop-bucket
 scoop install alephgrid/alephgrid
 ```
 
 To remove it: `winget uninstall --id Alephgrid.Alephgrid -e`, or `scoop uninstall alephgrid`. Scoop keeps
-the downloaded zip until `scoop cache rm alephgrid`. Workbooks stay in the folder where they are. On
+the downloaded zip until `scoop cache rm alephgrid`. winget leaves a folder for the version in
+`%TEMP%\WinGet`, without the zip and the program. Workbooks stay in the folder where they are. On
 Windows, stop Alephgrid before an upgrade.
 
 ## Locally
