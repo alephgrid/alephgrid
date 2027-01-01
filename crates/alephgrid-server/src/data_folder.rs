@@ -1,11 +1,11 @@
 //! Where workbooks are kept when nobody names a folder: in `alephgrid-data`, in the folder Alephgrid
 //! is started in.
 //!
-//! A double-click on the program starts it in the program's own folder. A package manager deletes that
-//! folder, with everything in it, when it removes the program and after some updates. So there, new
-//! workbooks go to the person's home folder instead. An `alephgrid-data` that is there already stays in
-//! use, with a warning, so that nobody loses sight of their workbooks. One that is a link to another place
-//! was made to keep them, and is used as it is. Nothing is moved or copied here.
+//! On Windows, a double-click on the program starts it in the program's own folder. A package manager
+//! deletes that folder, with everything in it, when it removes the program and after some updates. So
+//! there, new workbooks go to the person's home folder instead. An `alephgrid-data` that is there already
+//! stays in use, with a warning, so that nobody loses sight of their workbooks. One that is a link to
+//! another place was made to keep them, and is used as it is. Nothing is moved or copied here.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -40,13 +40,18 @@ fn tell(here: &Path, dir: &Path, named: bool, home: Option<PathBuf>) -> Option<S
     if let Some(owner) = owner(&used) {
         let used = std::path::absolute(&used).unwrap_or(used);
         let link = if used.is_symlink() { "the folder behind the link " } else { "" };
+        let home = safe(home);
+        let at_home = home.as_ref().map(|home| home.join(NAME)).filter(|data| !nothing_at(data));
         // In the home folder the next start finds it without a flag. But two such folders must not become
         // one, and moving a link moves no workbooks.
-        let what_to_do = match safe(home).filter(|home| !named && link.is_empty() && nothing_at(&home.join(NAME))) {
+        let what_to_do = match home.filter(|_| !named && link.is_empty() && at_home.is_none()) {
             Some(home) => format!("Stop Alephgrid and move {} to your home folder, {}.", used.display(), home.display()),
             None => format!("Stop Alephgrid, move {link}{} to another folder, and name its new place with --data-dir.", used.display()),
         };
-        return Some(format!("Your workbooks are in a folder that {owner} can delete when it updates or removes Alephgrid. {what_to_do}"));
+        // Whoever has two should know of both. If one is a link to the other, there is only one.
+        let second = at_home.filter(|data| used.ends_with(NAME) && data.canonicalize().ok() != used.canonicalize().ok());
+        let second = second.map(|data| format!(" Your home folder has an alephgrid-data too: {}.", data.display())).unwrap_or_default();
+        return Some(format!("Your workbooks are in a folder that {owner} can delete when it updates or removes Alephgrid. {what_to_do}{second}"));
     }
     if named || dir == Path::new(HERE) {
         return None;
@@ -67,17 +72,20 @@ fn owner(place: &Path) -> Option<&'static str> {
 fn manager(folder: &Path) -> Option<&'static str> {
     let mut names = folder.ancestors().map(|f| f.file_name().unwrap_or_default().to_string_lossy().to_lowercase());
     let mut next = || names.next().unwrap_or_default();
-    let (name, parent, grandparent) = (next(), next(), next());
+    let (name, parent) = (next(), next());
     match (parent.as_str(), name.as_str()) {
         ("scoop", "apps") => Some("Scoop"),
         ("winget", "packages" | "links") => Some("winget"),
         ("cellar", "alephgrid") => Some("Homebrew"),
         (_, "node_modules") => Some("npm"),
         (_, "site-packages") => Some("your Python package manager"),
-        // Scoop and winget can be set to use any folder. winget still names one after the package, and Scoop
-        // still has ROOT/apps/NAME/VERSION and ROOT/shims.
+        // The wheel puts the program into the `bin` of an environment, on Windows into its `Scripts`. uv and
+        // pipx make one for each program, and delete it with the program.
+        (_, "bin" | "scripts") if folder.with_file_name("pyvenv.cfg").is_file() => Some("your Python package manager"),
+        // Scoop and winget can be set to use any folder. Scoop still has ROOT/apps/alephgrid/VERSION and
+        // ROOT/shims, and winget still names a folder after the package.
+        ("apps", "alephgrid") if folder.ancestors().nth(2).is_some_and(|root| root.join("shims").is_dir()) => Some("Scoop"),
         _ if name == "alephgrid.alephgrid" || name.starts_with("alephgrid.alephgrid_") => Some("winget"),
-        _ if grandparent == "apps" && folder.ancestors().nth(3).is_some_and(|root| root.join("shims").is_dir()) => Some("Scoop"),
         _ => None,
     }
 }
