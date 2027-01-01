@@ -372,7 +372,9 @@ export class WorkbookScreen {
   private gridWrap = el("div", { class: "grid-wrap", id: "sheet-panel", role: "tabpanel", "aria-label": "Sheet" });
   private busyEl = el("div", { class: "busy", hidden: true });
   /** Shown when the workbook cannot be opened (incompatible, held elsewhere, no capacity). */
-  private failureEl = el("div", { class: "fatal workbook-failure", role: "alert", hidden: true });
+  private failureEl = el("div", { class: "fatal workbook-failure", role: "alert", hidden: true,
+    // A press on it does not end what is being typed under it.
+    onmousedown: (e: MouseEvent) => { if (this.typing()) e.preventDefault(); } });
   /** Set while it says there that the workbook is paused. Aborted: a key does not open it any more. */
   private pauseShown: AbortController | null = null;
   /** When the person pressed a key or the pointer last. */
@@ -1350,16 +1352,14 @@ export class WorkbookScreen {
     let status: RuntimeStatus | null = null;
     try { status = await api.runtime(this.meta.id); } catch { /* say it without the numbers */ }
     if (this.disposed || !this.rpc.isPaused || this.pauseShown) return;
-    // The message takes the keyboard. Who is typing keeps it, and the workbook is opened again: the
-    // entry would end in the middle of a word, and the rest of it would replace what was saved.
+    // Who is typing right now uses the workbook: it is opened again, and no message is in the way.
     if (this.typing() && Date.now() - this.usedAt < 60_000) { this.rpc.reconnectNow(); return; }
-    // What was typed earlier and left open is sent, which ends the pause too. A refused entry stays
-    // open, and so does the bar under a dialog that writes into it.
-    const left = !!document.querySelector("[aria-modal=true]") || this.leaveTyped();
-    if (!this.rpc.isPaused) return;
     // Nothing behind the message can be used, so nothing behind it looks as if it could.
     this.toolbarEl.toggleAttribute("inert", true);
-    if (!this.typing()) { this.formulaInput.value = ""; this.cellRef.textContent = ""; }
+    // But an entry that was left open stays as it is, with the keyboard: only the person knows
+    // whether it is finished.
+    const open = this.typing();
+    if (!open) { this.formulaInput.value = ""; this.cellRef.textContent = ""; }
     const { signal } = this.pauseShown = new AbortController();
     const resume = (e?: Event) => {
       if (e instanceof KeyboardEvent && ["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;
@@ -1373,7 +1373,7 @@ export class WorkbookScreen {
       el("div", { class: "empty-actions" }, el("button", { class: "btn btn-primary", onclick: () => resume() }, "Open again")),
     );
     this.failureEl.hidden = false;
-    if (left) this.failureEl.querySelector("button")?.focus();
+    if (!open) this.failureEl.querySelector("button")?.focus();
     for (const type of ["keydown", "pointerdown"]) this.root.addEventListener(type, resume, { capture: true, signal });
   }
 
@@ -1391,9 +1391,11 @@ export class WorkbookScreen {
     this.pauseShown = null;
     this.failureEl.hidden = true;
     this.toolbarEl.toggleAttribute("inert", false);
+    // An entry that is open was left as it is, also the reason why it was refused.
+    if (this.typing()) return;
     this.onSelection(this.grid.selection(), this.grid.active);
-    // An entry that is open, or a dialog over the cells, keeps the keyboard.
-    if (!this.typing() && !document.querySelector("[aria-modal=true]")) this.grid.focus();
+    // A dialog over the cells keeps the keyboard.
+    if (!document.querySelector("[aria-modal=true]")) this.grid.focus();
   }
 
   private leaveDeleted(): void {
@@ -4559,7 +4561,7 @@ export class WorkbookScreen {
 
   /** The formula to save: what was typed, with closing brackets added when only they are missing.
    *  Null when it does not parse: the draft stays where it was typed, with the caret where parsing
-   *  stopped. Text starting with an apostrophe is saved as text. */
+   *  stopped. Null too when nobody could check it. Text starting with an apostrophe is saved as text. */
   private async formulaParses(origin: Place, value: string): Promise<string | null> {
     if (!value.trimStart().startsWith("=")) { this.showProblem(null); return value; }
     const whole = closeBrackets(value);
@@ -4569,16 +4571,14 @@ export class WorkbookScreen {
     if (sheet === undefined) { this.keepDraft(origin, value, value.length, "Formula not saved: the sheet is hidden or gone."); return null; }
     const sent = this.rpc.hold();
     try {
-      problem = await this.rpc.call("sheet_check_formula", { sheet, row: origin.r, column: origin.c, formula: whole });
+      // Asked again after a lost connection: a formula that was not checked could replace a good value
+      // by an error.
+      problem = await this.rpc.request("sheet_check_formula", { sheet, row: origin.r, column: origin.c, formula: whole }, { keep: true });
     } catch (e) {
-      if ((e as RpcError).code !== "unavailable") {
-        if (this.active?.id === origin.sheet) toastError(e);
-        else this.keepDraft(origin, value, value.length, `Formula not saved: ${clause((e as Error).message)} Correct it, or press Escape to discard it.`);
-        return null;
-      }
-      // The connection was lost before the answer, and the formula is not lost with it: it is kept and
-      // sent like any change. One that does not parse shows an error in its cell, with what was typed.
-      problem = null;
+      const lost = (e as RpcError).code === "unavailable";
+      if (this.active?.id === origin.sheet && !lost) toastError(e);
+      else this.keepDraft(origin, value, value.length, `Formula not saved: ${lost ? "the connection was lost. Press Enter to try again" : `${clause((e as Error).message)} Correct it`}, or press Escape to discard it.`);
+      return null;
     } finally {
       // The change itself is sent before this runs.
       window.setTimeout(sent);
@@ -4627,7 +4627,7 @@ export class WorkbookScreen {
     if (!e) { this.refusedNote.replaceChildren(); return; }
     const place = this.placeOf(e), drop = () => { this.refusedEntries = this.refusedEntries.filter((x) => x !== e); this.showRefused(); };
     this.refusedNote.replaceChildren(icon("warning"),
-      el("span", {}, el("strong", {}, place), `, “${e.shown.length > 80 ? `${e.shown.slice(0, 80)}…` : e.shown}”. ${e.why.replace(/ Correct it, or press Escape to discard it\.$/, "")}${e.seen ? ` ${columnLetter(e.c)}${e.r + 1} may be another cell now. Select the right one.` : ""}${more ? ` And ${more} more.` : ""}`),
+      el("span", {}, el("strong", {}, place), `, “${e.shown.length > 80 ? `${e.shown.slice(0, 80)}…` : e.shown}”. ${e.why.replace(/ (Correct it|Press Enter to try again), or press Escape to discard it\.$/, "")}${e.seen ? ` ${columnLetter(e.c)}${e.r + 1} may be another cell now. Select the right one.` : ""}${more ? ` And ${more} more.` : ""}`),
       el("button", { class: "btn btn-small", type: "button", onclick: () => {
         if (!e.seen && this.indexOf(e.sheet) === undefined) { this.refuse("The sheet of this entry is hidden or gone."); return; }
         if (!this.leaveTyped()) return;

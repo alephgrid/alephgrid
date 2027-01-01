@@ -327,6 +327,9 @@ const READS = new Set<OpName>([
   "sheet_names", "comments", "sheet_layout", "sheet_charts", "table_buckets", "table_points", "table_boxes", "chart_cells", "chart_templates", "sheet_rules", "sheet_rule_list", "sheet_locks", "sheet_outline", "sheet_format_preview", "sheet_cell_styles", "sheet_shows", "sheet_page_setup", "sheet_links", "goal_seek", "sheet_data_tables", "sheet_scenarios", "solve", "solve_progress", "solve_stop", "sheet_flash_fill", "sheet_images", "sheet_shapes", "sheet_rule_check", "comment_people", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "count_repeats", "preview_split", "sheet_rule_problems", "sheet_rule_scales", "hidden_sheets", "column_values", "view_sql", "find_in_view", "sheet_find", "sheet_find_all",
   "sheet_cell_detail", "sheet_formula_steps", "sheet_checks", "sheet_special", "sheet_region", "sheet_check_formula", "dashboards", "dashboard", "validations", "preview_transform", "inspect_formula",
   "export_notes", "drill", "sheet_column_texts", "sheet_range_values", "sheet_range_colors", "sort_lists", "sheet_numbers",
+  "source_drafts", "record_places", "workbook_structure",
+  // They work results out again, or stop that: nobody's change is lost without them.
+  "recalculate", "cancel_recalculation",
   // The assistant: never kept, or a message would be answered twice.
   "assistant_state", "assistant_send", "assistant_stop", "assistant_clear", "assistant_sql",
   // Writes a file to download but changes no data: never kept and resent after a reconnect.
@@ -338,6 +341,10 @@ const OVERLOAD_RETRIES = [200, 400, 800];
  *  with the workbook meanwhile. A typed value is checked against what its cell showed; a fill, a paste
  *  or a format is not, so one that comes late could replace their newer work. */
 const MUTATION_KEEP_MS = 30_000;
+/** After the workbook was closed for being idle. A full server makes room for it only once another one
+ *  was not used for 30 seconds, and a start waits in line for up to 60: this covers both. Nobody goes
+ *  on with the workbook meanwhile, as this page is back within seconds when somebody opens it. */
+const IDLE_KEEP_MS = 90_000;
 /** On this computer the server comes back when its owner starts it again: wait longer for it. Hardly
  *  anybody else works in the workbook meanwhile, and it remembers a change by its id (for its last
  *  10,000 revisions), so a late second try still applies once. */
@@ -369,6 +376,8 @@ export type CallOptions = {
   timeoutMs?: number;
   /** What the person did ("paste"), to name the change in the undo list. */
   label?: string;
+  /** A question that a change waits for: kept and asked again after a reconnect, as the change would be. */
+  keep?: boolean;
 };
 
 type Pending = {
@@ -379,9 +388,13 @@ type Pending = {
   opts: CallOptions;
   resolve: (v: any) => void;
   reject: (e: Error) => void;
-  /** When it was kept for resending (changes only). */
+  /** When it was kept for resending first, and how long it is. */
   keptAt?: number;
+  keepMs?: number;
 };
+
+/** Whether it waits for the connection to come back: a change does, and what a change waits for. */
+const waits = (p: Pending): boolean => p.mutation || !!p.opts.keep;
 
 /**
  * Whether this page's changes are saved: "saved" when every change it sent was acknowledged
@@ -395,13 +408,16 @@ type SaveState = "saved" | "saving" | "unsaved" | "failed";
 export class Rpc {
   private ws: WebSocket | null = null;
   private pending = new Map<number, Pending>();
-  /** Changes waiting for the connection to come back. */
+  /** Changes, and questions they wait for, until the connection is back (see `waits`). */
   private kept: Pending[] = [];
   /** Requests made while the socket was connecting, sent when it opens. */
   private connecting: Pending[] = [];
   /** View ids of the old connection, mapped to their reopened replacements. */
   private viewAlias = new Map<number, number>();
   private timers = new Set<number>();
+  /** How long a change is kept that has to wait from now on. */
+  private keepMs = MUTATION_KEEP_MS;
+  private keptTimer = 0;
   private nextId = 1;
   private closed = false;
   private opened = false;
@@ -544,6 +560,9 @@ export class Rpc {
   pause(): void {
     this.paused = true;
     clearTimeout(this.retryTimer);
+    this.keepMs = IDLE_KEEP_MS;
+    // The server can refuse a change just before it says why.
+    for (const p of this.kept) p.keepMs = Math.max(p.keepMs!, IDLE_KEEP_MS);
   }
 
   get isPaused(): boolean {
@@ -557,6 +576,7 @@ export class Rpc {
   close(): void {
     this.closed = true;
     clearTimeout(this.retryTimer);
+    clearTimeout(this.keptTimer);
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
     this.pending.clear();
@@ -596,7 +616,7 @@ export class Rpc {
     return new Promise<Results[O]>((resolve, reject) => {
       const p: Pending = { frame, mutation, attempt: 0, opts, resolve, reject };
       if (this.ws?.readyState === WebSocket.OPEN) this.send(p);
-      else if (mutation && this.opened && !this.closed) {
+      else if (waits(p) && this.opened && !this.closed) {
         this.keep(p);
         // Nobody tries to connect to a paused workbook, and now there is a reason to.
         if (this.paused) this.reconnectNow();
@@ -629,20 +649,24 @@ export class Rpc {
   /** Keep a change for resending once the connection is back (bounded in time and count). */
   private keep(p: Pending): void {
     p.keptAt ??= Date.now();
+    p.keepMs = Math.max(p.keepMs ?? 0, localSecret() ? LOCAL_KEEP_MS : this.keepMs);
     this.kept.push(p);
     while (this.kept.length > MUTATION_KEEP_MAX) {
       this.lose(this.kept.shift()!, "connection lost: too many unsaved changes");
     }
-    const t = window.setTimeout(() => {
-      this.timers.delete(t);
-      const i = this.kept.indexOf(p);
-      if (i >= 0) {
-        this.kept.splice(i, 1);
-        this.lose(p, "connection lost: the change could not be saved");
-        this.notifySave();
-      }
-    }, Math.max(0, p.keptAt + (localSecret() ? LOCAL_KEEP_MS : MUTATION_KEEP_MS) - Date.now()));
-    this.timers.add(t);
+    this.giveUp();
+  }
+
+  /** Give up what was kept for too long, and look again when the time of the next one is over. The
+   *  clock decides, not the timer: that one stands still while the computer sleeps. */
+  private giveUp(): void {
+    clearTimeout(this.keptTimer);
+    const left = (p: Pending) => p.keptAt! + p.keepMs! - Date.now();
+    const over = this.kept.filter((p) => left(p) <= 0);
+    this.kept = this.kept.filter((p) => !over.includes(p));
+    for (const p of over) this.lose(p, "connection lost: the change could not be saved");
+    if (this.kept.length) this.keptTimer = window.setTimeout(() => this.giveUp(), Math.min(...this.kept.map(left)));
+    if (over.length) this.notifySave();
   }
 
   /** The socket closed: keep unacknowledged changes, fail reads. */
@@ -650,18 +674,20 @@ export class Rpc {
     const pending = [...this.pending.values()];
     this.pending.clear();
     for (const p of pending) {
-      if (p.mutation) this.keep(p);
+      if (waits(p)) this.keep(p);
       else p.reject(new RpcError("connection lost", "unavailable"));
     }
   }
 
   private resendKept(): void {
+    this.giveUp();
     const kept = this.kept;
     this.kept = [];
     for (const p of kept) {
       if (this.ws?.readyState === WebSocket.OPEN) this.send(p);
       else this.keep(p);
     }
+    this.keepMs = MUTATION_KEEP_MS;
     this.notifySave();
   }
 
@@ -725,7 +751,7 @@ export class Rpc {
     }
     // The workbook is closing or restarting: a change may not have run, so send it again
     // after the reconnect (its mutation id keeps it from applying twice).
-    if (msg.code === "unavailable" && p.mutation && this.opened && !this.closed) {
+    if (msg.code === "unavailable" && waits(p) && this.opened && !this.closed) {
       this.keep(p);
       return;
     }

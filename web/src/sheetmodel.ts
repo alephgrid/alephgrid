@@ -109,7 +109,8 @@ export class TableArea {
 
   private async readDrafts(): Promise<void> {
     const turn = ++this.asked, had = this.drafts?.all;
-    const all = this.writeBack ? await this.rpc.call("source_drafts", { table: this.name }).catch(() => null) : null;
+    // Without an answer (the connection was lost) they stay as they were shown.
+    const all = this.writeBack ? await this.rpc.call("source_drafts", { table: this.name }).catch(() => had ?? null) : null;
     if (turn !== this.asked) return this.reading;
     this.drafts = all && (all.cells.length || all.inserts.length || all.deletes.length) ? new Drafts(all) : null;
     if (!had && !this.drafts) return;
