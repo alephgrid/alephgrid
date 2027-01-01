@@ -228,7 +228,8 @@ function Test-Scoop {
     Check ((Get-Content -Raw $listed | ConvertFrom-Json).version -eq $version) "Scoop's copy of the bucket has $version"
     Run { & "$root\shims\scoop.ps1" update alephgrid }
     Check (Test-Path "$root\apps\alephgrid\$version\alephgrid.exe") "Scoop updated to $version"
-    Check ((Get-Content -Raw "$root\apps\alephgrid\current\manifest.json" | ConvertFrom-Json).version -eq $version) "and uses it"
+    $uses = [string](Get-Item "$root\apps\alephgrid\current").Target
+    Check ($uses.TrimEnd("\").EndsWith("\$version")) "and uses it: current is $uses"
     Use-Program $readWorkbook
     Write-Host "ok  the workbook is there after an update"
 
