@@ -341,11 +341,11 @@ test.describe("a change that meets the closing", () => {
 
   /** `formula` is entered over 40. Before the page sends it, it asks whether it can be read. The question
    *  meets the closing, and is asked again before anything is stored. It waits for its answer now. */
-  async function askedAgain(page: Page, formula: string): Promise<{ wb: string; line: Line; since: number }> {
+  async function askedAgain(page: Page, formula: string, close: (line: Line) => void): Promise<{ wb: string; line: Line; since: number }> {
     const { wb, line } = await open(page, server, "Formula", inA1("40"));
     await enterLate(page, line, formula, "sheet_check_formula");
     const since = (await shown(page)).length;
-    refusedThenTold(line);
+    close(line);
     line.intercept("sheet_check_formula");
     await expect.poll(() => line.caught?.op, { message: "the page asks again", timeout: 20_000 }).toBe("sheet_check_formula");
     expect(line.sent, "what was sent without an answer").toEqual([]);
@@ -355,14 +355,14 @@ test.describe("a change that meets the closing", () => {
   }
 
   test("is saved too when it is a formula that was still being checked", async ({ page }) => {
-    const { wb, line } = await askedAgain(page, "=40+2");
+    const { wb, line } = await askedAgain(page, "=40+2", neverAnswered);
     line.pass();
     await savedOnce(page, server, wb, line, "42");
     await asBefore(page, server, wb, "42");
   });
 
   test("replaces nothing when it is a formula that cannot be read: the person gets it back, with the reason", async ({ page }) => {
-    const { wb, line, since } = await askedAgain(page, "=40+");
+    const { wb, line, since } = await askedAgain(page, "=40+", refusedThenTold);
     line.pass();
     await expect(editor(page)).toHaveValue("=40+");
     await expect(reason(page)).toContainText("a value is missing");
@@ -381,7 +381,7 @@ test.describe("a change that meets the closing", () => {
     await stopClock(page);
     const since = (await shown(page)).length;
     line.down = true;
-    refusedThenTold(line);
+    neverAnswered(line);
     await expect(status(page)).toHaveText(/^Not saved yet/);
     await page.clock.runFor(91_000);
     await expect(editor(page)).toHaveValue("=40+2");
@@ -565,6 +565,7 @@ test.describe("an entry that is still open at the closing", () => {
     await page.clock.fastForward(2 * 60_000);
     line.tell();
     line.cut();
+    await expect(panel(page)).toBeVisible();
     await expect(panel(page)).toContainText("This workbook is paused");
     await expect(panel(page)).toContainText("not saved yet");
   }
