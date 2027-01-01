@@ -7,6 +7,10 @@ only after the files are in Microsoft's repository
 
 `tools/release/windows_packages.sh` writes them. Change them there.
 
+**Do not send the files of 0.7.0.** The first version for Microsoft is 0.7.1. If a person starts 0.7.0 in the
+program's own folder, the workbooks are in that folder, and winget deletes them with the program. From 0.7.1
+on, the program has to prevent this.
+
 ## Send a version to Microsoft
 
 Only the owner does this. It is a public pull request from a personal GitHub account, and the first one
@@ -55,5 +59,5 @@ administrator's terminal, add `--scope machine`, also when you remove it. Only a
 line into the README, as [RELEASING.md](../../docs/RELEASING.md#winget-and-scoop) says.
 
 winget leaves Windows' mark for downloaded files on the program. Started from a terminal, it runs without
-a question. We saw this only on Windows Server 2022, not on Windows 10 or 11. After you remove it, a folder for the version stays in `%TEMP%\WinGet`, without the zip and
-the program.
+a question. We saw this only on Windows Server 2022, not on Windows 10 or 11.
+After you remove it, a folder for the version stays in `%TEMP%\WinGet`, without the zip and the program.

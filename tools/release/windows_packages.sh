@@ -99,6 +99,8 @@ ManifestVersion: $schema
 YAML
 } > "$dir/$id.locale.en-US.yaml"
 
+# persist: a person can start the program inside Scoop's own folder, and Scoop deletes that folder. With
+# this line the workbooks made there are in Scoop's folder persist, which stays.
 # \$version and \$baseurl below are Scoop's own words: with them a bucket can follow new releases.
 cat > "$out/scoop/alephgrid.json" <<JSON
 {
@@ -110,8 +112,7 @@ cat > "$out/scoop/alephgrid.json" <<JSON
     "notes": [
         "Alephgrid keeps workbooks in the folder alephgrid-data, inside the folder you start it from.",
         "To find the same workbooks every time, name one folder:",
-        "  alephgrid --data-dir \"\$HOME\\\\alephgrid-data\"",
-        "Do not start it inside Scoop's own folder. Scoop deletes that folder when you remove Alephgrid."
+        "  alephgrid --data-dir \"\$HOME\\\\alephgrid-data\""
     ],
     "architecture": {
         "64bit": {
@@ -121,6 +122,7 @@ cat > "$out/scoop/alephgrid.json" <<JSON
         }
     },
     "bin": "alephgrid.exe",
+    "persist": "alephgrid-data",
     "checkver": {
         "github": "$repo"
     },

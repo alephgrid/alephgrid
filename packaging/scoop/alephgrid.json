@@ -7,8 +7,7 @@
     "notes": [
         "Alephgrid keeps workbooks in the folder alephgrid-data, inside the folder you start it from.",
         "To find the same workbooks every time, name one folder:",
-        "  alephgrid --data-dir \"$HOME\\alephgrid-data\"",
-        "Do not start it inside Scoop's own folder. Scoop deletes that folder when you remove Alephgrid."
+        "  alephgrid --data-dir \"$HOME\\alephgrid-data\""
     ],
     "architecture": {
         "64bit": {
@@ -18,6 +17,7 @@
         }
     },
     "bin": "alephgrid.exe",
+    "persist": "alephgrid-data",
     "checkver": {
         "github": "https://github.com/alephgrid/alephgrid"
     },

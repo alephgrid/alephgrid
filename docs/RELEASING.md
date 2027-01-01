@@ -450,6 +450,11 @@ Both packages install the release's own Windows zip, for 64-bit Intel and AMD pr
 sign the program, so Smart App Control can still block it. **Neither is published yet.** Do not tell
 people to use them before the steps below are done.
 
+**The winget files of 0.7.0 are not sent to Microsoft.** The first ones will be those of 0.7.1. A person can
+start Alephgrid 0.7.0 in the program's own folder. Then the workbooks are in that folder, and winget deletes
+them with the program. We saw this in the check. winget has no setting against it, so the program has to take
+care of it, from 0.7.1 on.
+
 After a stable release is public, on a branch from `main` (the same one as for Homebrew is fine):
 
 ```bash
@@ -476,8 +481,7 @@ The script refuses pre-releases, and a checksum file that does not list the zip 
 texts in the script, not in the written files. The check has two jobs, `scoop-check` and `winget-check`.
 Each must end with a line that starts with `PROVEN`. Then merge the branch. `winget-check` installs twice:
 without administrator rights, as in a normal terminal, and with them and `--scope machine`.
-Both jobs also start the program inside its own folder, and show in a line with `SEEN` what a removal does
-to workbooks there.
+Both jobs also make workbooks inside the program's own folder, and look for them after a removal.
 
 | Package | Where it goes | Who does it |
 |---|---|---|
@@ -523,11 +527,20 @@ To remove it: `winget uninstall --id Alephgrid.Alephgrid -e`, or `scoop uninstal
 the downloaded zip until `scoop cache rm alephgrid`. winget leaves a folder for the version in
 `%TEMP%\WinGet`, without the zip and the program.
 
-Workbooks stay in the folder where they are, unless that is the program's own folder. Scoop deletes its
-folder for Alephgrid when you remove Alephgrid. Do not start Alephgrid there.
+**Workbooks.** They stay in the folder where you started Alephgrid. The program's own folder is the
+exception:
 
-Stop Alephgrid before an upgrade. We have not tested an upgrade with winget or Scoop. Test it with the
-next release, with workbooks, before you tell people to use these packages.
+* **Scoop** keeps them. The file names the folder `alephgrid-data` in `persist`, so what is made inside
+  `scoop\apps\alephgrid\current` is really in `scoop\persist\alephgrid`
+  ([Scoop's page](https://github.com/ScoopInstaller/Scoop/wiki/Persistent-data)). An update and
+  `scoop uninstall alephgrid` leave it. `scoop uninstall --purge alephgrid` deletes it. Scoop makes this
+  folder in every install. It is empty if you always start Alephgrid somewhere else. `scoop-check` fails
+  if a workbook is lost.
+* **winget** deletes them, as said above. `winget-check` shows it and does not fail yet.
+
+Stop Alephgrid before an upgrade. `scoop-check` tests an update from an invented older version with the same
+program. Nobody has tested one between two real versions, or any with winget. Do that with the next release,
+with workbooks, before you tell people to use these packages.
 
 ## Locally
 

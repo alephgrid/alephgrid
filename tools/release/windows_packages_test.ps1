@@ -56,7 +56,8 @@ function Show-Mark($Path) {
 }
 
 # The program as a person uses it: from the PATH, in their own folder, without options for the data.
-function Use-Program {
+# $Work gets the address while the server runs, and throws when something is wrong.
+function Use-Program([scriptblock]$Work) {
     Update-Path
     $found = Get-Command alephgrid -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     Check $found "alephgrid is on the PATH"
@@ -70,7 +71,7 @@ function Use-Program {
     $free.Start(); $port = $free.LocalEndpoint.Port; $free.Stop()
     [void](New-Item -ItemType Directory -Force $person)
     # As a terminal starts it: without the Windows shell, which can open a window with a question and wait.
-    $how = New-Object Diagnostics.ProcessStartInfo($found.Source, "--port $port --no-browser")
+    $how = New-Object Diagnostics.ProcessStartInfo($found.Source, "--port $port --no-browser$(if ($Work) { ' --unsafe-trust-loopback' })")
     $how.WorkingDirectory = $person
     $how.UseShellExecute = $false
     $how.CreateNoWindow = $true
@@ -78,7 +79,7 @@ function Use-Program {
     $how.RedirectStandardError = $true
     $outputs = @("out", "err" | ForEach-Object { Join-Path $env:TEMP "server-$With-$_.txt" })
     $files = @($outputs | ForEach-Object { [IO.File]::Create($_) })
-    $page = $null; $config = ""; $why = "no answer"; $copies = @()
+    $page = $null; $config = ""; $why = "no answer"; $copies = @(); $problem = $null
     $started = [Diagnostics.Process]::Start($how)
     try {
         $copies = @($started.StandardOutput.BaseStream.CopyToAsync($files[0]), $started.StandardError.BaseStream.CopyToAsync($files[1]))
@@ -89,6 +90,7 @@ function Use-Program {
                 $config = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "http://127.0.0.1:$port/api/config").Content
             } catch { $why = $_.Exception.Message; Start-Sleep 1 }
         }
+        if ($config -and $Work) { try { & $Work "http://127.0.0.1:$port" } catch { $problem = $_.Exception.Message } }
         if (-not $config) {
             Write-Host "    the last request: $why"
             if ($started.HasExited) { Write-Host "    the program ended by itself, with exit code $($started.ExitCode)" }
@@ -106,12 +108,13 @@ function Use-Program {
     }
     $served = $page -and $page.StatusCode -eq 200 -and $page.Content -match "<html"
     $right = $config.Contains("`"version`":`"$version`"")
-    if (-not ($served -and $right)) {
+    if (-not ($served -and $right) -or $problem) {
         Write-Host "    what the program printed:"
         Get-Content $outputs | ForEach-Object { Write-Host "        $_" }
     }
     Check $served "the server starts and serves its page"
     Check $right "the server says it is $version"
+    if ($Work) { Check (-not $problem) "the work in it succeeded $problem" }
     Check ((Get-Programs).Count -eq 0) "it is stopped"
     Check (Test-Path "$person\alephgrid-data") "its data is in the folder where it was started"
 }
@@ -120,8 +123,27 @@ function Show-Data {
     Get-ChildItem "$person\alephgrid-data" -Force | ForEach-Object { Write-Host "    $($_.FullName)" }
 }
 
-# What happens to workbooks when the program was started in its own folder? This shows it, and does not
-# judge: docs/RELEASING.md and the notes of the Scoop file say what was seen.
+# A workbook with two rows, and the same rows read again later.
+$makeWorkbook = {
+    param($Base)
+    $made = Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Method Post -ContentType "application/json" -Body '{"name":"my cities"}' "$Base/api/workbooks"
+    $script:workbook = ($made.Content | ConvertFrom-Json).id
+    [void](Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Method Post -ContentType "text/csv" -Body "city,people`nPune,7`nOslo,1`n" "$Base/api/workbooks/$script:workbook/import?filename=cities.csv")
+    & $readWorkbook $Base
+}
+$readWorkbook = {
+    param($Base)
+    $list = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 "$Base/api/workbooks").Content
+    if (-not $list.Contains($script:workbook)) { throw "the workbook $script:workbook is not in the list: $list" }
+    $spec = [Uri]::EscapeDataString('{"table":"cities"}')
+    $reply = Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 "$Base/api/workbooks/$script:workbook/export?spec=$spec&format=csv"
+    $rows = [Text.Encoding]::UTF8.GetString($reply.RawContentStream.ToArray())
+    if (-not ($rows.Contains("Pune,7") -and $rows.Contains("Oslo,1"))) { throw "the rows are not as they were: $rows" }
+    Write-Host "    the workbook `"my cities`" has its two rows"
+}
+
+# winget has nothing that keeps workbooks which were made inside the program's own folder. This shows
+# what happens to them, and does not judge (docs/RELEASING.md, "winget and Scoop").
 function Show-DataInProgram($Folder, $Package, [scriptblock]$Remove) {
     Write-Host "== started inside its own folder, $Folder"
     $mine = $script:person
@@ -131,7 +153,7 @@ function Show-DataInProgram($Folder, $Package, [scriptblock]$Remove) {
     Run $Remove
     $kept = @(Get-ChildItem $Package -Recurse -Force -Filter "alephgrid-data" -ErrorAction SilentlyContinue)
     if ($kept.Count) { $kept | ForEach-Object { Write-Host "SEEN: the workbooks are still there: $($_.FullName)" } }
-    else { Write-Host "SEEN: $With deleted the workbooks with the program" }
+    else { Write-Host "SEEN: winget deleted the workbooks with the program" }
 }
 
 function Test-Scoop {
@@ -150,6 +172,10 @@ function Test-Scoop {
     Run { & "$root\shims\scoop.ps1" install "$repo\packaging\scoop\alephgrid.json" }
     Check (Test-Path "$root\apps\alephgrid\$version\alephgrid.exe") "Scoop installed $version"
     Use-Program
+    # Scoop makes the folder that the manifest names in "persist". In the normal case it stays empty.
+    $persist = "$root\persist\alephgrid\alephgrid-data"
+    Check (Test-Path $persist) "Scoop made $persist"
+    Check (-not (Get-ChildItem $persist -Recurse -Force)) "it is empty, because the program was started in another folder"
 
     Write-Host "== remove it"
     Run { & "$root\shims\scoop.ps1" uninstall alephgrid }
@@ -161,11 +187,52 @@ function Test-Scoop {
     Run { & "$root\shims\scoop.ps1" cache rm alephgrid }
     $left = Find-Leftovers
     $left | ForEach-Object { Write-Host "    left: $_" }
-    Check ($left.Count -eq 0) "nothing else of Alephgrid is left"
+    Check (-not ($left | Where-Object { $_ -notin "$root\persist\alephgrid", $persist })) "nothing else of Alephgrid is left, except the folder that Scoop keeps"
+    Check (-not (Get-ChildItem $persist -Recurse -Force -ErrorAction SilentlyContinue)) "that folder is empty"
     Show-Data
 
-    Run { & "$root\shims\scoop.ps1" install "$repo\packaging\scoop\alephgrid.json" }
-    Show-DataInProgram "$root\apps\alephgrid\current" "$root\apps\alephgrid" { & "$root\shims\scoop.ps1" uninstall alephgrid }
+    Write-Host "== a bucket, and workbooks made inside Scoop's own folder"
+    # An old version is invented: the same zip as 0.0.1. The bucket is a repository on this machine.
+    $source = Join-Path $env:TEMP "scoop-bucket"
+    [void](New-Item -ItemType Directory -Force "$source\bucket")
+    $now = Get-Content -Raw "packaging\scoop\alephgrid.json"
+    $first = $now.Replace("`"version`": `"$version`"", "`"version`": `"0.0.1`"")
+    Check ($first -cne $now) "the invented version is another one"
+    $git = @("-C", $source, "-c", "user.name=test", "-c", "user.email=test@example.invalid")
+    $first | Set-Content -Encoding Ascii "$source\bucket\alephgrid.json"
+    Run { git init $source; git @git add bucket; git @git commit -m "0.0.1" }
+    Check ($code -eq 0) "the bucket has the invented version 0.0.1"
+    Run { & "$root\shims\scoop.ps1" bucket add ours ("file:///" + $source.Replace("\", "/")) }
+    Run { & "$root\shims\scoop.ps1" install ours/alephgrid }
+    Check (Test-Path "$root\apps\alephgrid\0.0.1\alephgrid.exe") "Scoop installed 0.0.1 from the bucket"
+    $elsewhere = $script:person
+    $script:person = "$root\apps\alephgrid\current"
+    Use-Program $makeWorkbook
+
+    Write-Host "== update"
+    $now | Set-Content -Encoding Ascii "$source\bucket\alephgrid.json"
+    Run { git @git commit -a -m $version }
+    Check ($code -eq 0) "the bucket has $version"
+    Run { & "$root\shims\scoop.ps1" update }
+    Run { & "$root\shims\scoop.ps1" update alephgrid }
+    Check (Test-Path "$root\apps\alephgrid\$version\alephgrid.exe") "Scoop updated to $version"
+    Check ((Get-Content -Raw "$root\apps\alephgrid\current\manifest.json" | ConvertFrom-Json).version -eq $version) "and uses it"
+    Use-Program $readWorkbook
+    Write-Host "ok  the workbook is there after an update"
+
+    Write-Host "== remove it, and install it again"
+    Run { & "$root\shims\scoop.ps1" uninstall alephgrid }
+    Check (-not (Test-Path "$root\apps\alephgrid")) "the program is gone"
+    Check (Get-ChildItem $persist -Recurse -Force -File | Where-Object { $_.FullName.Contains($script:workbook) }) "the workbook is still in $persist"
+    Run { & "$root\shims\scoop.ps1" install ours/alephgrid }
+    Use-Program $readWorkbook
+    Write-Host "ok  the workbook is there after a removal and a new install"
+
+    Write-Host "== remove it with --purge"
+    Run { & "$root\shims\scoop.ps1" uninstall --purge alephgrid }
+    Check (-not (Test-Path "$root\persist\alephgrid")) "--purge deletes the workbooks that Scoop kept"
+    $script:person = $elsewhere
+    Show-Data
 
     Write-Host "== a bucket can follow new releases: Scoop brings a file of an old version up to date"
     $bucket = Join-Path $env:TEMP "bucket"
