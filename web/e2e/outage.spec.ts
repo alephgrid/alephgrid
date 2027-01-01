@@ -4,6 +4,8 @@
 // nothing, and they were made on top of something that is not there. So they are given up too.
 // A formula that was refused, or that could not be checked in that time, comes back to the person. It keeps its
 // place, and what its cell held, of the moment when it was typed. So Enter replaces nothing else.
+// So does a value that was typed over an entry of one's own that is given up: what its cell held is what was there
+// before both.
 //
 // The page's requests are in the hands of the test, and so is its clock (line.ts).
 
@@ -52,6 +54,27 @@ async function outage(page: Page, line: Line, meanwhile: () => Promise<void> = a
   await page.clock.resume();
   await expect(connected(page)).toHaveCount(1, { timeout: 20_000 });
   return since;
+}
+
+/** What stands in A1 and A2, and what somebody else enters there. They change A2 as well: the page shows there
+ *  that it has read both. */
+const before = inColumnA(0, "40", "333"), entered = inColumnA(0, "55", "334");
+
+/** The page has read 55 in A1. What is typed lies over it, so the person does not see it. */
+const showsTheirs = (page: Page) => expect(selected(page)).toHaveAttribute("aria-label", /^A1: 55/);
+
+/** The question that comes before something of somebody else is replaced. */
+const question = (page: Page) => page.locator(".toast-error").filter({ hasText: "omeone else changed" });
+/** All is saved: also what was entered last. */
+const saved = (page: Page) => page.locator(".status-text").filter({ hasText: /^Saved$/ });
+
+/** Somebody else entered 55 in its cell: the page asks before it replaces that. */
+async function asksFirst(page: Page, wb: string): Promise<void> {
+  await expect(question(page).or(saved(page)).first()).toBeVisible();
+  expect(await stored(server, wb)).toEqual(["55", "334"]);
+  await expect(question(page)).toContainText("changed A1");
+  await question(page).getByRole("button", { name: "Overwrite" }).click();
+  await expect.poll(() => stored(server, wb)).toEqual(["42", "334"]);
 }
 
 test.describe("when 41 in A1 is given up", () => {
@@ -152,6 +175,93 @@ test.describe("when 41 in A1 is given up", () => {
   });
 });
 
+test.describe("what was typed over an entry that is given up comes back in a note, and from there it", () => {
+  /** Enter went on to the next cell: back, and over what was entered just before. */
+  async function typeOver(page: Page, text: string): Promise<void> {
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.type(text);
+    await page.keyboard.press("Enter");
+  }
+
+  /** The person takes it from the note. The selected cell, the one below, `shows` before that the page has read
+   *  what somebody else did. */
+  async function takeIt(page: Page, text: string, shows: RegExp): Promise<void> {
+    await expect(note(page)).toContainText(`“${text}”`);
+    await expect(selected(page)).toHaveAttribute("aria-label", shows);
+    await note(page).getByRole("button", { name: /^Correct/ }).click();
+    await expect(editor(page)).toHaveValue(text);
+  }
+
+  test("is stored without a question, but does not replace what somebody else entered meanwhile", async ({ page }) => {
+    await page.clock.install();
+    const { wb, line } = await open(page, server, "Typed over", before);
+    await enterLate(page, line);
+    await typeOver(page, "43");
+    await outage(page, line);
+    await takeIt(page, "43", /^A2: 333/);
+    await page.keyboard.press("Enter");
+    await expect.poll(() => stored(server, wb)).toEqual(["43", "333"]);
+    await expect(question(page)).toHaveCount(0);
+    // Once more, and somebody else enters 55 there.
+    await enterLate(page, line);
+    await typeOver(page, "42");
+    await outage(page, line, () => other(wb, ...entered));
+    await takeIt(page, "42", /^A2: 334/);
+    await showsTheirs(page);
+    await page.keyboard.press("Enter");
+    await asksFirst(page, wb);
+  });
+
+  test("is not stored in another row when somebody else put one in above", async ({ page }) => {
+    await page.clock.install();
+    const { wb, line } = await open(page, server, "A row above", before);
+    await enterLate(page, line);
+    await typeOver(page, "42");
+    await outage(page, line, () => other(wb, "sheet_insert_rows", { sheet: 0, at: 0, count: 1 }));
+    await takeIt(page, "42", /^A2: 40/);
+    await page.keyboard.press("Enter");
+    await expect(note(page).or(saved(page)).filter({ visible: true }).first()).toBeVisible();
+    expect(await stored(server, wb, 3)).toEqual([null, "40", "333"]);
+    await expect(note(page)).toContainText("“42”");
+    await expect(note(page)).toContainText("Not saved");
+  });
+
+  /** The city of the first of four records is typed over twice, and the first time is given up. */
+  async function typeOverTwice(page: Page, name: string, meanwhile: (wb: string) => Promise<void>, shows: RegExp): Promise<string> {
+    await page.clock.install();
+    const { wb, line } = await open(page, server, name, trips(4));
+    await goToTrips(page, "B2", "old1");
+    line.intercept("edit");
+    await page.keyboard.type("first");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => line.caught?.op).toBe("edit");
+    await typeOver(page, "second");
+    await outage(page, line, () => meanwhile(wb));
+    await takeIt(page, "second", shows);
+    return wb;
+  }
+
+  test("does not replace what somebody else entered in its record of a Table", async ({ page }) => {
+    const edits = [0, 1].map((row) => ({ row, column: "city", value: `theirs ${row + 1}` }));
+    const wb = await typeOverTwice(page, "Typed over in a Table", (wb) => changeTrips(server, wb, "edit", { edits }), /^B3, city: theirs 2/);
+    await page.keyboard.press("Enter");
+    await expect(question(page).or(saved(page)).first()).toBeVisible();
+    expect(await tripsNow(server, wb)).toEqual(["1,theirs 1", "2,theirs 2", "3,old3", "4,old4"]);
+    await question(page).getByRole("button", { name: "Overwrite" }).click();
+    await expect.poll(() => tripsNow(server, wb)).toEqual(["1,second", "2,theirs 2", "3,old3", "4,old4"]);
+  });
+
+  test("is not stored in another record of a Table when somebody else put one in above", async ({ page }) => {
+    const wb = await typeOverTwice(page, "A record above", (wb) => changeTrips(server, wb, "insert_rows", { at: 0, count: 1 }), /^B3, city: old1/);
+    await page.keyboard.press("Enter");
+    await expect(note(page).or(saved(page)).filter({ visible: true }).first()).toBeVisible();
+    // It is in its own record, or kept and told. The new one stays empty.
+    const [added, own] = await tripsNow(server, wb);
+    expect(added).toBe(",");
+    expect(own).toBe(await note(page).isVisible() ? "1,old1" : "1,second");
+  });
+});
+
 test.describe("when the connection is back before anything is given up", () => {
   test("another entry in the same cell, and a fill, come after the first entry", async ({ page }) => {
     await page.clock.install();
@@ -198,9 +308,7 @@ test("a change is given up after 30 seconds too when the clock of the computer i
 
 test.describe("a formula that comes back", () => {
   const CHECK = "sheet_check_formula";
-  const before = inColumnA(0, "40", "333");
-  /** What somebody else does. It changes A2 as well: the page shows there that it has read both. */
-  const entered = inColumnA(0, "55", "334"), rowDeleted: Call = ["sheet_delete_rows", { sheet: 0, at: 0, count: 1 }];
+  const rowDeleted: Call = ["sheet_delete_rows", { sheet: 0, at: 0, count: 1 }];
 
   /** `formula` is entered over 40 in A1. The page asks whether it can be read, and gets no answer. */
   async function asked(page: Page, formula: string, where: (page: Page) => Locator): Promise<{ wb: string; line: Line; field: Locator }> {
@@ -236,18 +344,6 @@ test.describe("a formula that comes back", () => {
     await expect(field).toHaveValue("=40+2");
     await expect(reason(page)).toContainText("Formula not saved");
     await field.press("Enter");
-  }
-
-  /** The page has read 55 in A1. The formula lies over it, so the person does not see it. */
-  const showsTheirs = (page: Page) => expect(selected(page)).toHaveAttribute("aria-label", /^A1: 55/);
-
-  /** Somebody else entered 55 in its cell: the page asks before it replaces that. */
-  async function asksFirst(page: Page, wb: string): Promise<void> {
-    const question = page.locator(".toast-error").filter({ hasText: "someone else changed A1" });
-    await expect(question).toBeVisible();
-    expect(await stored(server, wb)).toEqual(["55", "334"]);
-    await question.getByRole("button", { name: "Overwrite" }).click();
-    await expect.poll(() => stored(server, wb)).toEqual(["42", "334"]);
   }
 
   /** Somebody else deleted its row: 333 stands in A1 now, and stays. The page says what was not saved. */

@@ -337,6 +337,86 @@ test("an entry that somebody else was faster with is said with its place, and is
   await expect.poll(() => cell(ws, 0, 1, 1)).toBe("mine");
 });
 
+const refusal = (page: Page) => page.locator(".entry-refused");
+/** The selected cell. Its label says what the page has read there, also while something is typed over it. */
+const selected = (page: Page) => page.locator("[role=gridcell][aria-selected=true]");
+/** Where somebody else can be faster with an entry. `text` is typed there, and `saved` is what the cell has then.
+ *  `put`: they enter something there. */
+type Place = {
+  sheet: string; address: string; text: string; saved?: string; field?: typeof bar;
+  put(ws: WsClient, value: string): Promise<unknown>; now(ws: WsClient): Promise<unknown>;
+};
+const ordersView = async (ws: WsClient) => (await ws.call("open_view", { spec: { table: "orders", sort: [], filters: [] } })).view_id;
+const inCells = (sheet: number, column: number): Pick<Place, "put" | "now"> => ({
+  put: (ws, value) => ws.call("sheet_set", { sheet, inputs: [{ row: 1, column, value }] }), now: (ws) => cell(ws, sheet, 1, column),
+});
+const PLACES: Record<string, Place> = {
+  "a cell": { sheet: "Calc", address: "B2", text: "mine", ...inCells(0, 1) },
+  "the formula bar": { sheet: "Calc", address: "B2", text: "mine", field: bar, ...inCells(0, 1) },
+  "a record of a table": {
+    sheet: "orders", address: "B2", text: "mine",
+    put: async (ws, value) => ws.call("edit", { view_id: await ordersView(ws), edits: [{ row: 0, column: "region", value }] }),
+    now: async (ws) => (await ws.call("fetch", { view_id: await ordersView(ws), row_start: 0, row_count: 1, column_start: 1, column_count: 1 })).rows[0][0],
+  },
+  "a formula beside a table": { sheet: "orders", address: "D2", text: "=[@amount]*2", saved: "3", ...inCells(2, 3) },
+};
+
+/** The text is typed there, and somebody else is faster with `theirs`. The note says so once the person is on another sheet. */
+async function beaten(page: Page, ws: WsClient, { sheet, address, text, field, put, now }: Place, theirs: string) {
+  await tab(page, sheet).click();
+  await goToCell(page, address);
+  // It was read: what it has is what the entry is checked against.
+  await expect(selected(page)).toHaveAttribute("aria-label", new RegExp(`^${address}[,:](?!.*loading)`));
+  if (field) await field(page).fill(text); else await page.keyboard.type(text);
+  await put(ws, theirs);
+  await tab(page, "Other").click();
+  await expect(refusal(page)).toContainText(`${sheet}!${address}, “${text}”.`);
+  expect(await now(ws)).toBe(theirs);
+}
+/** They take it from the note. */
+async function correct(page: Page, { sheet, address, text, field = editor }: Place) {
+  await refusal(page).getByRole("button", { name: `Correct ${sheet}!${address}` }).click();
+  await expect(open(page)).toHaveText(sheet);
+  await expect(field(page)).toHaveValue(text);
+}
+
+for (const [where, place] of Object.entries(PLACES)) {
+  const { text, saved = text, put, now } = place, fill = async (ws: WsClient) => { await sheets("Calc", "Other")(ws); await orders(ws); };
+
+  test(`Correct and Enter replace what the note told of, but a third value only after a question (${where})`, async ({ page }) => {
+    const ws = await setUp(page, "Three values", fill);
+    await beaten(page, ws, place, "theirs");
+    await correct(page, place);
+    await put(ws, "third");
+    // The page has read it. The entry lies over it.
+    await expect(selected(page)).toHaveAttribute("aria-label", /: third$/);
+    await page.keyboard.press("Enter");
+    await expect(page.locator(".toast-error")).toContainText("omeone else changed");
+    expect(await now(ws)).toBe("third");
+    // Once more, and nobody is faster after the note: that was the question, and Enter is the answer.
+    await beaten(page, ws, place, "fourth");
+    await correct(page, place);
+    await expect(selected(page)).toHaveAttribute("aria-label", /: fourth$/);
+    await page.keyboard.press("Enter");
+    await expect.poll(() => now(ws)).toBe(saved);
+    await expect(refusal(page)).toBeHidden();
+  });
+
+  test(`Correct and Enter replace it also before the sheet is read again (${where})`, async ({ page }) => {
+    const line = await slowLine(page, 0), ws = await setUp(page, "At once", fill);
+    await beaten(page, ws, place, "theirs");
+    let read = () => {};
+    line.until = new Promise((ok) => { read = ok; });
+    await correct(page, place);
+    await page.keyboard.press("Enter");
+    line.until = undefined;
+    read();
+    await expect.poll(() => now(ws)).toBe(saved);
+    await expect(refusal(page)).toBeHidden();
+    await expect(page.locator(".toast-error")).toHaveCount(0);
+  });
+}
+
 test("a press of the pointer on the sheet just opened leaves the keys before it in their cell", async ({ page }) => {
   const wb = await server.createWorkbook("Quick hand"), ws = await server.connect(wb);
   connected.push(ws);
