@@ -461,9 +461,13 @@ fn from_060(case: &str) -> TempWb {
 /// Run `check` for each case on its own, on a thread that may panic or never end, and tell all
 /// that went wrong together.
 fn each<T: std::fmt::Debug + Copy + Send + 'static>(cases: &[T], check: fn(T)) {
+    each_within(60, cases, check);
+}
+
+fn each_within<T: std::fmt::Debug + Copy + Send + 'static>(seconds: u64, cases: &[T], check: fn(T)) {
     let mut wrong = Vec::new();
     for case in cases.iter().copied() {
-        if let Err(why) = watch::within(std::time::Duration::from_secs(60), case, check) {
+        if let Err(why) = watch::within(std::time::Duration::from_secs(seconds), case, check) {
             wrong.push(format!("{case:?}: {why}"));
         }
     }
@@ -1434,7 +1438,8 @@ fn is_far(wb: &Workbook) {
 /// Only the circle itself is an error. A formula that reads it and can do without gives its number.
 #[test]
 fn a_formula_that_only_reads_a_far_circle_gives_its_own_number() {
-    each(&[()], |()| {
+    // 9 s alone. On a loaded laptop it took 75 s, all of it work.
+    each_within(180, &[()], |()| {
         let mut t = far_circle();
         // `Report!F1`, which was there when 0.6.0 wrote the file. The ids add up to 15.
         on_the_sheets(&t, |m| m.set_user_input(2, 1, 6, "=_rf_links!$B$2".into()).unwrap());
@@ -1454,7 +1459,8 @@ fn a_formula_that_only_reads_a_far_circle_gives_its_own_number() {
 /// The same circle, worked out in the background instead of within the change.
 #[test]
 fn results_of_a_far_circle_are_not_refused_in_the_background() {
-    each(&["as opened", "after a change"], |when| {
+    // 9 s alone. On a loaded laptop it took 81 s, all of it work.
+    each_within(180, &["as opened", "after a change"], |when| {
         let mut t = far_circle();
         t.reopen();
         is_far(&t.wb);
