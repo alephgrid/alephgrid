@@ -630,7 +630,7 @@ export class WorkbookScreen {
     this.staleTimer = window.setTimeout(() => void (async () => {
       const sheet = this.activeSheet();
       if (!sheet) return;
-      const stale = (await this.rpc.call("sheet_data_tables", { sheet: sheet.index })).filter((t) => t.stale).length;
+      const stale = (await this.rpc.call("sheet_data_tables", { sheet: sheet.index })).filter((t) => t.stale && !t.reason).length;
       if (stale && !this.staleTables && !readOnly(this.role)) toast("A data table takes long to work out and shows older results.", "info", 10_000, { label: "Recalculate",
         run: () => void this.rpc.call("sheet_data_tables_recalculate", { sheet: sheet.index }).then(() => this.sheetHost.changed()).catch(toastError) });
       this.staleTables = stale;
