@@ -5,7 +5,7 @@ use crate::{PivotField, PivotShow, PivotSort, PivotSource, PivotSpec, PivotValue
 
 /// A pivot at column `J` of this row (from 1) over `F:G`, with names in `F` and numbers in `G`, both with a
 /// heading in the same row. Returns the cell of its grand total.
-fn pivot(b: &mut Book, row: u32, first: &str, second: &str) -> String {
+pub(super) fn pivot(b: &mut Book, row: u32, first: &str, second: &str) -> String {
     for (c, r, v) in [("F", 0, "r"), ("G", 0, "v"), ("F", 1, "x"), ("G", 1, first), ("F", 2, "y"), ("G", 2, second)] {
         b.set(&format!("{c}{}", row + r), v);
     }
@@ -26,22 +26,22 @@ fn pivot(b: &mut Book, row: u32, first: &str, second: &str) -> String {
 }
 
 /// A data table in `C3:D5` that tries 1 and 2 in `B1`, which is 0, with this formula in `D3`.
-fn one_and_two(b: &mut Book, formula: &str) {
+pub(super) fn one_and_two(b: &mut Book, formula: &str) {
     for (c, v) in [("B1", "0"), ("C4", "1"), ("C5", "2"), ("D3", formula)] {
         b.set(c, v);
     }
     b.t.wb.set_data_table(b.calc, DataTable::new(CellArea { row: 2, column: 2, rows: 3, columns: 2 }, None, Some(CellSpot { row: 0, column: 1 }))).unwrap();
 }
 
-fn look<const N: usize>(b: &Book, cells: [&str; N]) -> [(String, bool); N] {
+pub(super) fn look<const N: usize>(b: &Book, cells: [&str; N]) -> [(String, bool); N] {
     cells.map(|c| (b.shows(c).replace(',', ""), b.marked(c)))
 }
 
-fn fine<const N: usize>(values: [&str; N]) -> [(String, bool); N] {
+pub(super) fn fine<const N: usize>(values: [&str; N]) -> [(String, bool); N] {
     values.map(|v| (v.to_string(), false))
 }
 
-fn why(b: &Book) -> String {
+pub(super) fn why(b: &Book) -> String {
     b.t.wb.data_tables(b.calc).unwrap().iter().map(reason).collect::<Vec<_>>().join("; ")
 }
 
@@ -236,4 +236,35 @@ fn a_formula_with_index_gives_what_it_gave() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A pivot over `RAND` gives other numbers in every round. A data table that reads it is no circle.
+#[test]
+fn a_data_table_over_a_moving_pivot_is_no_circle() {
+    let mut b = book();
+    let total = pivot(&mut b, 3, "=RAND()", "1");
+    one_and_two(&mut b, &format!("={total}+$A$1+$B$1"));
+    for v in ["1", "2"] {
+        b.set("E1", v);
+        assert_eq!(why(&b), "", "after E1={v}");
+        for c in ["D4", "D5", total.as_str()] {
+            assert!(!b.marked(c), "{c} after E1={v}");
+        }
+    }
+}
+
+/// With `INDIRECT` on the way nobody can tell whether there is a circle. Here there is one: it is marked, and the
+/// reason does not claim more than is known.
+#[test]
+fn a_circle_through_indirect_is_marked_too() {
+    let mut b = book();
+    one_and_two(&mut b, "=INDIRECT(\"D5\")+$A$1+$B$1");
+    b.set("E1", "1");
+    let now = look(&b, ["D4", "D5"]);
+    assert!(now.iter().all(|c| c.1), "{now:?}");
+    assert!(why(&b).contains("may go by its own results"), "{}", why(&b));
+    b.set("E1", "2");
+    assert_eq!(look(&b, ["D4", "D5"]), now, "it does not go on growing");
+    b.set("D3", "=$A$1+$B$1+10");
+    assert!(look(&b, ["D4", "D5"]).iter().all(|c| !c.1), "the circle has ended");
 }
