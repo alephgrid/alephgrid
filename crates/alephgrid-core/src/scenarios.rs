@@ -9,6 +9,7 @@ use ts_rs::TS;
 use crate::datatables::CellSpot;
 use crate::goalseek::CellPlace;
 use crate::sheetfollow::{line_after, SheetThing};
+use crate::sheets::blind::Judge;
 use crate::sheets::whatif::{as_text, input, Held, Trial};
 use crate::sheets::{column_name, CellArea, SheetInfo, SheetInput, StylePatch};
 use crate::workbook::Workbook;
@@ -257,6 +258,7 @@ impl Workbook {
         if results.is_empty() || results.len() > MAX_RESULTS {
             bail!("name 1 to {MAX_RESULTS} result cells");
         }
+        let judge = Judge::of(&self.db())?;
         let (bytes, home, formats) = {
             let s = self.sheets();
             for r in results {
@@ -277,6 +279,7 @@ impl Workbook {
         changing.sort_unstable();
         let changing_formats: Vec<String> = { let s = self.sheets(); changing.iter().map(|(r, c)| s.number_format(sheet, *r, *c)).collect::<Result<_>>()? };
         let mut trial = Trial::open(&bytes)?;
+        let sheets = self.sheets();
         let now: Vec<Held> = changing.iter().map(|(r, c)| trial.held(at(*r, *c))).collect();
         // One column for the present state and one for each scenario.
         let mut columns: Vec<(Vec<Held>, Vec<Held>)> = vec![(now.clone(), results.iter().map(|r| trial.held(at(r.row, r.column))).collect())];
@@ -290,8 +293,17 @@ impl Workbook {
             if !trial.work_out() {
                 bail!(crate::limits::TooLarge("the workbook takes too long to work out for a scenario report".into()));
             }
-            columns.push((changing.iter().map(|(r, c)| trial.held(at(*r, *c))).collect(), results.iter().map(|r| trial.held(at(r.row, r.column))).collect()));
+            let tried_now: Vec<Held> = changing.iter().map(|(r, c)| trial.held(at(*r, *c))).collect();
+            // A cell that keeps its value moves nothing.
+            let tried: Vec<CellPlace> = changing.iter().zip(tried_now.iter().zip(&now)).filter(|(_, (a, b))| a != b).map(|((r, c), _)| at(*r, *c)).collect();
+            let sums = results.iter().map(|r| {
+                let cell = at(r.row, r.column);
+                judge.why(&sheets, &tried, &[cell]).map_or_else(|| trial.held(cell), |why| Held::Text(why.note()))
+            });
+            let sums = sums.collect();
+            columns.push((tried_now, sums));
         }
+        drop(sheets);
         let label = |r: u32, c: u32| -> Result<String> {
             // The text to the left says what a cell is.
             let s = self.sheets();

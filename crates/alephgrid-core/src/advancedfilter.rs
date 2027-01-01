@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::consolidate::SheetRange;
+use crate::formula_route::Places;
 use crate::goalseek::CellPlace;
 use crate::sheets::whatif::{input, Held, Trial};
-use crate::sheets::{CellArea, SheetInput, StylePatch, MAX_COLUMNS, MAX_LAYOUT_ROWS};
+use crate::table_formula::{qualify_cells, references, Reference};
+use crate::sheets::{column_name, CellArea, SheetInput, StylePatch, MAX_COLUMNS, MAX_LAYOUT_ROWS};
 use crate::workbook::Workbook;
 
 const MAX_CRITERIA: u32 = 1_000;
@@ -171,6 +173,19 @@ fn like(text: &str, pattern: &str, begins: bool) -> bool {
     p[j..].iter().all(|x| *x == P::Any)
 }
 
+/// Whether a formula reads a Table: by its name, by address or through a defined name. The copy of the sheets
+/// on which the criteria are worked out knows none: it has an error or empty cells there.
+fn reads_a_table(formula: &str, home: &str, places: &Places, tables: &HashSet<String>) -> bool {
+    let Ok((qualified, _)) = qualify_cells(formula.trim_start(), home) else { return false };
+    let refs = references(&qualified).unwrap_or_default();
+    let named = refs.iter().any(|r| match r {
+        Reference::Column { .. } | Reference::Columns { .. } => true,
+        Reference::Table { table, .. } => tables.contains(&table.to_lowercase()),
+        _ => false,
+    });
+    named || places.addressed(&refs) || places.indirect(formula, home).is_some()
+}
+
 enum Test {
     Column(usize, Condition),
     /// A formula written for the first row, by its place among the formulas.
@@ -184,6 +199,8 @@ impl Workbook {
         let Some(range) = criteria else { return Ok(vec![true; data.len()]) };
         range.area.check("criteria")?;
         self.refuse_area_over_tables(range.sheet, range.area.column, range.area.columns, "criteria")?;
+        let places = Places::load(&self.db())?;
+        let tables: HashSet<String> = crate::storage::user_tables(&self.conn)?.into_iter().map(|t| t.to_lowercase()).collect();
         let s = self.sheets();
         let place = s.used_part(range.sheet, &range.area)?;
         if place.rows < 2 {
@@ -222,6 +239,10 @@ impl Workbook {
         // Each formula as it reads for every row, worked out together on a copy.
         let mut answers: Vec<Vec<bool>> = Vec::new();
         if !formulas.is_empty() {
+            let home = s.name_of(sheet)?;
+            if let Some((_, (row, column))) = formulas.iter().find(|(typed, _)| reads_a_table(typed, &home, &places, &tables)) {
+                bail!("the criteria formula in {}{} reads a Table, which the advanced filter cannot work out. Put the formula in a column of the range and name that column in the criteria.", column_name(*column), row + 1);
+            }
             if formulas.len() * data.len() > MAX_FORMULAS {
                 bail!(crate::limits::TooLarge("too many formulas in the criteria for this many rows".into()));
             }

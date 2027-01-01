@@ -5,7 +5,7 @@
 //! runs (`INDIRECT`, `OFFSET`) are not seen.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,12 @@ impl Ref {
     }
 }
 
+/// Whether a formula works out a reference while it runs.
+pub(super) fn computes(formula: &str) -> bool {
+    let upper = formula.to_uppercase();
+    upper.contains("OFFSET(") || upper.contains("INDIRECT(")
+}
+
 /// The references in a parsed formula, and the text behind the names it uses.
 pub(super) fn collect(node: &Node, refs: &mut Vec<Ref>, names: &mut Vec<String>) {
     let both = |a: &Node, b: &Node, refs: &mut Vec<Ref>, names: &mut Vec<String>| {
@@ -85,7 +91,12 @@ pub(super) fn collect(node: &Node, refs: &mut Vec<Ref>, names: &mut Vec<String>)
         Node::OpSumKind { left, right, .. } | Node::OpProductKind { left, right, .. } | Node::CompareKind { left, right, .. } => both(left, right, refs, names),
         Node::UnaryKind { right, .. } => collect(right, refs, names),
         Node::ImplicitIntersection { child, .. } | Node::SpillRangeOperator { child } => collect(child, refs, names),
-        Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => args.iter().for_each(|a| collect(a, refs, names)),
+        Node::FunctionKind { args, .. } => args.iter().for_each(|a| collect(a, refs, names)),
+        Node::NamedFunctionKind { name, args, .. } => {
+            // A function that a defined name holds can read cells of its own.
+            names.push(format!("={name}"));
+            args.iter().for_each(|a| collect(a, refs, names));
+        }
         Node::LambdaDefKind { body, .. } => collect(body, refs, names),
         Node::LambdaCallKind { lambda, args } => {
             collect(lambda, refs, names);
@@ -95,21 +106,33 @@ pub(super) fn collect(node: &Node, refs: &mut Vec<Ref>, names: &mut Vec<String>)
     }
 }
 
-/// The waiting cells of every sheet, by column, so that a range is looked up quickly.
+/// Cells of every sheet, by column, so that a range is looked up quickly: those that wait, as a rule.
 #[derive(Default)]
-struct Waiting(HashMap<(u32, i32), BTreeSet<i32>>);
+pub(super) struct Waiting(HashMap<(u32, i32), BTreeSet<i32>>);
 
 impl Waiting {
-    fn add(&mut self, sheet: u32, row: i32, column: i32) -> bool {
+    pub(super) fn add(&mut self, sheet: u32, row: i32, column: i32) -> bool {
         self.0.entry((sheet, column)).or_default().insert(row)
     }
-    fn has(&self, sheet: u32, row: i32, column: i32) -> bool {
+    pub(super) fn has(&self, sheet: u32, row: i32, column: i32) -> bool {
         self.0.get(&(sheet, column)).is_some_and(|rows| rows.contains(&row))
     }
     fn cells(&self) -> impl Iterator<Item = (u32, i32, i32)> + '_ {
         self.0.iter().flat_map(|((sheet, column), rows)| rows.iter().map(|row| (*sheet, *row, *column)))
     }
-    fn any_in(&self, b: &Block) -> bool {
+    /// Add every cell of a block.
+    pub(super) fn add_all(&mut self, b: &Block) {
+        (b.r0..=b.r1).for_each(|r| (b.c0..=b.c1).for_each(|c| { self.add(b.sheet, r, c); }));
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// The first of them in a block, by column.
+    pub(super) fn first_in(&self, b: &Block) -> Option<(u32, i32, i32)> {
+        let found = self.0.iter().filter(|((s, c), _)| *s == b.sheet && *c >= b.c0 && *c <= b.c1);
+        found.filter_map(|((_, c), rows)| Some((*c, *rows.range(b.r0..=b.r1).next()?))).min().map(|(c, r)| (b.sheet, r, c))
+    }
+    pub(super) fn any_in(&self, b: &Block) -> bool {
         let within = |rows: &BTreeSet<i32>| rows.range(b.r0..=b.r1).next().is_some();
         if ((b.c1 - b.c0) as usize) < self.0.len() {
             (b.c0..=b.c1).any(|c| self.0.get(&(b.sheet, c)).is_some_and(within))
@@ -128,9 +151,43 @@ pub(crate) struct DataTableCells {
     pub results: Block,
     /// Its values and formulas, from which the results come.
     pub edge: [Block; 2],
+    /// The cells that take its values.
+    pub inputs: Vec<(i32, i32)>,
     /// The results may be from an earlier state: the table takes too long to follow every change
     /// (`datatables.rs`), or the check of what an earlier version left failed (`mend.rs`).
     pub behind: bool,
+}
+
+/// The formulas of the workbook by place, to follow what one reads.
+pub(crate) struct Formulas {
+    pub reads: Vec<((u32, i32, i32), Vec<Block>)>,
+    /// Those that work out a reference while they run, by place in `reads`.
+    pub computed: Vec<usize>,
+    at: HashMap<(u32, i32), BTreeMap<i32, usize>>,
+}
+
+impl Formulas {
+    /// `None` when there are too many formulas to follow.
+    pub(crate) fn of(s: &Sheets) -> Option<Formulas> {
+        let (reads, computed) = s.formulas()?;
+        let mut at: HashMap<(u32, i32), BTreeMap<i32, usize>> = HashMap::new();
+        for (i, ((sheet, row, column), _)) in reads.iter().enumerate() {
+            at.entry((*sheet, *column)).or_default().insert(*row, i);
+        }
+        Some(Formulas { reads, computed, at })
+    }
+
+    /// The formulas in these cells, by place in `reads`.
+    pub(crate) fn within(&self, b: &Block) -> Vec<usize> {
+        let mut hit = Vec::new();
+        let mut look = |rows: &BTreeMap<i32, usize>| hit.extend(rows.range(b.r0..=b.r1).map(|(_, i)| *i));
+        if ((b.c1 - b.c0) as usize) < self.at.len() {
+            (b.c0..=b.c1).filter_map(|c| self.at.get(&(b.sheet, c))).for_each(&mut look);
+        } else {
+            self.at.iter().filter(|((s, c), _)| *s == b.sheet && *c >= b.c0 && *c <= b.c1).for_each(|(_, rows)| look(rows));
+        }
+        hit
+    }
 }
 
 impl Sheets {
@@ -138,9 +195,15 @@ impl Sheets {
     /// it reads. `None` when there are too many.
     #[allow(clippy::type_complexity)]
     pub(crate) fn formula_reads(&self) -> Option<Vec<((u32, i32, i32), Vec<Block>)>> {
+        self.formulas().map(|f| f.0)
+    }
+
+    /// [`Self::formula_reads`], and which of them work out a reference while they run, by place in the list.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn formulas(&self) -> Option<(Vec<((u32, i32, i32), Vec<Block>)>, Vec<usize>)> {
         let model = self.model.as_ref()?.get_model();
-        let mut out = Vec::new();
-        let mut parsed: HashMap<(u32, i32), (Vec<Ref>, Vec<Block>)> = HashMap::new();
+        let (mut out, mut computed) = (Vec::new(), Vec::new());
+        let mut parsed: HashMap<(u32, i32), (Vec<Ref>, Vec<Block>, bool)> = HashMap::new();
         let (mut looked, most) = ([0usize; 2], max_formulas());
         for (index, _) in self.calculated_sheets() {
             let Ok(ws) = model.workbook.worksheet(index) else { continue };
@@ -148,15 +211,18 @@ impl Sheets {
             for (row, column, cell) in ws.sheet_data.cells() {
                 let reads = match &*cell {
                     Cell::CellFormula { f, .. } | Cell::ArrayFormula { f, .. } => {
-                        let (refs, fixed) = parsed.entry((index, *f)).or_insert_with(|| {
+                        let (refs, fixed, computes) = parsed.entry((index, *f)).or_insert_with(|| {
                             let (mut refs, mut names) = (Vec::new(), Vec::new());
                             if let Some((node, _)) = model.parsed_formulas.get(index as usize).and_then(|s| s.get(*f as usize)) {
                                 collect(node, &mut refs, &mut names);
                                 model.spans_read(node).iter().for_each(|n| collect(n, &mut refs, &mut names));
                             }
-                            let fixed = names.iter().flat_map(|t| self.blocks_of(index, t)).collect();
-                            (refs, fixed)
+                            let (fixed, behind) = self.blocks_behind(index, names);
+                            (refs, fixed, behind || ws.shared_formulas.get(*f as usize).is_some_and(|t| computes(t)))
                         });
+                        if *computes {
+                            computed.push(out.len());
+                        }
                         refs.iter().map(|r| r.from(row, column)).chain(fixed.iter().copied()).collect()
                     }
                     Cell::SpillCell { a, .. } => vec![Block { sheet: index, r0: a.0, c0: a.1, r1: a.0, c1: a.1 }],
@@ -169,7 +235,31 @@ impl Sheets {
                 out.push(((index, row, column), reads));
             }
         }
-        Some(out)
+        Some((out, computed))
+    }
+
+    /// The cells that these formulas written on sheet `on` name, also through defined names, and whether one
+    /// works out a reference while it runs.
+    pub(super) fn blocks_behind(&self, on: u32, mut formulas: Vec<String>) -> (Vec<Block>, bool) {
+        let (mut out, mut computed) = (Vec::new(), false);
+        let mut known = None;
+        let mut seen: HashSet<(String, Option<u32>)> = HashSet::new();
+        while let Some(formula) = formulas.pop() {
+            computed |= computes(&formula);
+            out.extend(self.blocks_of(on, &formula));
+            for t in tokens(&formula) {
+                let TokenType::Ident(name) = t else { continue };
+                let names = known.get_or_insert_with(|| self.model.as_ref().map(|m| m.get_model().workbook.get_defined_names_with_scope()).unwrap_or_default());
+                // The sheet's own first, then the workbook's.
+                let called = |scope: Option<u32>| names.iter().find(|(n, s, _)| *s == scope && n.to_lowercase() == name.to_lowercase());
+                if let Some((n, scope, behind)) = called(Some(on)).or_else(|| called(None)) {
+                    if seen.insert((n.to_lowercase(), *scope)) {
+                        formulas.push(behind.clone());
+                    }
+                }
+            }
+        }
+        (out, computed)
     }
 
     /// The cells a formula written on sheet `on` names.
@@ -225,21 +315,20 @@ impl Sheets {
                 waiting.add(sheet, c.cell.row as i32, c.cell.column as i32);
             }
         }
-        let add = |waiting: &mut Waiting, b: &Block| (b.r0..=b.r1).for_each(|r| (b.c0..=b.c1).for_each(|c| { waiting.add(b.sheet, r, c); }));
         // By place in the workbook: hidden sheets count as well.
         let ids: Vec<u32> = if self.data_tables.is_empty() { Vec::new() } else { self.every_sheet().into_iter().map(|(id, _)| id).collect() };
         let (behind, mut others): (Vec<_>, Vec<_>) = self.data_tables.iter().filter_map(|t| {
             let sheet = ids.iter().position(|id| *id == t.sheet)? as u32;
             Some((t.behind, Block { sheet, ..t.results }, t.edge.map(|b| Block { sheet, ..b })))
         }).partition(|t| t.0);
-        behind.iter().for_each(|(_, results, _)| add(&mut waiting, results));
+        behind.iter().for_each(|(_, results, _)| waiting.add_all(results));
         let Some(formulas) = self.formula_reads() else {
             // Too many to tell which of them read a cell that waits: any may. A result over a Table waits for
             // a short time only. A data table is not followed in such a workbook, and would be behind again
             // with the next change: because of one, no formula is marked, only its own results are.
             let sheets = if slots.is_empty() { Vec::new() } else { self.calculated_sheets() };
             if !slots.is_empty() {
-                others.iter().for_each(|(_, results, _)| add(&mut waiting, results));
+                others.iter().for_each(|(_, results, _)| waiting.add_all(results));
             }
             for (sheet, _) in sheets {
                 let Ok(ws) = m.get_model().workbook.worksheet(sheet) else { continue };
@@ -262,7 +351,7 @@ impl Sheets {
             others.retain(|(_, results, edge)| {
                 let reads = edge.iter().any(|b| waiting.any_in(b));
                 if reads {
-                    add(&mut waiting, results);
+                    waiting.add_all(results);
                     spread = true;
                 }
                 !reads
@@ -293,7 +382,7 @@ impl Sheets {
                         collect(node, &mut refs, &mut names);
                         model.spans_read(node).iter().for_each(|n| collect(n, &mut refs, &mut names));
                     }
-                    refs.iter().map(|x| x.from(r, c)).chain(names.iter().flat_map(|t| self.blocks_of(index, t))).collect()
+                    refs.iter().map(|x| x.from(r, c)).chain(self.blocks_behind(index, names).0).collect()
                 }
             }
             Some(Cell::SpillCell { a, .. }) => vec![Block { sheet: index, r0: a.0, c0: a.1, r1: a.0, c1: a.1 }],

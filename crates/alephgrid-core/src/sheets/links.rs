@@ -75,6 +75,13 @@ impl Sheets {
         self.model.as_ref().zip(self.link_sheet()).and_then(|(m, sheet)| m.get_cell_content(sheet, slot as i32, RESULT_COLUMN).ok()).unwrap_or_default()
     }
 
+    /// [`Self::slot_content`], also of a slot whose result fills several cells.
+    pub(super) fn held_content(&self, slot: u32) -> String {
+        let own = format!("{SPILL_PREFIX}{slot}");
+        let spill = self.model.as_ref().and_then(|m| Some((m, m.get_worksheets_properties().iter().position(|p| p.name == own)?)));
+        spill.map_or_else(|| self.slot_content(slot), |(m, sheet)| m.get_cell_content(sheet as u32, 1, 1).unwrap_or_default())
+    }
+
     pub fn anchor(&self, anchor: u32) -> Anchor {
         let (Some(m), Some(sheet)) = (self.model.as_ref(), self.link_sheet()) else { return Anchor::Missing };
         let content = m.get_cell_content(sheet, anchor as i32, 1).unwrap_or_default();
@@ -265,6 +272,8 @@ pub(crate) struct Feeding {
     pub refused: Option<String>,
     /// Not all were visited.
     pub partly: bool,
+    /// One of the cells that were looked for is among what was visited ([`Sheets::feeding`]).
+    pub met: bool,
 }
 
 impl Sheets {
@@ -602,6 +611,11 @@ impl Sheets {
     /// nothing: versions up to 0.6.0 did not follow it. Then the slots found are not all.
     /// References computed while evaluating (`INDIRECT`, `OFFSET`) are not followed.
     pub(crate) fn slots_feeding(&self, cells: &[CellRef], ranges: &[crate::table_formula::RangeRef]) -> Feeding {
+        self.feeding(cells, ranges, &[])
+    }
+
+    /// [`Self::slots_feeding`], which also says whether the cells `sought` (from 1) feed the given ones.
+    pub(crate) fn feeding(&self, cells: &[CellRef], ranges: &[crate::table_formula::RangeRef], sought: &[(u32, i32, i32)]) -> Feeding {
         let mut out = Feeding::default();
         let Some(m) = self.model.as_ref() else { return out };
         let model = m.get_model();
@@ -641,6 +655,7 @@ impl Sheets {
             if !seen.insert((s, r, c)) {
                 continue;
             }
+            out.met |= sought.contains(&(s, r, c));
             match wb.worksheet(s).ok().and_then(|ws| ws.cell(r, c).map(|c| c.into_owned())) {
                 Some(Cell::CellFormula { .. } | Cell::ArrayFormula { .. }) => {
                     let content = m.get_cell_content(s, r, c).unwrap_or_default();
@@ -666,6 +681,7 @@ impl Sheets {
                         TokenType::Range { sheet, left, right } => {
                             let Some(t) = (match &sheet { Some(n) => sheet_index(n), None => Some(on) }) else { continue };
                             let Ok(ws) = wb.worksheet(t) else { continue };
+                            out.met |= sought.iter().any(|(s, r, c)| *s == t && (left.row.min(right.row)..=left.row.max(right.row)).contains(r) && (left.column.min(right.column)..=left.column.max(right.column)).contains(c));
                             let dim = *dims.entry(t).or_insert_with(|| { let d = ws.dimension(); (d.min_row, d.max_row, d.min_column, d.max_column) });
                             let (r1, r2) = (left.row.min(right.row).max(dim.0), left.row.max(right.row).min(dim.1));
                             let (c1, c2) = (left.column.min(right.column).max(dim.2), left.column.max(right.column).min(dim.3));

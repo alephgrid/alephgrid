@@ -14,6 +14,7 @@ use ts_rs::TS;
 
 use crate::datatables::CellSpot;
 use crate::goalseek::CellPlace;
+use crate::sheets::blind::Judge;
 use crate::sheets::whatif::{Held, Trial};
 use crate::sheets::{column_name, CellArea};
 use crate::Reader;
@@ -574,6 +575,8 @@ impl Reader {
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => bail!("a goal seek or a solver is running in this workbook; try again when it is done"),
         };
+        let judge = Judge::of(&self.db())?;
+        let place = |s: &CellSpot| CellPlace { sheet, row: s.row, column: s.column };
         let bytes = {
             let s = self.sheets();
             s.info(sheet)?;
@@ -588,11 +591,15 @@ impl Reader {
                     bail!("the changing cell {} holds a text; choose cells that hold numbers", name(v));
                 }
             }
+            let tried: Vec<CellPlace> = variables.iter().map(place).collect();
+            let results: Vec<CellPlace> = std::iter::once(&model.cell).chain(&read).map(place).collect();
+            if let Some(why) = judge.why(&s, &tried, &results) {
+                bail!("{}", why.refusal("The solver"));
+            }
             s.for_trial("the solver")?
         };
         let trial = Trial::open(&bytes)?;
         drop(bytes);
-        let place = |s: &CellSpot| CellPlace { sheet, row: s.row, column: s.column };
         let before: Vec<Option<f64>> = variables.iter().map(|v| trial.held(place(v)).number()).collect();
         let result_before = trial.held(place(&model.cell)).number();
         *self.shared().solving.lock().unwrap_or_else(|e| e.into_inner()) = Some(Solving { run: run.to_string(), tried: 0, best: None, stop: false });

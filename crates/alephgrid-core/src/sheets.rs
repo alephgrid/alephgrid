@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub(crate) mod audit;
+pub(crate) mod blind;
 mod calculate;
 mod editing;
 mod find;

@@ -111,6 +111,7 @@ here, or a row names nothing that exists. It also fails when the CI configuratio
 | benchmark | `crates/alephgrid-core/src/tests/table_formulas.rs` | `analyst_benchmark` | Opt-in F.T04 benchmark against its budgets | maintainers | run by hand with `--ignored` |
 | benchmark | `crates/alephgrid-server/tests/python.rs` | `bench_a_million_rows_with_100k_distinct_values` | Opt-in 8.06 timing run over a million rows | maintainers | run by hand with `--ignored` |
 | benchmark | `crates/alephgrid-core/src/tests/recalc.rs` | `issue_321_what_asking_costs` | Opt-in timing run: what it costs to ask whether rows go by a waiting cell, also with 2,000 Tables | maintainers | run by hand with `--ignored` |
+| benchmark | `crates/alephgrid-core/src/datatables.rs` | `time_of_an_edit_with_many_formulas` | Opt-in timing run: what one edit costs beside 290,000 formulas, without and with data tables (#443) | maintainers | run by hand with `--ignored` |
 | generator | `crates/alephgrid-core/src/tests/compat.rs` | `write_sample_workbook` | Writes `docs/samples/analyst-sample.xlsx`; not a check | maintainers | — |
 | quarantined | `crates/alephgrid-core/src/tests/kepttotals.rs` | `a_total_worked_out_during_a_read_goes_by_the_rows_shown` | A total worked out while the grid is being read goes by the filter, not by the rows still shown | maintainers | #324 |
 | quarantined | `crates/alephgrid-server/tests/agentreads.rs` | `a_cell_beside_a_table_is_evidence_of_a_read_across_the_edge` | A sheet cell read together with Table rows in one range is not checked yet | maintainers | #304 |
