@@ -17,25 +17,27 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   a cell it reads. Back in this version it shows `#REF!`, and you have to enter that address again.
 - **If a package manager installed Alephgrid, look where your workbooks are.** If there is an `alephgrid-data` in
   the folder that holds the program, stop Alephgrid and move it to your home folder before you upgrade. The
-  package manager can delete it with the program. If your home folder has an `alephgrid-data` already, move it to
-  another place and start Alephgrid with `--data-dir`. Do not mix the two.
+  package manager can delete it with the program. If your home folder has an `alephgrid-data` already, leave that
+  one there. Move the one beside the program to another place, and start Alephgrid with `--data-dir`. Do not mix
+  the two.
 
 ### What behaves differently
 
-- **New workbooks are no longer kept in a folder that a package manager deletes.** A double-click on the
-  program starts it in the program's own folder, and its workbooks were kept there. Scoop and winget delete that
-  folder when they remove the program, and every workbook in it. Now Alephgrid notices when it is started in a
-  folder of Scoop, winget, Homebrew, npm or a Python package manager. New workbooks then go to `alephgrid-data` in
-  your home folder, and Alephgrid says so. An `alephgrid-data` that is there already stays in use, with a warning.
-  Everywhere else nothing changes, also for a zip that you unpacked yourself
+- **New workbooks are no longer kept in a folder that a package manager deletes.** On Windows, a double-click on
+  the program starts it in the program's own folder, and its workbooks were kept there. A package manager can
+  delete that folder with the program, and every workbook in it. Now Alephgrid notices when it is started in a
+  folder of Scoop, winget, Homebrew, npm or a Python package manager such as uv or pipx. New workbooks then go to
+  `alephgrid-data` in your home folder, and Alephgrid says so. An `alephgrid-data` beside the program stays in
+  use, with a warning. Everywhere else nothing changes, also for a zip that you unpacked yourself
   ([more](docs/OPERATIONS.md#where-workbooks-are-kept)).
-- **`alephgrid receipts export` reads `ALEPHGRID_DATA_DIR`**, as the other commands do. `--data-dir` still wins.
+- **`alephgrid receipts export` reads `ALEPHGRID_DATA_DIR`**, as the server does. `--data-dir` still wins.
 - **The terminal is quieter on your own computer.** It no longer prints lines such as `allocation ready` for
   every workbook. Warnings stay. To see all lines again, set `RUST_LOG=alephgrid=info`. Nothing changes on a
   server with accounts.
 - **`docker-compose.yml` in the repository now opens port 7878 to the same computer only.** Before, every
   computer on the network could reach it, without HTTPS. If yours is used from other computers, put HTTPS in
-  front of it, as [deploy/team](deploy/team/compose.yaml) does.
+  front of it, as [deploy/team](deploy/team/compose.yaml) does. If you move to deploy/team, you start with new,
+  empty volumes, and must [restore a backup](docs/OPERATIONS.md#restore) there.
 
 ### Security
 

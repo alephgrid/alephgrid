@@ -12,19 +12,20 @@ Alephgrid prints the folder in use after "Data:" when it starts. You can name on
 
 There is one exception. Scoop, winget, Homebrew, npm and the Python package managers keep each program
 in a folder of their own. They can delete that folder, and everything in it, when they update or remove
-the program. A double-click on the program starts Alephgrid in that folder. Then:
+the program. On Windows, a double-click on the program starts Alephgrid in that folder. When it is started
+there:
 
 - **New workbooks** go to `alephgrid-data` in your home folder, and Alephgrid says so.
-- **An `alephgrid-data` that is there already** stays in use, and Alephgrid prints a warning. Do what
-  the warning says before you update or remove Alephgrid.
+- **An `alephgrid-data` in the package manager's folder** stays in use, and Alephgrid prints a warning. Do
+  what the warning says before you update or remove Alephgrid.
 - **If that `alephgrid-data` is a link to another place**, Alephgrid uses it as it is.
 
 Alephgrid never moves workbooks itself. To move them, stop Alephgrid and move the whole folder. If there is
 an `alephgrid-data` in the new place, do not replace it, and do not mix the two: choose another place, and
 start Alephgrid with `--data-dir`.
 
-Alephgrid knows the folders of package managers by their names. If you told one to put the program into a
-folder with a name of your own, name a data folder too.
+Alephgrid knows the folders of package managers by their names and by what is beside them. If you told one to
+put the program into a folder with a name of your own, name a data folder too.
 
 ## What is in the data directory
 
@@ -74,10 +75,10 @@ JSON object per line for a log collector; the default `text` is for people. Leve
 `RUST_LOG` (default `alephgrid=info,tower_http=warn`; `tower_http=debug` adds one line per
 request with its status and latency).
 
-- On a person's own computer (`--auth local`, reached from that computer only) the text log leaves out
-  most information lines, such as `allocation ready`. Warnings stay, and so do files opened at the
-  start, backups and updates of stored files. The diagnostics bundle keeps every line. To see them in the
-  terminal, set `RUST_LOG=alephgrid=info`.
+- On a person's own computer (`--auth local`, reached from that computer only and without a public URL)
+  the text log leaves out most information lines, such as `allocation ready`. Warnings stay, and so do
+  files opened at the start, backups and updates of stored files. The diagnostics bundle keeps every
+  line. To see them in the terminal, set `RUST_LOG=alephgrid=info`.
 - Every response carries an `x-request-id` header. A proxy's own id is kept when it is short
   and plain (letters, digits, `-`, `_`, `.`, at most 64); otherwise the server makes one.
 - Lines written while handling a request carry a `request` span with `request_id`, `method`

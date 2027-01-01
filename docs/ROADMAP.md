@@ -33,7 +33,7 @@ Alephgrid comes through an install script, npm, PyPI, Homebrew, Docker and as fi
 Windows. winget and Scoop for Windows are being prepared. From 0.7.1 on, the release files carry a signature that anyone
 can check ([how](OPERATIONS.md#check-who-built-a-download)). They have no certificate from Apple or
 Microsoft, so macOS and Windows warn about a file that you download with a browser. An install by
-command gives no such warning.
+command gives no such warning. On Windows 11, Smart App Control can still block the program.
 
 ## Being considered
 
