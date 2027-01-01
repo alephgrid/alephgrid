@@ -21,6 +21,21 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   one there. Move the one beside the program to another place, and start Alephgrid with `--data-dir`. Do not mix
   the two.
 
+- **Some formulas on sheets may have lost brackets, and this version cannot bring them back.** See the first
+  entry under Fixed. A workbook from 0.7.0 or earlier opens with the numbers it showed. But if the brackets are
+  gone from the file, the next change works out the formula without them, and the number can change.
+  **Look for these formulas** on your sheets, also in workbooks that were made from an imported file:
+  - a percent sign after a reference or a function that follows an operator, such as `=A1+B1%`, if you
+    meant `=(A1+B1)%`. The same with `-`, `*`, `/`, `^`, `&` and comparisons.
+  - `&` and a comparison together, such as `=A1&B1=C1`, if you meant `=A1&(B1=C1)`.
+  - two comparisons, such as `=A1<B1=C1`, if you meant `=A1<(B1=C1)`.
+  - `&` together with `+`, `-`, `*` or `/`, such as `=A1+B1&C1`, if you meant `=A1+(B1&C1)`.
+  - **in a workbook where cells were cut and pasted before**, on any sheet: also brackets after a minus, beside
+    `^`, and around a sum that is joined with `+` or `-`. Examples are `=10-A1-B1`, if you meant `=10-(A1-B1)`,
+    and `=A1+B1^2`, if you meant `=(A1+B1)^2`. These already show the wrong number.
+
+  If brackets are missing, type the formula again. It then keeps them.
+
 ### What behaves differently
 
 - **New workbooks are no longer kept in a folder that a package manager deletes.** On Windows, a double-click on
@@ -48,6 +63,20 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Fixed
 
+- **A formula on a sheet keeps its brackets** (#457). In 0.7.0 and earlier, some brackets were left out when a
+  sheet was saved, and the formula then meant something else. With 2 in A1 and 3 in B1, `=(A1+B1)%` showed 0.05.
+  After a sheet was added it showed 2.03. The same happened after a restart and a change, after a row or a
+  column was put in, and in an exported or imported file. Nothing marked the wrong number. Two formulas that
+  differed only by such brackets could also show the same result at once. Concerned were a percent sign after
+  brackets, a comparison in brackets beside `&` or another comparison, and `&` in brackets beside `+`, `-`, `*`
+  or `/`. Now what is saved is read as the same formula. Brackets that change no number, as in `=A1+(B1+C1)`,
+  stay too.
+- **Cutting and pasting a cell no longer changes formulas that do not read it** (#459). In 0.7.0 and earlier it
+  took brackets out of formulas on every sheet of the workbook. `=10-(A1-B1)` became `=10-A1-B1` and went from
+  11 to 5, and `=(A1+B1)^2` became `=A1+B1^2`. Nothing marked it. Now a cut changes only the addresses of the
+  cells that moved. Undo of such a cut, if it is still among the steps, brings the formulas back.
+- **A formula over a Table that fills several cells stays as it is when a cell is cut and pasted** (#451). It
+  showed `#ERROR!`. So did formulas with a list in braces, such as `=SUM({1,2,3})`.
 - **Hiding works again for every sheet: formulas on a hidden sheet are calculated like all others** (#393).
   The refusals of 0.7.0 are gone, also those of Undo and Redo. In 0.7.0 and earlier, a formula over
   a Table was not worked out again while its sheet was hidden. A cell on another sheet that showed the
