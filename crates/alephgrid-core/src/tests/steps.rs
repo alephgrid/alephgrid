@@ -7,7 +7,7 @@ use crate::model::{Filter, FilterOp, SortKey};
 use serde_json::json;
 
 /// Table `t` (n, s, d) on a sheet, with two ordinary columns left of it.
-fn workbook() -> (TempWb, u32) {
+pub(super) fn workbook() -> (TempWb, u32) {
     let mut t = TempWb::new();
     t.wb.create_table_from_query("t", "SELECT i::INTEGER AS n, 'r' || i AS s, i * 1.5::DOUBLE AS d FROM range(8) r(i)").unwrap();
     let sheet = t.wb.sheet_table("t").unwrap().unwrap().sheet;
@@ -46,7 +46,7 @@ fn state(wb: &Workbook, sheet: u32) -> String {
 }
 
 /// A small generator, so a failure names its seed.
-struct Dice(u64);
+pub(super) struct Dice(pub(super) u64);
 
 impl Dice {
     fn roll(&mut self, n: u64) -> u64 {
@@ -56,7 +56,7 @@ impl Dice {
 }
 
 /// One change of any kind; false when this one does not apply now.
-fn change(wb: &mut Workbook, sheet: u32, dice: &mut Dice, k: usize) -> bool {
+pub(super) fn change(wb: &mut Workbook, sheet: u32, dice: &mut Dice, k: usize) -> bool {
     let view = shared(wb);
     let rows = wb.view_info(view).unwrap().row_count;
     let home = wb.sheet_table("t").unwrap().unwrap();

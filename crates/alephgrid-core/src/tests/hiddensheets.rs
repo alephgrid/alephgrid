@@ -326,7 +326,7 @@ fn an_exported_total_on_a_hidden_sheet_is_its_number() {
     }
 }
 
-fn pivot(source: PivotSource, by: &str, sum: &str) -> PivotSpec {
+pub(super) fn pivot(source: PivotSource, by: &str, sum: &str) -> PivotSpec {
     PivotSpec {
         source,
         rows: vec![PivotField { column: by.into(), items: None, sort: PivotSort::default() }],
