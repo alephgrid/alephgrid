@@ -80,6 +80,17 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     marked too, and an agent is told so. (#395)
   - A column that a formula on a hidden sheet reads can no longer be deleted, as with a visible sheet.
 
+- **What-if tools no longer show numbers that did not follow the value they stand for** (#443). Goal seek, data
+  tables, scenario reports and the solver try values on a copy of the sheets. There, what a formula takes from a
+  Table kept its present value. So a result that depends on the tried cell through a Table was wrong, with no mark.
+  Now goal seek, the solver and a new data table refuse such a result and name the cell. A scenario report says
+  `not worked out` and why. A data table that you already have keeps its numbers, marked as out of date, and the list of
+  data tables gives the reason. This version also marks such data tables of earlier versions when you open the workbook.
+  The same goes for results of another data table. The advanced filter refuses a criteria formula that reads a
+  Table: it compared with an error or with empty cells.
+- **A SQL function or query that needs something Alephgrid does not have says so.** It told you to install an
+  extension of the database, which nobody can do here.
+
 ### Known issues
 
 The known issues of 0.7.0 below are still open, except those under "Hidden sheets" that are not repeated here.

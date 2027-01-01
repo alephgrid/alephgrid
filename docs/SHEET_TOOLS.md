@@ -566,8 +566,25 @@ Find the number that makes a formula give the result you want.
   the nearest one.
 
 Limits: one cell changes, and it holds a number or is empty. The search takes at most ten seconds,
-and works in workbooks with at most 500,000 filled cells outside Tables. It does not work through a
-Table's calculated column that lies between the two cells.
+and works in workbooks with at most 500,000 filled cells outside Tables. It refuses a result that
+depends on the cell [through a Table](#what-if-tools-and-tables).
+
+### What-if tools and Tables
+
+Goal seek, data tables, scenario reports and the solver try values on a copy of the sheets. What a formula takes
+from a Table keeps its present value there. So these tools refuse, or say so in place of a number, when the
+result depends on a tried cell through a Table. The tried cell is then a condition or a lookup value of a formula
+over the Table, or a calculated column reads it. The results of another data table count in the same way.
+
+- `=A1*2+SUM(big[amount])` works: what it takes from the Table does not depend on `A1`.
+- `=SUMIFS(big[amount],big[k],">"&A1)` is refused for other values of `A1`. This also goes for a condition that
+  stands in a cell of its own, as the message for a formula over too many cells advises.
+- Some formulas over small Tables, such as `=SUMPRODUCT((big[k]>A1)*big[amount])`, are worked out with the values of
+  the Table, at most 100,000 cells for one formula. Those work. When the Table grows past that, they do not.
+- A formula on the way with `INDIRECT` or `OFFSET` is refused when a formula over a Table, or a data table, could be
+  behind it.
+- In a very large workbook, with more than 300,000 formulas, a result can be refused although it does not depend on
+  the cell through a Table, because not every formula is followed.
 
 ## Data tables
 
@@ -584,8 +601,10 @@ See what a formula gives for many values of one or two inputs.
 
 Limits: the input cells are on the sheet of the table and hold values. A table tries at most 2,500 values
 and holds at most 10,000 results; a sheet holds 50 tables. When the tables need more than 1.5 seconds, they
-keep their older results and a message offers *Recalculate*. Formulas that read Tables keep their present
-results while a value is tried. `NOW` and `RAND` alone do not start a new calculation of a table. An XLSX
+keep their older results and a message offers *Recalculate*. A data table is not made when its formulas depend on
+an input cell [through a Table](#what-if-tools-and-tables). When that begins later, the results stay as they were
+and are marked, and the list under *Data table…* gives the reason. *Recalculate* does not help then. The table
+follows again when the formulas allow it. `NOW` and `RAND` alone do not start a new calculation of a table. An XLSX
 file gets the results as values.
 
 ## Scenarios
@@ -599,7 +618,8 @@ Keep named sets of values for some cells, and compare what they lead to.
 - Scenarios are saved with the workbook and move with their cells.
 
 Limits: a changing cell holds a value, not a formula, and is on the sheet of the scenario. XLSX files carry
-scenarios of up to 32 cells each.
+scenarios of up to 32 cells each. Where a result depends on a changed cell
+[through a Table](#what-if-tools-and-tables), the report says `not worked out` and why.
 
 ## Solver
 
@@ -622,8 +642,11 @@ What it can solve:
   one, and it cannot prove that no better one exists. Other starting values can lead to another answer. Up
   to 50 changing cells. Formulas that jump, such as `IF` and `ROUND`, are hard for it.
 
+The solver refuses a target, or a cell of a limit, that depends on a changing cell
+[through a Table](#what-if-tools-and-tables).
+
 Limits: 500 single limits, 60 seconds, one run at a time in a workbook. All cells of the model are on one
-sheet. Formulas that read Tables keep their present results during the search. Models are not saved with
+sheet. Models are not saved with
 the workbook.
 
 ## Forecast sheet
@@ -672,7 +695,8 @@ Filter rows by conditions that stand in cells.
 - *Unique rows only* leaves repeated rows out. *Clear filter* ends the filter.
 
 Limits: a filter in place hides whole rows, so it does not run on a sheet with a Table. The filter does not
-run again by itself when cells change.
+run again by itself when cells change. A formula among the conditions cannot read a Table: put it in a column
+of the range and name that column in the criteria.
 
 ## Flash fill
 
