@@ -13,8 +13,8 @@ use ts_rs::TS;
 
 use crate::goalseek::CellPlace;
 use crate::sheetfollow::{area_after, line_after, SheetThing};
-use crate::sheets::blind::{Judge, Why};
-use crate::sheets::trace::{Block, DataTableCells, Formulas};
+use crate::sheets::blind::{Judge, Through, Why};
+use crate::sheets::trace::{Block, DataTableCells, Formulas, Once};
 use crate::sheets::whatif::{input, late, Held, Trial};
 use crate::sheets::{column_name, CellArea, HiddenToo, SheetInput, Sheets};
 use crate::steps::Part;
@@ -171,6 +171,14 @@ impl DataTable {
         }
     }
 
+    /// The cells with the values it tries.
+    fn values(&self) -> Vec<CellArea> {
+        let (a, results) = (&self.area, self.results());
+        let top = self.row_input.map(|_| CellArea { row: a.row, rows: 1, ..results });
+        let left = self.column_input.map(|_| CellArea { column: a.column, columns: 1, ..results });
+        top.into_iter().chain(left).collect()
+    }
+
     fn runs(&self) -> u32 {
         let (rows, columns) = (self.area.rows - 1, self.area.columns - 1);
         match (self.row_input, self.column_input) {
@@ -263,10 +271,16 @@ pub(crate) fn cells_of(conn: &duckdb::Connection) -> Result<Vec<DataTableCells>>
     for (key, value) in rows {
         let Some(sheet) = key.rsplit(':').next().and_then(|id| id.parse().ok()) else { continue };
         for t in read_setting(&key, Some(&value)).unwrap_or_default().tables {
-            let from_1 = |a: &CellArea| Block { sheet: 0, r0: a.row as i32 + 1, c0: a.column as i32 + 1, r1: (a.row + a.rows) as i32, c1: (a.column + a.columns) as i32 };
-            let edge = [CellArea { rows: 1, ..t.area }, CellArea { columns: 1, ..t.area }].map(|a| from_1(&a));
+            let from_1 = |a: &CellArea| Block::of(0, a);
+            let results = t.results();
+            let formulas = from_1(&match (t.row_input, t.column_input) {
+                (Some(_), Some(_)) => CellArea { rows: 1, columns: 1, ..t.area },
+                (None, _) => CellArea { row: t.area.row, rows: 1, ..results },
+                _ => CellArea { column: t.area.column, columns: 1, ..results },
+            });
+            let values = t.values().iter().map(from_1).collect();
             let inputs = [t.row_input, t.column_input].iter().flatten().map(|c| (c.row as i32 + 1, c.column as i32 + 1)).collect();
-            out.push(DataTableCells { sheet, results: from_1(&t.results()), edge, inputs, behind: t.stale });
+            out.push(DataTableCells { sheet, results: from_1(&results), formulas, values, inputs, behind: t.stale });
         }
     }
     Ok(out)
@@ -305,12 +319,10 @@ impl Formulas {
         ];
         let mut queue: Vec<Block> = edge.into_iter().chain([t.row_input, t.column_input].into_iter().flatten().map(|i| one(i.row, i.column))).collect();
         let mut blocks: HashSet<Block> = queue.iter().copied().collect();
-        let mut followed: HashSet<usize> = HashSet::new();
+        let mut once = Once::default();
         while let Some(b) = queue.pop() {
-            for i in self.within(&b) {
-                if followed.insert(i) {
-                    queue.extend(self.reads[i].1.iter().filter(|b| blocks.insert(**b)));
-                }
+            for i in once.within(self, &b) {
+                queue.extend(self.reads[i].1.iter().filter(|b| blocks.insert(**b)));
             }
         }
         // Small ranges cell by cell; the cells of large ones as the sheets hold them.
@@ -444,6 +456,8 @@ impl Workbook {
             wb.with_sheets(|s| s.set(sheet, &inputs_of(&table, &values)))?;
             table.mark = wb.data_table_mark(sheet, &table)?;
             all.tables.push(table);
+            // Its results are fixed values for the others from now on, also when they are what was there.
+            wb.columns_judged = None;
             wb.put_thing(sheet, &all)
         })?;
         self.data_tables(sheet)
@@ -458,6 +472,8 @@ impl Workbook {
         self.mutating("sheet_data_table_delete", None, |wb| {
             wb.data_tables_labelled()?;
             wb.put_thing(sheet, &all)?;
+            // Others may be able to follow now, though no cell changes.
+            wb.columns_judged = None;
             if clear {
                 let none = vec![vec![Held::Empty; area.columns as usize - 1]; area.rows as usize - 1];
                 wb.with_sheets(|s| s.set(sheet, &inputs_of(&gone, &none)))?;
@@ -564,7 +580,12 @@ impl Workbook {
     pub(crate) fn mark_data_tables(&mut self) {
         match self.data_table_cells() {
             Ok(tables) => {
-                let other = self.sheets().set_data_tables(tables);
+                let through = if tables.iter().any(|t| t.behind) { Through::of(&self.db()) } else { Ok(Through::default()) };
+                let through = through.unwrap_or_else(|e| {
+                    eprintln!("alephgrid-core: could not read what the Tables and pivots go by, so marks do not go on through them: {e:#}");
+                    Through::default()
+                });
+                let other = self.sheets().set_data_tables(tables, through);
                 // The marks changed, whether or not a value did.
                 self.derived_sheets |= other;
             }
@@ -585,6 +606,24 @@ impl Workbook {
         }
         drop(q);
         Ok(self.columns_judged.replace(now.0) != Some(now.0))
+    }
+
+    /// The data tables, and the pivots that go by their results: those were written before the results were.
+    pub(crate) fn settle_data_tables_and_pivots(&mut self) -> Result<()> {
+        // A data table may read a pivot in turn.
+        for _ in 0..4 {
+            let before = self.sheet_epoch;
+            self.settle_data_tables()?;
+            let settled = self.sheet_epoch;
+            if settled == before || !crate::sheetpivots::any_pivots(&self.conn)? {
+                break;
+            }
+            self.sync_pivots()?;
+            if self.sheet_epoch == settled {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Work the data tables out again whose inputs the change in progress touched, as part of it.
@@ -1041,6 +1080,133 @@ mod through_tables {
         }
     }
 
+    /// A pivot over a Table goes by the columns it shows, and by no other.
+    #[test]
+    fn a_pivot_over_a_table_goes_by_the_columns_it_shows() {
+        use crate::{PivotField, PivotShow, PivotSort, PivotSource, PivotSpec, PivotValue};
+        for (shown, moves) in [("amount", false), ("priced", true)] {
+            let mut t = standing();
+            let sheet = calc(&t);
+            t.wb.add_formula_column_as("big", "priced", "=[@amount]*Calc!$A$1", crate::FormulaLanguage::Sheet).unwrap();
+            let value = PivotValue { aggregate: crate::analysis::Aggregate::Sum, column: Some(shown.into()), name: None, format: None, show: PivotShow::Plain };
+            let rows = vec![PivotField { column: "k".into(), items: Some(vec![Some("1".into()), Some("2".into())]), sort: PivotSort::default() }];
+            let spec = PivotSpec { source: PivotSource::Table { table: "big".into() }, rows, columns: vec![], values: vec![value], filters: vec![], subtotals: true, total_row: true, total_column: true, slicers: true };
+            let p = t.wb.create_pivot(Some(sheet), (14, 2), spec).unwrap();
+            let total = format!("{}{}", column_name(p.area.column + p.area.columns - 1), p.area.row + p.area.rows);
+            set(&mut t, 0, 5, &format!("={total}+$A$1"));
+            let cells = vec![crate::ScenarioCell { row: 0, column: 0, value: "100".into() }];
+            t.wb.set_scenario(sheet, None, crate::Scenario { name: "s".into(), note: String::new(), cells }).unwrap();
+            let report = t.wb.report_scenarios(sheet, &[CellSpot { row: 0, column: 5 }]).unwrap();
+            let told = t.wb.sheets().shown_text(report.index, 6, 2).unwrap();
+            let at = |column: u32| CellPlace { sheet, row: 0, column };
+            let sought = t.wb.reader().unwrap().goal_seek(at(5), 102.0, at(0));
+            if moves {
+                assert_eq!(told, format!("not worked out: Calc!{total} is in a pivot table"));
+                assert_eq!(sought.unwrap_err().to_string(), format!("Calc!{total} is in a pivot table, and its numbers depend on A1. Goal seek cannot work that out for other values yet."));
+            } else {
+                assert_eq!((told.as_str(), sought.unwrap().value), ("102", 100.0));
+            }
+        }
+    }
+
+    /// The mark goes on through a calculated column that reads a marked result, and the total over the column.
+    #[test]
+    fn a_mark_goes_on_through_a_column_of_a_table() {
+        let mut t = standing();
+        let sheet = calc(&t);
+        t.wb.add_formula_column_as("big", "priced", "=[@amount]*Calc!$J$2", crate::FormulaLanguage::Sheet).unwrap();
+        set(&mut t, 4, 10, "=SUM(big[priced])");
+        set(&mut t, 5, 10, "=K5+1");
+        set(&mut t, 6, 10, "=SUM(big[amount])");
+        let marks = |t: &TempWb| { let m = t.wb.sheets().fetch(sheet, 0, 20, 20).unwrap().stale; [4, 5, 6].map(|r| m.contains(&(r, 10))) };
+        assert_eq!(marks(&t), [false; 3]);
+        set(&mut t, 0, 3, ABOVE);
+        assert_eq!(marks(&t), [true, true, false]);
+        t.reopen();
+        assert_eq!(marks(&t), [true, true, false], "opened again");
+        set(&mut t, 0, 3, "=$A$1*2+SUM(big[amount])");
+        assert_eq!(marks(&t), [false; 3]);
+    }
+
+    /// And through a pivot over cells that read a marked result. A pivot and a total go by the new results
+    /// when the data table follows.
+    #[test]
+    fn a_mark_goes_on_through_a_pivot() {
+        use crate::{PivotField, PivotShow, PivotSort, PivotSource, PivotSpec, PivotValue};
+        let mut t = standing();
+        let sheet = calc(&t);
+        for (r, c, v) in [(9, 2, "region"), (9, 3, "amount"), (10, 2, "East"), (10, 3, "=$J$2*2"), (11, 2, "West"), (11, 3, "=$A$1+10")] {
+            set(&mut t, r, c, v);
+        }
+        let sheet_id = t.wb.sheets().sheet_id(sheet).unwrap();
+        let value = PivotValue { aggregate: crate::analysis::Aggregate::Sum, column: Some("amount".into()), name: None, format: None, show: PivotShow::Plain };
+        let rows = vec![PivotField { column: "region".into(), items: None, sort: PivotSort::default() }];
+        let source = PivotSource::Cells { sheet_id, area: CellArea { row: 9, column: 2, rows: 3, columns: 2 } };
+        let spec = PivotSpec { source, rows, columns: vec![], values: vec![value], filters: vec![], subtotals: true, total_row: true, total_column: true, slicers: true };
+        let p = t.wb.create_pivot(Some(sheet), (14, 2), spec).unwrap();
+        let (row, column) = (p.area.row + p.area.rows - 1, p.area.column + p.area.columns - 1);
+        set(&mut t, 4, 10, &format!("={}{}+1", column_name(column), row + 1));
+        set(&mut t, 5, 10, "=COUNTIFS(big[k],\"<=\"&$J$2)");
+        set(&mut t, 6, 10, "=D12");
+        let look = |t: &TempWb| {
+            let s = t.wb.sheets();
+            let marks = s.fetch(sheet, 0, 20, 20).unwrap().stale;
+            [(row, column), (4, 10), (5, 10), (6, 10)].map(|at| (s.shown_text(sheet, at.0, at.1).unwrap(), marks.contains(&at)))
+        };
+        let are = |values: [&str; 4], marked: bool| { let mut i = 0; values.map(|v| { i += 1; (v.to_string(), marked && i < 4) }) };
+        assert_eq!(look(&t), are(["2,410", "2,411", "1000", "10"], false));
+        // A pivot over cells is no way to try other values either.
+        let at = |row: u32, column: u32| CellPlace { sheet, row, column };
+        let total = format!("{}{}", column_name(column), row + 1);
+        let refused = t.wb.reader().unwrap().goal_seek(at(4, 10), 2500.0, at(0, 0)).unwrap_err().to_string();
+        assert_eq!(refused, format!("Calc!{total} is in a pivot table, and its numbers depend on A1. Goal seek cannot work that out for other values yet."));
+        set(&mut t, 0, 3, "=$A$1*2+COUNTIFS(big[k],\"<=500\")");
+        assert_eq!(look(&t), are(["1,410", "1,411", "700", "10"], false), "it follows");
+        set(&mut t, 0, 3, ABOVE);
+        assert_eq!(look(&t), are(["1,410", "1,411", "700", "10"], true));
+        t.reopen();
+        assert_eq!(look(&t), are(["1,410", "1,411", "700", "10"], true), "opened again");
+        set(&mut t, 0, 3, "=$A$1*2+SUM(big[amount])");
+        assert_eq!(look(&t), are(["2,410", "2,411", "1000", "10"], false));
+    }
+
+    /// More changing cells than one walk looks for: the message has the right one, and the others are no obstacle.
+    #[test]
+    fn a_report_with_many_changing_cells() {
+        let mut t = standing();
+        let sheet = calc(&t);
+        set(&mut t, 0, 5, "=SUM(O1:O90)+SUM(big[amount])");
+        set(&mut t, 0, 6, "=F1+COUNTIFS(big[k],\">\"&O85)");
+        let cells = (0..90).map(|row| crate::ScenarioCell { row, column: 14, value: "1".into() }).collect();
+        t.wb.set_scenario(sheet, None, crate::Scenario { name: "s".into(), note: String::new(), cells }).unwrap();
+        let report = t.wb.report_scenarios(sheet, &[CellSpot { row: 0, column: 5 }, CellSpot { row: 0, column: 6 }]).unwrap();
+        let s = t.wb.sheets();
+        // Four rows above the changing cells, and one between them and the results.
+        assert_eq!([95, 96].map(|r| s.shown_text(report.index, r, 2).unwrap()), ["1090", "not worked out: Calc!G1 reads a Table"]);
+        drop(s);
+        let judge = Judge::of(&t.wb.db()).unwrap();
+        let tried: Vec<CellPlace> = (0..90).map(|row| CellPlace { sheet, row, column: 14 }).collect();
+        let why = judge.why(&t.wb.sheets(), &tried, &[CellPlace { sheet, row: 0, column: 6 }]).unwrap();
+        assert!(why.refusal("It").contains("depends on O85."), "{}", why.refusal("It"));
+    }
+
+    /// Read by address, a Table that is sorted shows rows by the column it is sorted by.
+    #[test]
+    fn an_address_in_a_sorted_table_goes_by_every_column() {
+        let mut t = standing();
+        let sheet = calc(&t);
+        t.wb.add_formula_column_as("big", "priced", "=[@k]*Calc!$A$1", crate::FormulaLanguage::Sheet).unwrap();
+        set(&mut t, 0, 5, "=big!A2+$A$1");
+        let refused = |t: &TempWb| {
+            let at = |column: u32| CellPlace { sheet, row: 0, column };
+            Judge::of(&t.wb.db()).unwrap().why(&t.wb.sheets(), &[at(0)], &[at(5)]).is_some()
+        };
+        assert!(!refused(&t));
+        let view = crate::ViewSpec { table: "big".into(), sort: vec![crate::SortKey { column: "priced".into(), desc: true }], filters: vec![], hidden: vec![] };
+        t.wb.set_table_view("big", view).unwrap();
+        assert!(refused(&t));
+    }
+
     /// A total that is put off holds nothing yet. The data table keeps its numbers, marked, until the total is
     /// stored, and then follows by itself.
     #[test]
@@ -1082,5 +1248,22 @@ mod through_tables {
         look(&mut t, "three data tables and a formula over a Table that reads the input");
         set(&mut t, 30, 1, "=F1");
         look(&mut t, "one of them marked, because it goes through that formula");
+        // Running totals: 3,000 ranges that overlap. The edit itself is mostly the sheet engine, so this is the judging.
+        let mut t = standing();
+        let rows: Vec<SheetInput> = (0..3_000u32).flat_map(|i| [sheet_input(20 + i, 1, &format!("=$A$1+{i}")), sheet_input(20 + i, 2, &format!("=SUM(B$21:B{})", 21 + i))]).collect();
+        t.wb.set_sheet_cells(sheet, &rows).unwrap();
+        set(&mut t, 0, 5, "=SUMIFS(big[amount],big[k],\">\"&$B$1)");
+        set(&mut t, 0, 3, "=SUM(C21:C3020)");
+        let table = t.wb.data_tables(sheet).unwrap().remove(0);
+        let times: Vec<u128> = (0..5).map(|_| {
+            let at = Instant::now();
+            let formulas = Formulas::of(&t.wb.sheets()).map(Rc::new);
+            let judge = Judge::of(&t.wb.db()).unwrap().with(formulas.clone());
+            let s = t.wb.sheets();
+            assert!(table.why(&judge, &s, sheet).is_none());
+            formulas.unwrap().mark(&s, sheet, &table).unwrap();
+            at.elapsed().as_millis()
+        }).collect();
+        eprintln!("TIME judging one data table over running totals: {times:?} ms");
     }
 }

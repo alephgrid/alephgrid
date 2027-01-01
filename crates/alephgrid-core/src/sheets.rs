@@ -34,6 +34,7 @@ mod linebreaks;
 mod shift;
 pub(crate) mod times;
 pub(crate) mod trace;
+mod walk;
 pub(crate) mod whatif;
 pub(crate) mod weblinks;
 pub(crate) use format::is_font_name;
@@ -171,6 +172,9 @@ pub struct Sheets {
     waiting: std::collections::HashSet<u32>,
     /// The data tables: their results count as waiting too when they may be from an earlier state.
     data_tables: Vec<trace::DataTableCells>,
+    /// What table cells and pivots go by. Known only while the results of a data table may be from an earlier
+    /// state.
+    read_through: blind::Through,
     /// Them and every cell that reads one, worked out when asked (see `trace.rs`).
     waiting_cells: std::sync::OnceLock<std::collections::HashSet<(u32, i32, i32)>>,
     /// Where the Tables are and the names pointing into them (see `reads_table_area`).
@@ -288,6 +292,7 @@ impl Sheets {
             refusals: Default::default(),
             waiting: Default::default(),
             data_tables: Default::default(),
+            read_through: Default::default(),
             waiting_cells: Default::default(),
             table_areas: Vec::new(),
             table_names: Vec::new(),

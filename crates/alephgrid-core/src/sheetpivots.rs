@@ -407,7 +407,7 @@ fn find<'a>(columns: &'a [Column], name: &str) -> Result<&'a Column> {
 }
 
 /// Of the filters of a Table's view, those on columns that a slicer of any sheet lists.
-fn sliced(conn: &Connection, table: &str, view: Vec<Filter>) -> Result<Vec<Filter>> {
+pub(crate) fn sliced(conn: &Connection, table: &str, view: Vec<Filter>) -> Result<Vec<Filter>> {
     if view.is_empty() { return Ok(view); }
     let columns = crate::slicers::columns_of(conn, table)?;
     Ok(view.into_iter().filter(|f| columns.contains(&f.column)).collect())
@@ -1578,6 +1578,21 @@ pub(crate) fn written_areas(conn: &Connection, sheet_id: u32) -> Result<Vec<Cell
         return Ok(Vec::new());
     }
     Ok(all_written(conn)?.get(&sheet_id).map(|w| w.values().map(|w| w.area).filter(|a| a.rows > 0).collect()).unwrap_or_default())
+}
+
+/// The cells that each pivot of the workbook fills, by the id of the sheet, and what it shows.
+pub(crate) fn cells_of(conn: &Connection) -> Result<Vec<(u32, CellArea, PivotSpec)>> {
+    let mut out = Vec::new();
+    if any_pivots(conn)? {
+        for (sheet_id, written) in all_written(conn)? {
+            for p in definitions(conn, sheet_id)?.0 {
+                if let Some(w) = written.get(&p.id).filter(|w| w.area.rows > 0) {
+                    out.push((sheet_id, w.area, p.spec));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether a pivot fills this cell.

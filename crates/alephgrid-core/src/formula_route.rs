@@ -277,6 +277,73 @@ impl Places {
         out
     }
 
+    /// The columns (`None`: any) that the result of a formula goes by, both in lower case. Unlike
+    /// [`Self::columns_read`], of a VLOOKUP or an INDEX with a written column number only that column, and the
+    /// one with the keys. Where a Table is read by address and is sorted or filtered, or the formula goes by the
+    /// records shown, any column can decide which row it gets.
+    pub(crate) fn columns_taken(&self, formula: &str) -> Vec<(String, Option<String>)> {
+        fn numbered(e: &Expr, out: &mut Vec<(Span, Vec<usize>)>) {
+            match &e.kind {
+                ExprKind::Unary { expr, .. } => numbered(expr, out),
+                ExprKind::Binary { left, right, .. } => {
+                    numbered(left, out);
+                    numbered(right, out);
+                }
+                ExprKind::Call { name, args } => {
+                    let column = match args.get(2).map(|a| &a.kind) { Some(ExprKind::Number(n)) if *n >= 1.0 => Some(*n as usize), _ => None };
+                    // Only for cells named right there, not for what another function makes of them.
+                    let plain = |a: &Expr| matches!(a.kind, ExprKind::Table { .. } | ExprKind::Columns { .. } | ExprKind::Range(_));
+                    match (name.as_str(), column) {
+                        ("VLOOKUP", Some(n)) if plain(&args[1]) => out.push((args[1].span, vec![1, n])),
+                        ("INDEX", Some(n)) if plain(&args[0]) => out.push((args[0].span, vec![n])),
+                        _ => {}
+                    }
+                    args.iter().for_each(|a| numbered(a, out));
+                }
+                _ => {}
+            }
+        }
+        let refs = crate::table_formula::references(formula).unwrap_or_default();
+        let mut numbers = Vec::new();
+        if let Ok(known) = parsed(formula) {
+            numbered(&known.ast, &mut numbers);
+        }
+        let mut out: Vec<(String, Option<String>)> = Vec::new();
+        for r in &refs {
+            let (Reference::Own { span, .. } | Reference::Column { span, .. } | Reference::Table { span, .. } | Reference::Cell { span, .. } | Reference::Range { span, .. } | Reference::Columns { span, .. }) = r;
+            let wanted = numbers.iter().find(|(s, _)| s.start <= span.start && span.end <= s.end);
+            let few = wanted.zip(self.one_table(r)).and_then(|((_, numbers), (table, columns))| {
+                numbers.iter().map(|n| Some((table.to_lowercase(), Some(columns.get(n - 1)?.to_lowercase())))).collect::<Option<Vec<_>>>()
+            });
+            out.extend(few.unwrap_or_else(|| self.columns_read(std::slice::from_ref(r))));
+        }
+        let read = self.reads(formula, None);
+        if read.addressed {
+            out.extend(self.tables.iter().filter(|t| !t.view.is_identity()).map(|t| t.table.to_lowercase()).filter(|t| read.tables.contains(t)).map(|t| (t, None)));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The Table and its columns that a reference stands for, when it is nothing but columns of one Table.
+    fn one_table(&self, r: &Reference) -> Option<(&str, &[String])> {
+        let called = |name: &str| self.tables.iter().find(|t| t.table.eq_ignore_ascii_case(name));
+        match r {
+            Reference::Table { table, .. } if self.is_table(table) => called(table).map(|t| (t.table.as_str(), &t.columns[..])),
+            Reference::Columns { table, first, last, .. } => {
+                let t = called(table)?;
+                let place = |name: &str| t.columns.iter().position(|c| c.eq_ignore_ascii_case(name));
+                let (a, b) = (place(first)?, place(last)?);
+                Some((&t.table, &t.columns[a.min(b)..=a.max(b)]))
+            }
+            _ => match self.split(&self.address(r)?).as_slice() {
+                [Stretch { first, last, table: Some(t) }] => Some((&t.table, &t.shown[(first - t.column) as usize..=(last - t.column) as usize])),
+                _ => None,
+            },
+        }
+    }
+
     /// What the formula of the cell `at` reads, for deciding when to compute it again.
     pub(crate) fn reads(&self, formula: &str, at: Option<&CellRef>) -> Reads {
         let refs = crate::table_formula::references(formula).unwrap_or_default();
@@ -1829,6 +1896,9 @@ impl<'a, 'b> Router<'a, 'b> {
                 let position = t.source.start + n - 1 - t.header as u64;
                 return Ok(Some(match self.cell(&t.source.table, t.source.all, position, &column)? {
                     None => self.pending(span),
+                    // Where only arithmetic is left, a number is a number: the cells beside it stay with the
+                    // sheet engine, and a data table can try other values in them.
+                    Some(v @ CellValue::Number(_)) if self.shared_only.get() => self.known(f, v, span),
                     Some(v) => self.point(f, v, span),
                 }));
             }

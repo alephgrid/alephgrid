@@ -239,11 +239,11 @@ type Stretch = (i32, i32);
 /// The rows of each column of a sheet that ranges covered so far, as stretches (last row by first), or the
 /// other way round the columns of each row.
 #[derive(Default)]
-struct Covered(HashMap<(u32, i32), std::collections::BTreeMap<i32, i32>>);
+pub(super) struct Covered(HashMap<(u32, i32), std::collections::BTreeMap<i32, i32>>);
 
 impl Covered {
     /// Cover rows `from` to `to` of a column. Gives the stretches that were not covered before.
-    fn add(&mut self, sheet: u32, column: i32, from: i32, to: i32) -> Vec<Stretch> {
+    pub(super) fn add(&mut self, sheet: u32, column: i32, from: i32, to: i32) -> Vec<Stretch> {
         let rows = self.0.entry((sheet, column)).or_default();
         let (mut first, mut last, mut next, mut new) = (from, to, from, Vec::new());
         // Those that touch it become one with it, so each is gone through once.
@@ -274,12 +274,18 @@ pub(crate) struct Feeding {
     pub partly: bool,
     /// One of the cells that were looked for is among what was visited ([`Sheets::feeding`]).
     pub met: bool,
+    /// With cells to look for: a formula that was visited works out a reference while it runs.
+    pub computed: bool,
 }
 
 impl Sheets {
     /// Table-cell formulas by slot, shown in place of their slot references.
     pub(crate) fn set_table_cells(&mut self, formulas: HashMap<u32, String>) {
         self.table_cells = formulas;
+        if self.data_tables.iter().any(|t| t.behind) {
+            // A mark goes on through them.
+            self.waiting_cells.take();
+        }
     }
 
     /// Why table cells show `#CALC!`, by slot.
@@ -291,8 +297,13 @@ impl Sheets {
         !self.data_tables.is_empty()
     }
 
-    /// The data tables as they are now. Returns whether they are others than before.
-    pub(crate) fn set_data_tables(&mut self, tables: Vec<super::trace::DataTableCells>) -> bool {
+    /// The data tables as they are now, and what table cells and pivots go by (see
+    /// `read_through`). Returns whether they are others than before.
+    pub(crate) fn set_data_tables(&mut self, tables: Vec<super::trace::DataTableCells>, through: super::blind::Through) -> bool {
+        if self.read_through != through {
+            self.read_through = through;
+            self.waiting_cells.take();
+        }
         let other = self.data_tables != tables;
         if other {
             self.changes += 1;
@@ -670,6 +681,7 @@ impl Sheets {
                 _ => {}
             }
             while let Some((on, text)) = texts.pop() {
+                out.computed |= !sought.is_empty() && super::trace::computes(&text);
                 for t in tokens(&text) {
                     match t {
                         TokenType::Reference { sheet, row, column, .. } => {

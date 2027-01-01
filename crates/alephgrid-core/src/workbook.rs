@@ -569,7 +569,7 @@ impl Workbook {
             // A step can put a data table back without writing a cell.
             let sheets_changed = self.sheet_epoch != epoch || self.is_flipping().is_some();
             if sheets_changed || self.columns_changed()? {
-                self.settle_data_tables()?;
+                self.settle_data_tables_and_pivots()?;
             }
             if sheets_changed || self.sheets().has_data_tables() {
                 self.mark_data_tables();

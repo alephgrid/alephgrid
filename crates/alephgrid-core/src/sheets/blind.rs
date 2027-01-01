@@ -2,30 +2,31 @@
 //!
 //! The What-if tools try values on a copy of the sheets ([`super::whatif::Trial`]). The sheet engine works the
 //! copy out, and it knows no Table: what a formula takes from one stands in the formula's slot as a fixed
-//! value, for the present cells. The results of a data table are fixed values as well. When such a value
-//! depends on the cell that is tried, every number made from it is wrong in the copy. Here is decided whether a
-//! result depends on a tried cell in that way.
+//! value, for the present cells. The results of a data table and the cells of a pivot are fixed values as well.
+//! When such a value depends on the cell that is tried, every number made from it is wrong in the copy. Here is
+//! decided whether a result depends on a tried cell in that way.
 //!
 //! What a slot holds tells which cells went into its fixed part: those the formula names and the content of the
 //! slot does not name any more. `$A$1*2+SUMIFS(big[x],big[k],$A$1)` is held as `$A$1*2+1000`: the second `$A$1` is in
 //! the 1000. Nothing about the functions has to be known, and when the same formula is held otherwise (a
-//! Table grew past a limit) the answer follows.
+//! Table grew past a limit) the answer follows. One thing about the router has to be known: for an average it
+//! writes a cell twice ([`counted_again`]).
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use anyhow::Result;
+use ironcalc::base::types::Cell;
 
-use super::trace::{computes, Block, DataTableCells, Formulas, Waiting};
+use super::trace::{computes, Block, DataTableCells, Formulas, Once};
+use super::walk::{Fixed, Ground, Marks, Parts, Place, Walk, MOST, REACHES};
 use super::{column_name, Sheets, LINK_SHEET, SPILL_PREFIX};
 use crate::formula_route::Places;
 use crate::goalseek::CellPlace;
 use crate::reads::Db;
-use crate::table_formula::{references, CellRef, RangeForm, RangeRef, Reference};
-
-/// Times the formulas are gone through, down and up in turn. A chain in either direction needs one.
-const MAX_ROUNDS: usize = 40;
+use crate::sheetpivots::PivotSource;
+use crate::table_formula::{parsed, references, BinaryOp, CellRef, Expr, ExprKind, RangeForm, RangeRef, Reference, Span};
 
 /// Why the copy cannot tell a result.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +44,8 @@ enum What {
     Hidden,
     /// The cell is a result of a data table.
     Result(String),
+    /// The cell belongs to a pivot.
+    Pivot(String),
     TooMany,
     Computed,
 }
@@ -55,6 +58,7 @@ impl Why {
             What::Table(cell) => format!("{cell} reads a Table, and its result depends on {by}."),
             What::Hidden => format!("A formula between {by} and the result reads a Table."),
             What::Result(cell) => format!("{cell} is a result of a data table, and it depends on {by}."),
+            What::Pivot(cell) => format!("{cell} is in a pivot table, and its numbers depend on {by}."),
             What::TooMany => format!("This workbook has too many formulas to tell whether the result depends on {by} through a Table."),
             What::Computed => format!("Alephgrid cannot tell whether the result depends on {by} through a Table, because a formula on the way uses INDIRECT or OFFSET."),
         };
@@ -67,20 +71,12 @@ impl Why {
             What::Table(cell) => format!("{cell} reads a Table"),
             What::Hidden => "a formula on the way reads a Table".into(),
             What::Result(cell) => format!("{cell} is a result of a data table"),
+            What::Pivot(cell) => format!("{cell} is in a pivot table"),
             What::TooMany => "too many formulas to follow".into(),
             What::Computed => "a formula on the way uses INDIRECT or OFFSET".into(),
         };
         format!("not worked out: {why}")
     }
-}
-
-/// The cells that go into the fixed part of a slot, and the ones its content leaves to the sheet engine.
-#[derive(Default)]
-struct Parts {
-    fixed: Vec<Block>,
-    left: Vec<Block>,
-    /// It works out a reference while it runs.
-    computed: bool,
 }
 
 /// What a formula names, so that two texts of it can be compared.
@@ -90,13 +86,73 @@ enum Named {
     Name(String),
 }
 
-/// Where values spread to from the tried cells.
-struct Spread {
-    moved: Waiting,
-    /// Cells with a fixed value that should have moved.
-    blind: Waiting,
-    /// It came to rest.
-    settled: bool,
+/// A pivot: its cells are fixed values, which go by its source.
+#[derive(Debug, Clone, PartialEq)]
+struct Pivot {
+    /// The id of its sheet. The block does not name the sheet: its place can change.
+    sheet: u32,
+    area: Block,
+    /// The cells it summarizes, with the id of their sheet.
+    source: Option<(u32, Block)>,
+    /// The cells behind the columns of the Table it summarizes.
+    reads: Vec<Block>,
+}
+
+impl Pivot {
+    fn source_now(&self, s: &Sheets) -> Option<Block> {
+        self.source.and_then(|(id, b)| Some(Block { sheet: s.place_of(id)?, ..b }))
+    }
+
+    fn fixed(&self, s: &Sheets) -> Option<Fixed> {
+        let reads = self.reads.iter().copied().chain(self.source_now(s)).collect();
+        Some(Fixed { area: Block { sheet: s.place_of(self.sheet)?, ..self.area }, under: Vec::new(), own: Vec::new(), reads })
+    }
+}
+
+/// What the sheets do not say themselves: the cells that table cells read through the calculated columns of
+/// Tables, by slot, and what the pivots go by.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Through {
+    pub(super) slots: HashMap<u32, Vec<Block>>,
+    pivots: Vec<Pivot>,
+}
+
+impl Through {
+    pub(crate) fn of(db: &Db) -> Result<Through> {
+        Through::of_slots(db, &slots_of(db))
+    }
+
+    fn of_slots(db: &Db, slots: &[(u32, String)]) -> Result<Through> {
+        let placed = crate::sheetpivots::cells_of(db.conn)?;
+        if slots.is_empty() && placed.is_empty() {
+            return Ok(Through::default());
+        }
+        let places = Places::load(db)?;
+        let of_slots = slots.iter().map(|(_, f)| places.columns_taken(f));
+        let of_pivots = placed.iter().map(|(_, _, spec)| match &spec.source {
+            PivotSource::Table { table } => {
+                let mut read: Read = spec.reads().map(|c| (table.to_lowercase(), Some(c.to_lowercase()))).collect();
+                if let Some(t) = places.tables.iter().find(|t| spec.slicers && t.table.eq_ignore_ascii_case(table)) {
+                    // Which rows the slicers keep goes by their columns.
+                    read.extend(crate::sheetpivots::sliced(db.conn, &t.table, t.view.filters.clone())?.iter().map(|f| (table.to_lowercase(), Some(f.column.to_lowercase()))));
+                }
+                Ok(read)
+            }
+            PivotSource::Cells { .. } => Ok(Read::new()),
+        }).collect::<Result<Vec<_>>>()?;
+        let mut cells = cells_through(db, of_slots.chain(of_pivots).collect())?.into_iter();
+        let slots = slots.iter().map(|(slot, _)| *slot).zip(cells.by_ref()).collect();
+        let pivots = placed.iter().zip(cells).map(|((sheet, area, spec), reads)| {
+            let source = match &spec.source { PivotSource::Cells { sheet_id, area } if area.rows > 0 => Some((*sheet_id, Block::of(0, area))), _ => None };
+            Pivot { sheet: *sheet, area: Block::of(0, area), source, reads }
+        }).collect();
+        Ok(Through { slots, pivots })
+    }
+
+    /// The cells of the pivots, as they are placed now.
+    pub(super) fn pivots(&self, s: &Sheets) -> Vec<Fixed> {
+        self.pivots.iter().filter_map(|p| p.fixed(s)).collect()
+    }
 }
 
 /// What is needed to decide, as the workbook is now. The formulas are read once, and only when some fixed
@@ -104,59 +160,41 @@ struct Spread {
 pub(crate) struct Judge {
     parts: HashMap<u32, Parts>,
     tables: Vec<DataTableCells>,
+    /// For its pivots.
+    through: Through,
     formulas: OnceCell<Option<Rc<Formulas>>>,
     places: OnceCell<Slots>,
-    /// For the cells tried before, without and with doubt: a report asks for each of its results.
-    spreads: RefCell<HashMap<Asked, Rc<Spread>>>,
+    /// What was followed so far. One is enough for [`MOST`] different cells that are tried.
+    walks: RefCell<Vec<Walk>>,
 }
 
-/// Tried cells (from 1), and whether computed references count.
-type Asked = (Vec<(u32, i32, i32)>, bool);
-
-/// The formulas that show a slot, by their place among all.
+/// What among the formulas and cells is not worked out in the copy.
 struct Slots {
+    /// The formulas that show a slot, by their place among all.
     at: Vec<(usize, u32)>,
     by: HashMap<usize, u32>,
     /// All formulas that work out a reference while they run, those over Tables too.
     computed: HashSet<usize>,
+    /// The results of the data tables, and after them the pivots.
+    fixed: Vec<Fixed>,
+    data_tables: usize,
 }
+
+/// Columns of Tables, `None` for any of them; both in lower case.
+type Read = Vec<(String, Option<String>)>;
 
 impl Judge {
     pub(crate) fn of(db: &Db) -> Result<Judge> {
         let tables = crate::datatables::cells_of(db.conn)?;
-        let slots: BTreeMap<u32, String> = {
-            let s = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
-            s.table_cells.iter().map(|(slot, f)| (*slot, f.clone())).collect()
-        };
-        let mut parts = HashMap::new();
-        if !slots.is_empty() {
-            let places = Places::load(db)?;
-            let reads: Vec<(u32, crate::formula_route::Reads)> = slots.iter().map(|(slot, f)| (*slot, places.reads(f, None))).collect();
-            let columns = Columns::of(db, reads.iter().flat_map(|(_, r)| r.tables.iter().cloned()))?;
-            let mut through: HashMap<Vec<(String, Option<String>)>, Vec<Block>> = HashMap::new();
-            for (slot, r) in &reads {
-                let mut read = r.columns.clone();
-                if r.addressed {
-                    // Which rows an address shows can go by any column of the Table.
-                    read.extend(r.tables.iter().map(|t| (t.clone(), None)));
-                }
-                read.sort_unstable();
-                read.dedup();
-                let of_tables = match through.get(&read) {
-                    Some(b) => b.clone(),
-                    None => {
-                        let b = columns.cells(&read);
-                        through.insert(read, b.clone());
-                        b
-                    }
-                };
-                let s = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
-                let mut p = s.parts(&slots[slot], &s.held_content(*slot));
-                p.fixed.extend(of_tables);
-                parts.insert(*slot, p);
-            }
-        }
-        Ok(Judge { parts, tables, formulas: OnceCell::new(), places: OnceCell::new(), spreads: Default::default() })
+        let slots = slots_of(db);
+        let mut through = Through::of_slots(db, &slots)?;
+        let s = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
+        let parts = slots.iter().map(|(slot, formula)| {
+            let mut p = s.parts(formula, &s.held_content(*slot));
+            p.fixed.extend(through.slots.remove(slot).unwrap_or_default());
+            (*slot, p)
+        }).collect();
+        Ok(Judge { parts, tables, through, formulas: OnceCell::new(), places: OnceCell::new(), walks: Default::default() })
     }
 
     /// Use these formulas, read from the sheets as they are.
@@ -168,200 +206,152 @@ impl Judge {
     /// Why one of `results` cannot be told for other values of the cells `tried`; `None` when all can.
     pub(crate) fn why(&self, s: &Sheets, tried: &[CellPlace], results: &[CellPlace]) -> Option<Why> {
         // Most workbooks end here, without a look at their formulas.
-        if tried.is_empty() || self.parts.values().all(|p| p.fixed.is_empty()) && self.tables.iter().all(|t| self.only_inputs(s, t, tried)) {
+        if tried.is_empty() || self.nothing_fixed(s, tried) {
             return None;
         }
-        let judged = |n: usize| match self.formulas.get_or_init(|| Formulas::of(s).map(Rc::new)) {
-            Some(f) => self.follow(s, f, &tried[..n], results),
-            None => self.in_doubt(s, &tried[..n]).then_some(What::TooMany),
-        };
-        let mut what = judged(tried.len())?;
-        // The cell to name is the one with which it begins: fewer cells never give more reasons.
-        let (mut fine, mut not) = (0, tried.len());
-        while not - fine > 1 {
-            let middle = fine + (not - fine) / 2;
-            match judged(middle) {
-                Some(w) => (not, what) = (middle, w),
-                None => fine = middle,
+        let (which, what) = match self.formulas.get_or_init(|| Formulas::of(s).map(Rc::new)) {
+            Some(f) => self.follow(s, f, tried, results)?,
+            None => {
+                let mut what = self.in_doubt(s, tried)?;
+                // The cell to name is the one with which it begins: fewer cells never give more reasons.
+                let (mut fine, mut not) = (0, tried.len());
+                while not - fine > 1 {
+                    let middle = fine + (not - fine) / 2;
+                    match self.in_doubt(s, &tried[..middle]) {
+                        Some(w) => (not, what) = (middle, w),
+                        None => fine = middle,
+                    }
+                }
+                (not - 1, what)
             }
-        }
-        let by = &tried[not - 1];
-        let by = if results.iter().all(|r| r.sheet == by.sheet) { format!("{}{}", column_name(by.column), by.row + 1) } else { s.cell_name((by.sheet, by.row as i32 + 1, by.column as i32 + 1)) };
+        };
+        let by = &tried[which];
+        let by = if results.iter().all(|r| r.sheet == by.sheet) { format!("{}{}", column_name(by.column), by.row + 1) } else { s.cell_name(place(by)) };
         Some(Why { by, what })
     }
 
-    /// Whether the data table tries values in all these cells itself: its results do not go by what is in them.
+    /// Whether the workbook has no fixed value at all that could go by another cell than its own inputs.
+    fn nothing_fixed(&self, s: &Sheets, tried: &[CellPlace]) -> bool {
+        let own = |t: &DataTableCells| self.only_inputs(s, t, tried) && !s.place_of(t.sheet).is_some_and(|sheet| t.values.iter().any(|b| s.has_formula(&Block { sheet, ..*b })));
+        self.through.pivots.is_empty() && self.parts.values().all(|p| p.fixed.is_empty() && !p.unknown) && self.tables.iter().all(own)
+    }
+
+    /// Whether the data table tries values in all these cells itself: what its formulas give does not go by
+    /// what is in them.
     fn only_inputs(&self, s: &Sheets, t: &DataTableCells, tried: &[CellPlace]) -> bool {
         let Some(sheet) = s.place_of(t.sheet) else { return true };
         tried.iter().all(|c| c.sheet == sheet && t.inputs.contains(&(c.row as i32 + 1, c.column as i32 + 1)))
     }
 
-    fn follow(&self, s: &Sheets, f: &Formulas, tried: &[CellPlace], results: &[CellPlace]) -> Option<What> {
+    /// Which of the tried cells cannot be tried, and why not.
+    fn follow(&self, s: &Sheets, f: &Formulas, tried: &[CellPlace], results: &[CellPlace]) -> Option<(usize, What)> {
         let slots = self.places.get_or_init(|| self.slots(s, f));
-        let seeds: Vec<(u32, i32, i32)> = tried.iter().map(|c| (c.sheet, c.row as i32 + 1, c.column as i32 + 1)).collect();
-        // To follow what the tried cells move goes through every formula. Most results have nothing behind
-        // them that could be fixed.
-        if !self.anything_fixed(s, f, slots, tried, results) {
-            return None;
+        let parts = |i: usize| slots.by.get(&i).map(|slot| &self.parts[slot]);
+        let ground = Ground { formulas: f, parts: &parts, computed: &slots.computed, fixed: &slots.fixed };
+        let tried: Vec<Place> = tried.iter().map(place).collect();
+        let results: Vec<Block> = results.iter().map(|r| one(place(r))).collect();
+        let mut walks = self.walks.borrow_mut();
+        // The input cells of all data tables at once: each of them asks next.
+        let mut new: Vec<Place> = slots.fixed.iter().flat_map(|x| &x.own).chain(&tried).copied().filter(|c| walks.iter().all(|w| w.bit(*c) == 0)).collect();
+        new.sort_unstable();
+        new.dedup();
+        for cells in new.chunks(MOST) {
+            let mut walk = Walk::new(&ground);
+            cells.iter().enumerate().for_each(|(i, c)| walk.look_for(*c, i));
+            walks.push(walk);
         }
-        // First by what is known. Only then, what a computed reference may reach.
-        for doubt in [false, true] {
-            if doubt && slots.computed.is_empty() {
-                break;
-            }
-            let spread = self.spread(s, f, slots, &seeds, doubt);
-            if !spread.settled {
-                return Some(What::TooMany);
-            }
-            if spread.blind.is_empty() {
+        // The first of the cells, by what is known, or else by what a computed reference may reach.
+        let mut found: Option<(usize, usize, u64, bool)> = None;
+        for (w, walk) in walks.iter_mut().enumerate() {
+            if tried.iter().all(|c| walk.bit(*c) == 0) {
                 continue;
             }
-            let mut queue: VecDeque<Block> = results.iter().map(|r| one((r.sheet, r.row as i32 + 1, r.column as i32 + 1))).collect();
-            let mut blocks: HashSet<Block> = queue.iter().copied().collect();
-            let mut followed: HashSet<usize> = HashSet::new();
-            while let Some(b) = queue.pop_front() {
-                if let Some(cell) = spread.blind.first_in(&b) {
-                    return Some(if doubt { What::Computed } else { self.named(s, f, &slots.by, cell) });
-                }
-                if !spread.moved.any_in(&b) {
-                    continue;
-                }
-                for i in f.within(&b) {
-                    let (at, reads) = &f.reads[i];
-                    if !spread.moved.has(at.0, at.1, at.2) || !followed.insert(i) {
-                        continue;
-                    }
-                    if doubt && slots.computed.contains(&i) {
-                        return Some(What::Computed);
-                    }
-                    let reads = slots.by.get(&i).map_or(reads, |slot| &self.parts[slot].left);
-                    queue.extend(reads.iter().filter(|b| blocks.insert(**b)));
+            let all: Vec<Marks> = results.iter().map(|b| walk.reach(&ground, b)).collect();
+            let wrong = all.iter().fold(0, |bits, m| bits | m.wrong);
+            let mut doubt = all.iter().fold(0, |bits, m| bits | m.doubt);
+            if wrong & REACHES != 0 {
+                doubt |= walk.anywhere(&ground, slots.at.iter().map(|(i, _)| *i));
+            }
+            for (i, c) in tried.iter().enumerate() {
+                let bit = walk.bit(*c);
+                if bit & (wrong | doubt) != 0 && found.is_none_or(|(before, ..)| i < before) {
+                    found = Some((i, w, bit, bit & wrong != 0));
                 }
             }
         }
-        None
+        let (which, w, bit, known) = found?;
+        let what = if known { self.named(s, &ground, slots, &mut walks[w], results, bit) } else { What::Computed };
+        Some((which, what))
     }
 
-    /// Whether a fixed value, or a reference that is worked out, is anywhere behind the results.
-    fn anything_fixed(&self, s: &Sheets, f: &Formulas, slots: &Slots, tried: &[CellPlace], results: &[CellPlace]) -> bool {
-        let others: Vec<Block> = self.tables.iter().filter(|t| !self.only_inputs(s, t, tried)).filter_map(|t| Some(Block { sheet: s.place_of(t.sheet)?, ..t.results })).collect();
-        let mut queue: Vec<Block> = results.iter().map(|r| one((r.sheet, r.row as i32 + 1, r.column as i32 + 1))).collect();
-        let mut blocks: HashSet<Block> = queue.iter().copied().collect();
-        let mut followed: HashSet<usize> = HashSet::new();
-        while let Some(b) = queue.pop() {
-            if others.iter().any(|o| o.meets(&b)) {
-                return true;
-            }
-            for i in f.within(&b) {
-                if !followed.insert(i) {
-                    continue;
+    /// The first fixed value on the way back from the results that goes by the cell with this bit.
+    fn named(&self, s: &Sheets, g: &Ground, slots: &Slots, walk: &mut Walk, results: Vec<Block>, bit: u64) -> What {
+        let f = g.formulas;
+        let mut queue = VecDeque::from(results);
+        let mut once = Once::default();
+        while let Some(b) = queue.pop_front() {
+            let inside = once.within(f, &b);
+            let mut first: Option<(i32, i32, Option<usize>)> = None;
+            let mut see = |at: (i32, i32, Option<usize>)| if first.is_none_or(|f| at < f) { first = Some(at) };
+            for i in &inside {
+                if walk.fixed_part(g, *i).sure & bit != 0 {
+                    let (_, row, column) = f.reads[*i].0;
+                    see((column, row, None));
                 }
-                let parts = slots.by.get(&i).map(|slot| &self.parts[slot]);
-                if slots.computed.contains(&i) || parts.is_some_and(|p| !p.fixed.is_empty()) {
-                    return true;
-                }
-                queue.extend(parts.map_or(&f.reads[i].1, |p| &p.left).iter().filter(|b| blocks.insert(**b)));
             }
+            for (k, x) in g.fixed.iter().enumerate() {
+                if x.area.meets(&b) && walk.marks(f.reads.len() + k).wrong & bit != 0 {
+                    see((x.area.c0.max(b.c0), x.area.r0.max(b.r0), Some(k)));
+                }
+            }
+            if let Some((column, row, fixed)) = first {
+                let cell = (b.sheet, row, column);
+                return match fixed {
+                    Some(k) if k < slots.data_tables => What::Result(s.cell_name(cell)),
+                    Some(_) => What::Pivot(s.cell_name(cell)),
+                    None if s.hides_formula(cell) => What::Hidden,
+                    None => What::Table(s.cell_name(cell)),
+                };
+            }
+            queue.extend(inside.iter().filter(|i| walk.marks(**i).wrong & bit != 0).flat_map(|i| g.blocks(*i)[0]));
         }
-        false
+        // Never so: the marks say that there is one.
+        What::Hidden
     }
 
     fn slots(&self, s: &Sheets, f: &Formulas) -> Slots {
-        let own = s.slot_sheets();
-        let at: Vec<(usize, u32)> = f.reads.iter().enumerate().filter_map(|(i, (_, reads))| match reads.as_slice() {
-            [b] => own.get(&b.sheet).map(|slot| (i, if *slot == 0 { b.r0 as u32 } else { *slot })),
-            _ => None,
-        }).filter(|(_, slot)| self.parts.contains_key(slot)).collect();
+        let at: Vec<(usize, u32)> = s.slot_formulas(f).into_iter().filter(|(_, slot)| self.parts.contains_key(slot)).collect();
         let computed = f.computed.iter().copied().chain(at.iter().filter(|(_, slot)| self.parts[slot].computed).map(|(i, _)| *i)).collect();
-        Slots { by: at.iter().copied().collect(), at, computed }
-    }
-
-    fn named(&self, s: &Sheets, f: &Formulas, slots: &HashMap<usize, u32>, cell: (u32, i32, i32)) -> What {
-        if !f.within(&one(cell)).iter().any(|i| slots.contains_key(i)) {
-            return What::Result(s.cell_name(cell));
-        }
-        if s.hides_formula(cell) { What::Hidden } else { What::Table(s.cell_name(cell)) }
-    }
-
-    /// Everything that depends on the cells `seeds`; with `doubt` also on a reference that is worked out.
-    fn spread(&self, s: &Sheets, f: &Formulas, slots: &Slots, seeds: &[(u32, i32, i32)], doubt: bool) -> Rc<Spread> {
-        let key = (seeds.to_vec(), doubt);
-        if let Some(known) = self.spreads.borrow().get(&key) {
-            return known.clone();
-        }
-        let new = Rc::new(self.spread_anew(s, f, slots, seeds, doubt));
-        self.spreads.borrow_mut().insert(key, new.clone());
-        new
-    }
-
-    fn spread_anew(&self, s: &Sheets, f: &Formulas, slots: &Slots, seeds: &[(u32, i32, i32)], doubt: bool) -> Spread {
-        let mut out = Spread { moved: Waiting::default(), blind: Waiting::default(), settled: false };
-        seeds.iter().for_each(|c| { out.moved.add(c.0, c.1, c.2); });
-        for i in slots.computed.iter().filter(|_| doubt) {
-            let c = f.reads[*i].0;
-            out.moved.add(c.0, c.1, c.2);
-        }
-        // A data table tries its own values in its input cells, whatever is in them. When one of those is
-        // tried here, its results move only with the other cells.
-        let mut tables: Vec<(Block, [Block; 2])> = Vec::new();
-        for t in &self.tables {
-            let Some(sheet) = s.place_of(t.sheet) else { continue };
-            let (results, edge) = (Block { sheet, ..t.results }, t.edge.map(|b| Block { sheet, ..b }));
-            let rest: Vec<(u32, i32, i32)> = seeds.iter().filter(|c| c.0 != sheet || !t.inputs.contains(&(c.1, c.2))).copied().collect();
-            if rest.len() == seeds.len() {
-                tables.push((results, edge));
-            } else if !rest.is_empty() {
-                let without = self.spread(s, f, slots, &rest, doubt);
-                if !without.settled || edge.iter().any(|b| without.moved.any_in(b)) {
-                    out.moved.add_all(&results);
-                    out.blind.add_all(&results);
-                }
-            }
-        }
-        for round in 0..MAX_ROUNDS {
-            let mut more = false;
-            let mut look = |i: usize| {
-                let ((sheet, row, column), reads) = &f.reads[i];
-                if !out.moved.has(*sheet, *row, *column) && reads.iter().any(|b| out.moved.any_in(b)) {
-                    more |= out.moved.add(*sheet, *row, *column);
-                }
-            };
-            if round % 2 == 0 { (0..f.reads.len()).for_each(&mut look) } else { (0..f.reads.len()).rev().for_each(&mut look) }
-            for (i, slot) in &slots.at {
-                let (sheet, row, column) = f.reads[*i].0;
-                let p = &self.parts[slot];
-                if !out.blind.has(sheet, row, column) && p.fixed.iter().any(|b| out.moved.any_in(b)) {
-                    out.blind.add(sheet, row, column);
-                    more |= out.moved.add(sheet, row, column);
-                } else if !out.moved.has(sheet, row, column) && p.left.iter().any(|b| out.moved.any_in(b)) {
-                    more |= out.moved.add(sheet, row, column);
-                }
-            }
-            tables.retain(|(results, edge)| {
-                let reads = edge.iter().any(|b| out.moved.any_in(b));
-                if reads {
-                    out.moved.add_all(results);
-                    out.blind.add_all(results);
-                    more = true;
-                }
-                !reads
-            });
-            if !more {
-                out.settled = true;
-                break;
-            }
-        }
-        out
+        let mut fixed: Vec<Fixed> = self.tables.iter().filter_map(|t| {
+            let sheet = s.place_of(t.sheet)?;
+            Some(Fixed {
+                area: Block { sheet, ..t.results },
+                under: vec![Block { sheet, ..t.formulas }],
+                own: t.inputs.iter().map(|(row, column)| (sheet, *row, *column)).collect(),
+                reads: t.values.iter().map(|b| Block { sheet, ..*b }).collect(),
+            })
+        }).collect();
+        let data_tables = fixed.len();
+        fixed.extend(self.through.pivots(s));
+        Slots { by: at.iter().copied().collect(), at, computed, fixed, data_tables }
     }
 
     /// With too many formulas to follow all: whether a fixed value can depend on a tried cell, wherever it
     /// is. Only what feeds the fixed values is walked through.
-    fn in_doubt(&self, s: &Sheets, tried: &[CellPlace]) -> bool {
-        let sought: Vec<(u32, i32, i32)> = tried.iter().map(|c| (c.sheet, c.row as i32 + 1, c.column as i32 + 1)).collect();
+    fn in_doubt(&self, s: &Sheets, tried: &[CellPlace]) -> Option<What> {
+        let sought: Vec<Place> = tried.iter().map(place).collect();
         let in_use: HashSet<u32> = s.slot_cells().into_iter().map(|p| p.slot).collect();
-        let mut next: Vec<Block> = self.parts.iter().filter(|(slot, _)| in_use.contains(slot)).flat_map(|(_, p)| p.fixed.iter().copied()).collect();
-        for t in self.tables.iter().filter(|t| !self.only_inputs(s, t, tried)) {
-            next.extend(s.place_of(t.sheet).into_iter().flat_map(|sheet| t.edge.map(|b| Block { sheet, ..b })));
+        let shown = || self.parts.iter().filter(|(slot, _)| in_use.contains(slot)).map(|(_, p)| p);
+        let mut next: Vec<Block> = shown().flat_map(|p| p.fixed.iter().copied()).collect();
+        let mut computed = shown().any(|p| p.unknown);
+        for t in &self.tables {
+            let Some(sheet) = s.place_of(t.sheet) else { continue };
+            let formulas = (!self.only_inputs(s, t, tried)).then_some(&t.formulas);
+            next.extend(t.values.iter().chain(formulas).map(|b| Block { sheet, ..*b }));
+        }
+        for p in &self.through.pivots {
+            next.extend(&p.reads);
+            next.extend(p.source_now(s));
         }
         let mut seen: HashSet<u32> = HashSet::new();
         while !next.is_empty() {
@@ -370,13 +360,36 @@ impl Judge {
             let ranges: Vec<RangeRef> = next.drain(..).filter_map(|b| s.range_of(&b)).collect();
             let found = s.feeding(&[], &ranges, &sought);
             if found.met || found.partly || found.refused.is_some() {
-                return true;
+                return Some(What::TooMany);
             }
+            computed |= found.computed;
             // What a slot leaves to the sheet engine is not in its cell.
-            next.extend(found.slots.into_iter().filter(|slot| seen.insert(*slot)).filter_map(|slot| self.parts.get(&slot)).flat_map(|p| p.left.iter().copied()));
+            for p in found.slots.into_iter().filter(|slot| seen.insert(*slot)).filter_map(|slot| self.parts.get(&slot)) {
+                computed |= p.computed;
+                next.extend(&p.left);
+            }
         }
-        false
+        computed.then_some(What::Computed)
     }
+}
+
+/// The formulas over Tables, by slot.
+fn slots_of(db: &Db) -> Vec<(u32, String)> {
+    let s = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<(u32, String)> = s.table_cells.iter().map(|(slot, f)| (*slot, f.clone())).collect();
+    out.sort_unstable();
+    out
+}
+
+/// The cells behind each of these sets of columns.
+fn cells_through(db: &Db, wanted: Vec<Read>) -> Result<Vec<Vec<Block>>> {
+    let columns = Columns::of(db, wanted.iter().flatten().map(|(t, _)| t.clone()))?;
+    let mut known: HashMap<Read, Vec<Block>> = HashMap::new();
+    Ok(wanted.into_iter().map(|read| known.entry(read).or_insert_with_key(|read| columns.cells(read)).clone()).collect())
+}
+
+fn place(c: &CellPlace) -> Place {
+    (c.sheet, c.row as i32 + 1, c.column as i32 + 1)
 }
 
 fn one((sheet, r, c): (u32, i32, i32)) -> Block {
@@ -430,6 +443,21 @@ impl Sheets {
         sheets.iter().enumerate().filter_map(|(i, (_, name))| Some((i as u32, if name == LINK_SHEET { 0 } else { name.strip_prefix(SPILL_PREFIX)?.parse().ok()? }))).collect()
     }
 
+    /// The formulas that show a slot, by their place among all.
+    pub(super) fn slot_formulas(&self, f: &Formulas) -> Vec<(usize, u32)> {
+        let own = self.slot_sheets();
+        f.reads.iter().enumerate().filter_map(|(i, (_, reads))| match reads.as_slice() {
+            [b] => own.get(&b.sheet).map(|slot| (i, if *slot == 0 { b.r0 as u32 } else { *slot })),
+            _ => None,
+        }).collect()
+    }
+
+    /// Whether one of these cells holds a formula, or is filled by one. For a few cells.
+    fn has_formula(&self, b: &Block) -> bool {
+        let Some(ws) = self.model.as_ref().and_then(|m| m.get_model().workbook.worksheet(b.sheet).ok()) else { return false };
+        (b.r0..=b.r1).any(|r| (b.c0..=b.c1).any(|c| ws.cell(r, c).is_some_and(|c| matches!(&*c, Cell::CellFormula { .. } | Cell::ArrayFormula { .. } | Cell::SpillCell { .. }))))
+    }
+
     /// Whether the formula of a cell (from 1) is hidden: a lock hides it from everyone, or from who reads.
     fn hides_formula(&self, (sheet, row, column): (u32, i32, i32)) -> bool {
         let covers = |h: &ironcalc::base::HiddenFormulas| self.place_of(h.sheet_id) == Some(sheet) && (h.first.0..=h.last.0).contains(&row) && (h.first.1..=h.last.1).contains(&column);
@@ -448,9 +476,11 @@ impl Sheets {
     }
 
     /// Which cells of a formula over Tables are still in the content its slot holds.
-    fn parts(&self, formula: &str, held: &str) -> Parts {
-        let mut fixed = self.named_in(formula);
-        let left = self.named_in(held);
+    pub(super) fn parts(&self, formula: &str, held: &str) -> Parts {
+        let mut fixed = self.named_in(formula, &[]);
+        let upper = formula.to_uppercase();
+        let averages = ["AVERAGE(", "SUBTOTAL(", "[#TOTALS]"].iter().any(|f| upper.contains(f));
+        let left = self.named_in(held, &if averages { counted_again(bare(held)) } else { Vec::new() });
         for n in &left {
             if let Some(i) = fixed.iter().position(|f| f == n) {
                 fixed.swap_remove(i);
@@ -473,10 +503,11 @@ impl Sheets {
             out
         };
         let (fixed, left) = (cells(fixed), cells(left));
-        Parts { fixed, left, computed }
+        Parts { fixed, left, computed, unknown: computes(formula) && !computes(held) }
     }
 
-    fn named_in(&self, formula: &str) -> Vec<Named> {
+    /// What a formula names, but for what stands in one of `without`.
+    fn named_in(&self, formula: &str, without: &[Span]) -> Vec<Named> {
         let cells = |sheet: &str, r0: u32, c0: u32, r1: u32, c1: u32| {
             let sheets: Vec<u32> = if sheet.contains(':') {
                 self.model.as_ref().map(|m| m.get_model().sheets_meant(sheet)).unwrap_or_default()
@@ -486,11 +517,68 @@ impl Sheets {
             let (r0, c0, r1, c1) = (r0 as i32, c0 as i32, r1.min(i32::MAX as u32) as i32, c1 as i32);
             Named::Cells(sheets.into_iter().map(|sheet| Block { sheet, r0: r0.min(r1), c0: c0.min(c1), r1: r0.max(r1), c1: c0.max(c1) }).collect())
         };
-        references(formula.trim_start().trim_start_matches('=')).unwrap_or_default().into_iter().filter_map(|r| match r {
+        let counts = |span: &Span| !without.iter().any(|w| w.start <= span.start && span.end <= w.end);
+        references(bare(formula)).unwrap_or_default().into_iter().filter_map(|r| match r {
+            Reference::Cell { span, .. } | Reference::Range { span, .. } | Reference::Table { span, .. } if !counts(&span) => None,
             Reference::Cell { cell, .. } => Some(cells(&cell.sheet, cell.row, cell.column, cell.row, cell.column)),
             Reference::Range { range: r, .. } => Some(cells(&r.sheet, r.row, r.column, r.end_row, r.end_column)),
             Reference::Table { table, .. } => Some(Named::Name(table.to_lowercase())),
             _ => None,
         }).collect()
+    }
+}
+
+/// A formula without its equals sign.
+fn bare(formula: &str) -> &str {
+    formula.trim_start().trim_start_matches('=')
+}
+
+/// An average over a Table and other values is held as `SUM(sum,rest)/(count+COUNT(rest))`: what the person
+/// wrote once is there twice. These are the places of the second time.
+fn counted_again(held: &str) -> Vec<Span> {
+    fn walk(e: &Expr, chars: &[char], out: &mut Vec<Span>) {
+        // The arguments from this one on, as written.
+        let text = |args: &[Expr], from: usize| Some((args.get(from)?.span.start, args.last()?.span.end)).map(|(a, b)| (Span { start: a, end: b }, &chars[a..b]));
+        match &e.kind {
+            ExprKind::Unary { expr, .. } => walk(expr, chars, out),
+            ExprKind::Binary { op, left, right } => {
+                walk(left, chars, out);
+                if let (BinaryOp::Div, ExprKind::Call { name: sum, args: added }, ExprKind::Binary { op: BinaryOp::Add, right: count, .. }) = (op, &left.kind, &right.kind) {
+                    if let ExprKind::Call { name, args } = &count.kind {
+                        if let (Some((_, once)), Some((span, again)), "SUM", "COUNT") = (text(added, 1), text(args, 0), sum.as_str(), name.as_str()) {
+                            if once == again {
+                                out.push(span);
+                                return;
+                            }
+                        }
+                    }
+                }
+                walk(right, chars, out);
+            }
+            ExprKind::Call { args, .. } => args.iter().for_each(|a| walk(a, chars, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(known) = parsed(held) {
+        walk(&known.ast, &held.chars().collect::<Vec<_>>(), &mut out);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_that_an_average_names_twice_counts_once() {
+        let again = |held: &str| counted_again(held).iter().map(|s| held[s.start..s.end].to_string()).collect::<Vec<_>>();
+        assert_eq!(again("SUM(5,A!$A$1)/(3+COUNT(A!$A$1))"), ["A!$A$1"]);
+        assert_eq!(again("2*(SUM((-5),A!$A$1,A!B2:B9)/(3+COUNT(A!$A$1,A!B2:B9)))+A!$A$1"), ["A!$A$1,A!B2:B9"]);
+        // An average in an average: its parts are named twice in the first half, and that half counts once.
+        assert_eq!(again("SUM(5,SUM(1,A!C1)/(2+COUNT(A!C1)))/(3+COUNT(SUM(1,A!C1)/(2+COUNT(A!C1))))").len(), 2);
+        for other in ["SUM(5,A!$A$1)/(3+COUNT(A!$A$2))", "SUM(5,A!$A$1)/(3+SUM(A!$A$1))", "SUM(5,A!$A$1)*(3+COUNT(A!$A$1))", "SUM(5)/(3+COUNT(A!$A$1))"] {
+            assert_eq!(again(other), [""; 0], "{other}");
+        }
     }
 }
