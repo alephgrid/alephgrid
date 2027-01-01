@@ -1,0 +1,18 @@
+# Written by tools/release/windows_packages.sh in https://github.com/alephgrid/alephgrid
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+
+PackageIdentifier: Alephgrid.Alephgrid
+PackageVersion: 0.7.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+- RelativeFilePath: alephgrid-0.7.0-x86_64-pc-windows-msvc\alephgrid.exe
+  PortableCommandAlias: alephgrid
+Commands:
+- alephgrid
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/alephgrid/alephgrid/releases/download/v0.7.0/alephgrid-0.7.0-x86_64-pc-windows-msvc.zip
+  InstallerSha256: CFFEA07E7A317828C3A797C0DC8633CDFAF9B4A87051A5CB04591C83F0201F10
+ManifestType: installer
+ManifestVersion: 1.28.0

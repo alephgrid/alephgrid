@@ -1,0 +1,8 @@
+# Written by tools/release/windows_packages.sh in https://github.com/alephgrid/alephgrid
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.28.0.schema.json
+
+PackageIdentifier: Alephgrid.Alephgrid
+PackageVersion: 0.7.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.28.0

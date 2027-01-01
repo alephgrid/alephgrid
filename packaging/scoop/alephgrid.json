@@ -1,0 +1,34 @@
+{
+    "##": "Written by tools/release/windows_packages.sh in https://github.com/alephgrid/alephgrid. Change it there.",
+    "version": "0.7.0",
+    "description": "An open-source spreadsheet for big data that your AI agents can work in too.",
+    "homepage": "https://alephgrid.dev",
+    "license": "Apache-2.0",
+    "notes": [
+        "Alephgrid keeps workbooks in the folder alephgrid-data, inside the folder you start it from.",
+        "To find the same workbooks every time, name one folder:",
+        "  alephgrid --data-dir \"$HOME\\alephgrid-data\""
+    ],
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/alephgrid/alephgrid/releases/download/v0.7.0/alephgrid-0.7.0-x86_64-pc-windows-msvc.zip",
+            "hash": "cffea07e7a317828c3a797c0dc8633cdfaf9b4a87051a5cb04591c83f0201f10",
+            "extract_dir": "alephgrid-0.7.0-x86_64-pc-windows-msvc"
+        }
+    },
+    "bin": "alephgrid.exe",
+    "checkver": {
+        "github": "https://github.com/alephgrid/alephgrid"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/alephgrid/alephgrid/releases/download/v$version/alephgrid-$version-x86_64-pc-windows-msvc.zip",
+                "extract_dir": "alephgrid-$version-x86_64-pc-windows-msvc"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS"
+        }
+    }
+}
