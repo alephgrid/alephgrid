@@ -176,6 +176,57 @@ fn a_formula_that_was_replaced_since_stays_as_it_is() {
     assert_eq!(now["Front!A3"], ("=SUM(sales[amount],Plan!$A$3:$A$5)".into(), "4962".into()));
 }
 
+/// Two sheets are deleted, one of them with the name that a new sheet gets by itself, and a new one is called like the
+/// other. Undone one after the other, the formulas and names that read the deleted ones read them again.
+#[test]
+fn a_new_sheet_takes_no_formula_of_a_deleted_one_with_it() {
+    const REPORT: u32 = 1;
+    const FIRST: u32 = 3;
+    let mut t = TempWb::new();
+    let wb = &mut t.wb;
+    sales(wb);
+    wb.with_sheets(|s| ["Report", "Front", "Sheet1"].iter().try_for_each(|name| s.create(name).map(|_| ()))).unwrap();
+    wb.with_sheets(|s| s.define_name("factor", None, "=Report!$A$1")).unwrap();
+    put(wb, REPORT, &[("A1", "7"), ("B1", "=SUM(sales[amount],A1)")]).unwrap();
+    put(wb, FIRST, &[("A1", "11")]).unwrap();
+    put(wb, 2, &[("A1", "=Report!A1*2"), ("A2", "=SUM(Report!A1:A2)"), ("A3", "=factor*3"), ("A4", "=SUM(sales[amount])*factor"), ("A5", "=Sheet1!A1*5")]).unwrap();
+    let steps = [
+        ("the first deletion", Change("sheet_delete", |wb| wb.delete_sheet(FIRST))),
+        ("the second deletion", Change("sheet_delete", |wb| wb.delete_sheet(REPORT))),
+        ("the new sheet", Change("sheet_create", |wb| wb.with_sheets(|s| s.create("Report")).map(|_| ()))),
+    ];
+    let mut states = vec![sound(all(&mut t.wb))];
+    for (_, change) in steps {
+        change.run(&mut t.wb, "ana").unwrap();
+        states.push(all(&mut t.wb));
+    }
+    assert_eq!(states[3]["Front!A5"].0, "=Sheet1!A1*5", "it does not go over to the new sheet");
+    let mut wrong = Vec::new();
+    for round in ["", "once more, ", "opened again, "] {
+        for (at, redo) in [(2, false), (1, false), (0, false), (1, true), (2, true), (3, true)] {
+            let (step, how) = if redo { (steps[at - 1].0, "redone") } else { (steps[at].0, "undone") };
+            flip(&mut t.wb, "ana", None, redo).unwrap_or_else(|e| panic!("{round}{step} not {how}: {e:#}")).unwrap();
+            wrong.extend(differ(&states[at], &all(&mut t.wb), &[""]).iter().map(|d| format!("{round}{step} {how}: {d}")));
+        }
+        t.reopen();
+    }
+    none_wrong(wrong);
+}
+
+/// Ben added a sheet, which is called `Sheet1` by itself. Ana's sheet never was, so it goes and comes back.
+#[test]
+fn a_new_sheet_with_a_name_never_had_another() {
+    let mut t = book();
+    Change("sheet_create", |wb| wb.with_sheets(|s| s.create("Extra")).map(|_| ())).run(&mut t.wb, "ana").unwrap();
+    Change("sheet_create", |wb| wb.with_sheets(|s| s.create("")).map(|_| ())).run(&mut t.wb, "ben").unwrap();
+    let tabs = |t: &TempWb| t.wb.sheets().list().into_iter().map(|s| s.name).collect::<Vec<_>>();
+    assert_eq!(tabs(&t)[4..], ["Extra", "Sheet1"]);
+    flip(&mut t.wb, "ana", None, false).unwrap().unwrap();
+    assert_eq!(tabs(&t)[4..], ["Sheet1"]);
+    flip(&mut t.wb, "ana", None, true).unwrap().unwrap();
+    assert_eq!(tabs(&t)[4..], ["Extra", "Sheet1"]);
+}
+
 // ---- The log ----
 
 /// What 0.7.0 reads of a step in the log. It passes over what it does not know.
@@ -260,7 +311,7 @@ fn a_step_that_an_earlier_version_undid_in_between() {
     }
 }
 
-/// Up to 0.7.0 a step that moved cells and deleted a calculated column kept one text of its formula, and nothing says
+/// Before 0.8.0 a step that moved cells and deleted a calculated column kept one text of its formula, and nothing says
 /// whether that is from before or after the cells moved. Undo is refused then.
 #[test]
 fn an_earlier_step_that_moved_cells_and_took_a_column_is_refused() {
