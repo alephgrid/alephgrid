@@ -6,6 +6,13 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Security
+
+- **Release files and the Docker image are signed.** With one `cosign` command you can check that this
+  project's builds on CircleCI made an archive, the Windows zip, the list of checksums or the image
+  ([how](docs/OPERATIONS.md#check-who-built-a-download)). This does not remove the warnings that macOS and
+  Windows show for a file from a browser.
+
 ## 0.7.0 - 2026-12-31
 
 ### Read before upgrading
