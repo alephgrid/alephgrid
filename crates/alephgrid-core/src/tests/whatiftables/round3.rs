@@ -268,3 +268,32 @@ fn a_circle_through_indirect_is_marked_too() {
     b.set("D3", "=$A$1+$B$1+10");
     assert!(look(&b, ["D4", "D5"]).iter().all(|c| !c.1), "the circle has ended");
 }
+
+/// The same among many pivots: it takes no more rounds than the data table needs, and does not run out of time.
+/// A chain beside it still gets to its end.
+#[test]
+fn a_moving_pivot_among_many_does_not_use_up_the_time() {
+    let mut b = book();
+    let total = pivot(&mut b, 3, "=RAND()", "1");
+    for i in 1..12 {
+        pivot(&mut b, 3 + 6 * i, "=$A$1", "1");
+    }
+    one_and_two(&mut b, &format!("={total}+$A$1+$B$1"));
+    let times: Vec<u128> = (0..3)
+        .map(|i| {
+            let t = std::time::Instant::now();
+            b.set("E1", &i.to_string());
+            t.elapsed().as_millis()
+        })
+        .collect();
+    println!("MOVING table over one of 12 pivots {times:?} ms");
+    assert_eq!(why(&b), "");
+    assert!(!b.marked("D4") && !b.marked(&total), "{:?}", look(&b, ["D4", "D5"]));
+    // Each pivot reads the one below it, so that they come to rest one round after the other.
+    for i in 1..11u32 {
+        b.set(&format!("G{}", 4 + 6 * i), &format!("=K{}", 3 + 6 * (i + 1) + 3));
+    }
+    b.set("A1", "100");
+    assert_eq!(b.shows("K12").replace(',', ""), "111", "the end of the chain");
+    assert!(!b.marked("K12") && !b.marked("D4"));
+}
