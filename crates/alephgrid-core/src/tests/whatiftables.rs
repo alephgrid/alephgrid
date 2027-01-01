@@ -463,6 +463,114 @@ fn formulas_the_sheet_engine_works_out_go_on_working() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Formulas that follow `A1` over a small Table, and what each gives for `k` 1 to `rows` and a value of `A1`.
+/// The first three need the values of one or two columns in the sheet engine, which takes at most 100,000 cells for one
+/// formula (`formula_route::MAX_BLOCK_CELLS`).
+type Form = (&'static str, fn(f64, f64) -> f64);
+const FORMS: &[Form] = &[
+    ("=SUMIFS(big[amount],big[k],\">\"&least)", |rows, a| rows - a),
+    ("=SUMPRODUCT((big[k]>$A$1)*big[amount])", |rows, a| rows - a),
+    ("=SUMPRODUCT((big[k]>$A$1)*1)", |rows, a| rows - a),
+    ("=MAX(big[amount],$A$1*2)", |_, a| (a * 2.0).max(1.0)),
+    ("=IF($A$1>500,SUM(big[amount]),0)", |rows, a| if a > 500.0 { rows } else { 0.0 }),
+    ("=SUM(big[amount],$A$1)", |rows, a| rows + a),
+];
+
+fn grow(b: &mut Book, rows: u32) {
+    b.t.wb.sql_change(&format!("INSERT INTO big SELECT i AS k, 1.0 AS amount FROM range(1001, {rows} + 1) r(i)"), &[]).unwrap();
+}
+
+/// Work out what waits, for as long as that ends.
+fn rest(b: &mut Book) {
+    for _ in 0..10 {
+        let Some(results) = b.t.wb.reader().unwrap().waiting_results().unwrap() else { return };
+        b.t.wb.store_results(results).unwrap();
+    }
+    panic!("something still waits");
+}
+
+/// Over a larger Table the same formulas are right or refused, also when they are typed: 50,001 records are
+/// one too many for two columns, 100,001 for one.
+#[test]
+fn over_a_large_table_such_formulas_are_right_or_refused() {
+    let mut wrong = Vec::new();
+    for rows in [50_001u32, 100_001] {
+        for (formula, right) in FORMS {
+            let mut b = book();
+            with_values(&mut b);
+            b.name("least", "=Calc!$A$1");
+            grow(&mut b, rows);
+            let (row, column) = at("J1");
+            if let Err(e) = b.t.wb.set_sheet_cells(b.calc, &[sheet_input(row, column, formula)]) {
+                eprintln!("{rows} {formula}: not taken: {e:#}");
+                continue;
+            }
+            rest(&mut b);
+            let of = |a: f64| right(rows as f64, a);
+            match b.make() {
+                Err(e) if e.to_string() == refusal("Calc!J1", "A data table") => eprintln!("{rows} {formula}: data table refused"),
+                Err(e) => wrong.push(format!("{rows} {formula}: {e:#}")),
+                Ok(()) => {
+                    let want = [of(100.0), of(900.0)].map(|v| v.to_string());
+                    eprintln!("{rows} {formula}: data table {:?}", b.results());
+                    if b.results() != want.clone().map(|v| (v, false)) {
+                        wrong.push(format!("{rows} {formula}: {:?}, right is {want:?}", b.results()));
+                    }
+                }
+            }
+            match b.seek("J1", of(900.0)) {
+                Err(e) if e.to_string() == refusal("Calc!J1", "Goal seek") => eprintln!("{rows} {formula}: goal seek refused"),
+                Err(e) => wrong.push(format!("{rows} {formula}: {e:#}")),
+                // `k` holds whole numbers: between two of them as many are above.
+                Ok(g) if g.found && (of(g.value.floor()) - g.result).abs() < 1e-6 => eprintln!("{rows} {formula}: goal seek {}", g.value),
+                Ok(g) => wrong.push(format!("{rows} {formula}: {g:?}, right is {} for that value", of(g.value.floor()))),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The Table grows past the limit under a data table that is there, and the rows go away again. Each time the
+/// results are right, or they are marked with a reason. An error is right where the formula itself shows it.
+#[test]
+fn a_data_table_is_judged_again_when_its_table_grows() {
+    let mut wrong = Vec::new();
+    for (formula, right) in FORMS {
+        let mut b = book();
+        with_values(&mut b);
+        b.name("least", "=Calc!$A$1");
+        b.set("J1", formula);
+        b.make().unwrap();
+        let mut look = |b: &Book, when: &str, rows: f64, values: [f64; 2], follows: bool| {
+            let want = values.map(|a| (right(rows, a).to_string(), false));
+            let (got, why, own) = (b.results(), b.told(), b.shows("J1"));
+            eprintln!("{formula} {when}: J1 {own}, {got:?}, reason {why:?}");
+            let marked = got.iter().all(|(_, marked)| *marked) && !why.is_empty();
+            let same_error = own.starts_with('#') && got.iter().all(|(text, _)| *text == own);
+            if !(got == want || !follows && (marked || same_error)) {
+                wrong.push(format!("{formula} {when}: {got:?}, reason {why:?}, J1 {own}; right is {want:?}"));
+            }
+        };
+        look(&b, "small", 1_000.0, [100.0, 900.0], true);
+        grow(&mut b, 100_001);
+        rest(&mut b);
+        look(&b, "grown", 100_001.0, [100.0, 900.0], false);
+        b.set("I3", "800");
+        rest(&mut b);
+        look(&b, "grown, another value tried", 100_001.0, [100.0, 800.0], false);
+        b.t.wb.recalculate_data_tables(b.calc).unwrap();
+        look(&b, "grown, recalculated", 100_001.0, [100.0, 800.0], false);
+        b.flip(false);
+        b.flip(false);
+        b.flip(false);
+        rest(&mut b);
+        look(&b, "small again", 1_000.0, [100.0, 900.0], true);
+        b.set("I2", "200");
+        look(&b, "small again, another value tried", 1_000.0, [200.0, 900.0], true);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Which record of the Table is read depends on the input.
 #[test]
 fn issue_443_a_lookup_by_the_input_is_refused() {
