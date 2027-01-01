@@ -1,0 +1,39 @@
+# Written by tools/release/windows_packages.sh in https://github.com/alephgrid/alephgrid
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
+
+PackageIdentifier: Alephgrid.Alephgrid
+PackageVersion: 0.7.0
+PackageLocale: en-US
+Publisher: Alephgrid
+PublisherUrl: https://alephgrid.dev
+PublisherSupportUrl: https://github.com/alephgrid/alephgrid/issues
+PackageName: Alephgrid
+PackageUrl: https://alephgrid.dev
+License: Apache-2.0
+LicenseUrl: https://github.com/alephgrid/alephgrid/blob/v0.7.0/LICENSE
+Copyright: Copyright 2026 The Alephgrid contributors
+ShortDescription: An open-source spreadsheet for big data that your AI agents can work in too
+Description: |-
+  It runs on your computer, as one program. Your workbooks are files there.
+  Open a CSV, Parquet, Arrow, JSON or XLSX file, or connect to Postgres. Formulas can read a whole
+  column by name. Any MCP client can read a workbook, fill cells, add columns and make charts.
+Moniker: alephgrid
+Tags:
+- ai-agents
+- csv
+- formulas
+- mcp
+- parquet
+- postgres
+- spreadsheet
+- xlsx
+ReleaseNotesUrl: https://github.com/alephgrid/alephgrid/releases/tag/v0.7.0
+InstallationNotes: |-
+  Start it with: alephgrid
+  It keeps workbooks in the folder alephgrid-data, inside the folder you start it from.
+  To find the same workbooks every time, name one folder: alephgrid --data-dir "$HOME\alephgrid-data"
+Documentations:
+- DocumentLabel: Alephgrid on Windows
+  DocumentUrl: https://github.com/alephgrid/alephgrid/blob/v0.7.0/docs/OPERATIONS.md#windows
+ManifestType: defaultLocale
+ManifestVersion: 1.28.0
