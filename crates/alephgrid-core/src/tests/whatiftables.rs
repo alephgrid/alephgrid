@@ -1115,7 +1115,7 @@ fn review_results_of_a_pivot_are_refused_by_every_tool() {
     let total = format!("{}{}", (b'A' + (p.area.column + p.area.columns - 1) as u8) as char, p.area.row + p.area.rows);
     assert_eq!(b.shows(&total), "20");
     b.set("J1", &format!("={total}"));
-    assert_eq!(truth(&mut b), ["210", "1810"], "the workbook itself follows");
+    assert_eq!(truth(&mut b), ["210", "1,810"], "the workbook itself follows");
     b.set("A1", "5");
     let sought = b.seek("J1", 210.0);
     let solved = b.solve("J1", 210.0, vec![]);
