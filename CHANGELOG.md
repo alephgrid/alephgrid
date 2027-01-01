@@ -104,11 +104,27 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   with their new value, and Undo took back an older step. Then the page said "Saved". Now a fill, a paste of
   copied cells, a format, rows and columns that you put in or delete, a change of the sheets, Undo and Redo are
   lost together with the change before them. Values that you typed are still saved, unless somebody else
-  changed their cells.
+  changed their cells. A value that you typed into the cell of the lost one, or after an Undo that was lost, is
+  not saved at once: a note gives it back to you, and you can enter it again.
   - The message, the status and the panel name everything that was lost. The page says "Not saved" until
     something is saved that you changed after the loss.
   - Rows and columns that you put in or delete wait until the values that you typed before are saved. Before,
     such a value could land in another row.
+- **A command is for what you saw when you gave it** (#456). While a menu was open, or while an entry made
+  before was still being saved, somebody else could put in, delete or move rows or columns. *Delete row*,
+  *Clear contents*, *Insert row above*, *Delete column* and other commands then changed what had come to that
+  place. A record that somebody else had just added could be deleted in place of the one you chose. Now the page
+  remembers what was there when you pressed the key or opened the menu. Records of a Table are found wherever they
+  are by then. When ordinary cells were moved meanwhile, nothing is changed, and the page says so.
+  - A paste of cells that you cut could move other cells, when rows or columns of the sheet had been moved since.
+    Now the page asks you to cut them again. *Cut* after a copy that did not succeed no longer moves the cells of
+    the copy before it.
+- **What the page has not read yet is not replaced without a question** (#458). After you open a sheet or go to
+  a far cell, its cells are "loading" for a moment. What you typed, pasted or filled there at once replaced
+  whatever the cells held, also what somebody else had just entered, and *Delete* cleared it. Now the page knows
+  what it read last in each cell. If somebody else changed the cell since, or if it is not empty and was never
+  on your screen, nothing is changed. The page says so and offers *Overwrite*. It does not ask when nobody but
+  you changed the cell.
 
 ### Known issues
 

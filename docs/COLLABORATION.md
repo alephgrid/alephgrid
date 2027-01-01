@@ -48,6 +48,29 @@ They are refused if the area moved (`layout`, `generation`) but not because a ce
 changed. Overwriting the area is what they are for, and the history and undo keep what they
 replaced.
 
+**A command is for what was on the screen when it was given.** The browser takes that once, at the key or the
+press, and for every menu when it opens (`web/src/aim.ts`): the sheet, its `layout`, the ids of the records in
+its rows, and what the cells held. A menu that stays open, a question in a dialog or an earlier entry that is
+still being saved changes nothing in it. So records are named by their ids, and positions go with the `layout`
+of that moment. A change that names a place of a sheet and has no `layout` to send is checked in the page before
+it goes. When the place cannot be told any more, nothing is sent and the person is told.
+
+**Cells that are not read yet.** When a sheet was just opened, or the person went far away from what was on the
+screen, its cells are "loading". The browser remembers what it read last in each cell, also of sheets that were
+left (`web/src/known.ts`), and sends that as the `base`. It shows none of it, because it may be out of date. A
+cell that was never read counts as empty.
+
+* When the server refuses such a change, the browser reads the cells and the history once. If nobody else
+  changed them since, it sends the change again with what they hold now. Otherwise the person is asked, as with
+  any conflict. Of a cell that was never read, the question says that it was changed before it was on the screen.
+* A paste, a fill and a move of cells have no bases. So the browser first reads the cells on the screen that were
+  not read yet, and asks when one is not empty. Cells further down are replaced, as in any area. Somebody else
+  can still change a cell between that look and the change.
+* A selection of more than 100 rows or 32 columns is cleared or filled as a whole, whatever its cells hold. When
+  it is cleared, the cells of it that were read before are compared.
+* The history cannot always tell. When there were 1,000 changes or more since the cell was read, when cells of its
+  sheet were moved since, or when somebody changed several cells at once, the person is asked.
+
 ## Events, gaps and reconnects
 
 * Every committed revision is announced to every open connection by at least one event that
@@ -98,7 +121,8 @@ replaced.
   edge of a table, an **Overwrite**, a format, rows and columns put in or deleted, a change of the sheets,
   Undo and Redo. A late fill would copy the cell without its value over what somebody else entered. Typed
   values, pasted text and edits of records go on in their order, because each has its bases. A typed value
-  whose base is not known comes back to the person in a note.
+  whose base is not known comes back to the person in a note. So does one that was typed over the lost one: its
+  base is then what the cell held before both.
 * The page names every change that was lost. It says "Not saved" until a change is saved that was made after
   the loss. One that was made before the loss and is saved later does not end that.
 * An edit that waits in the page for the one before it has no time of its own yet. Its time begins when
