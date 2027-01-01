@@ -17,7 +17,7 @@ export async function dataTableDialog(host: SheetHost): Promise<void> {
   const across = textInput(here?.row_input ? spotText(here.row_input) : "", "B1"), down = textInput(here?.column_input ? spotText(here.column_input) : "", "B2");
   const inputs = (t: DataTable) => [t.row_input && `top row into ${spotText(t.row_input)}`, t.column_input && `left column into ${spotText(t.column_input)}`].filter(Boolean).join(", ");
   const list = tables.length ? el("div", { class: "field" }, el("span", {}, "On this sheet"), el("ul", { class: "what-items" }, ...tables.map((t) => el("li", {},
-    el("span", { class: "what-item-text" }, el("strong", {}, areaText(t.area)), ` ${inputs(t)}${t.reason ? `. Shows older results, ${t.reason}` : t.stale ? ". Needs recalculating" : ""}`))))) : null;
+    el("span", { class: "what-item-text" }, el("strong", {}, areaText(t.area)), ` ${inputs(t)}${t.reason ? `. Shows older results, ${t.reason}` : t.stale ? ". Needs recalculating: it takes too long to follow every change" : ""}`))))) : null;
   const d = toolDialog(host, "Data table", "Shows what a formula gives for many values. Write the values along the top, the left side, or both, and the formula where they meet. The results follow every change.",
     here ? "Save" : "Fill the table", [
       cellsField(host, "Range", area, "With the values and the formula."),

@@ -405,7 +405,7 @@ A pivot table follows its source. A source of more than 1,000,000 rows is read a
 choose *Refresh*, or *Refresh pivot tables* in the command palette; until then the panel and the
 formula bar say that it is out of date, with *Refresh* beside it. Every change of the fields or the place is one step to undo. A refresh is not a step: it
 changes nothing you decided. A pivot table that reads its own numbers never comes to rest: it keeps
-them, marked, until its source or the formulas change. *Refresh* says why.
+them, marked, and says why beside the formula bar, until its source or the formulas change.
 
 - **Its cells are read-only.** Typing into them says why. Rows and columns cannot be inserted inside it.
 - **It never writes over filled cells.** If there is no room, nothing is written and the message names
