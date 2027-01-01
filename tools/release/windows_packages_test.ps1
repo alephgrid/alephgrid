@@ -157,9 +157,10 @@ function Show-DataInProgram($Folder, $Package, [scriptblock]$Remove) {
 }
 
 # Scoop and its buckets brought up to date. Scoop goes on after some errors of git, and then calls an old
-# version the latest one. So the errors are looked for here.
+# version the latest one. So the errors are looked for here. Scoop writes its messages straight to the screen:
+# only *>&1 catches those.
 function Update-Scoop($Root) {
-    Run { & "$Root\shims\scoop.ps1" update }
+    Run { & "$Root\shims\scoop.ps1" update *>&1 }
     Check ($said -match "Scoop was updated successfully" -and $said -notmatch "fatal:|error:|Permission denied|download failed|update failed|Update aborted") "Scoop updated itself and its buckets (if not, the reason is above)"
 }
 
