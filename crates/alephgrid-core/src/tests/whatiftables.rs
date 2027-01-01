@@ -605,7 +605,17 @@ fn issue_443_data_tables_of_070_are_marked_when_the_workbook_is_opened() {
     let all = |b: &Book| [["J2", "J3"], ["O2", "O3"], ["D8", "D9"], ["J8", "J9"]].map(|two| two.map(|c| (b.shows(c), b.marked(c))));
     let why = |b: &Book| -> Vec<String> { b.t.wb.reader().unwrap().data_tables(b.calc).unwrap().iter().map(reason).collect() };
     let right = [plain(["1200", "2800"]), marked(["2000", "2000"]), plain(["1", "2"]), marked(["2", "2"])];
-    assert_eq!(all(&b), right, "opened, before any change");
+    // Totals over Tables in a file of 0.7.0 wait until they were looked at, and with them what reads them.
+    // That mark goes; the one on a data table that cannot be worked out stays.
+    let opened = all(&b);
+    assert_eq!([&opened[1], &opened[3]], [&right[1], &right[3]], "opened, before any change");
+    let mut rounds = 0;
+    while let Some(results) = b.t.wb.reader().unwrap().waiting_results().unwrap() {
+        b.t.wb.store_results(results).unwrap();
+        rounds += 1;
+        assert!(rounds < 10, "something still waits");
+    }
+    assert_eq!(all(&b), right, "the totals were looked at");
     let told = why(&b);
     assert!(told[0].is_empty() && told[1].contains("Calc!L1 reads a Table") && told[2].is_empty() && told[3].contains("Calc!D8 is a result of a data table"), "{told:?}");
     b.set("B1", "6");
