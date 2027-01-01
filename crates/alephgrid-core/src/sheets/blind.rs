@@ -274,6 +274,7 @@ impl Judge {
         if !clean.work_out() {
             return Ok(None);
         }
+        let mut spoiled_copy = None;
         for spoil in SPOILS {
             let mut trial = Trial::open(&bytes)?;
             let (mut next, mut done) = (vec![*own], HashSet::from([*own]));
@@ -295,21 +296,26 @@ impl Judge {
                 let over_tables = slots.by.iter().filter(|(_, slot)| hit(&self.parts[*slot].fixed)).map(|(i, _)| one(f.reads[*i].0));
                 next = fixed.chain(over_tables).filter(|b| done.insert(*b)).collect();
             }
-            for values in tries {
-                for (at, value) in values {
-                    trial.put(*at, value)?;
-                    clean.put(*at, value)?;
-                }
-                if late(until) || !trial.work_out() || !clean.work_out() {
+            spoiled_copy = Some(trial);
+        }
+        // A reference may reach the cells only with one of the values that are tried. One copy is enough for
+        // each, so that this takes no longer than working the table out.
+        let Some(mut trial) = spoiled_copy.filter(|_| !tries.is_empty()) else { return Ok(Some(false)) };
+        let cells: Vec<CellPlace> = from.iter().flat_map(|b| trial.filled(b)).collect();
+        for values in tries {
+            values.iter().try_for_each(|(at, value)| trial.put(*at, value))?;
+            if late(until) || !trial.work_out() {
+                return Ok(None);
+            }
+            if cells.iter().any(|c| trial.held(*c).is_spoiled()) {
+                // The value alone may give an error.
+                values.iter().try_for_each(|(at, value)| clean.put(*at, value))?;
+                if !clean.work_out() {
                     return Ok(None);
                 }
-                if trial.spoiled(&clean).iter().any(|c| from.iter().any(|b| b.meets(&one(place(c))))) {
+                if cells.iter().any(|c| trial.held(*c).is_spoiled() && !clean.held(*c).is_spoiled()) {
                     return Ok(Some(true));
                 }
-            }
-            clean = Trial::open(&bytes)?;
-            if !clean.work_out() {
-                return Ok(None);
             }
         }
         Ok(Some(false))

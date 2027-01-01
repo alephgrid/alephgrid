@@ -686,7 +686,7 @@ impl Workbook {
 
     /// The data tables, and the pivots that go by their results: those were written before the results were.
     pub(crate) fn settle_data_tables_and_pivots(&mut self) -> Result<()> {
-        let until = Instant::now() + follow_time();
+        let mut until = Instant::now() + follow_time();
         // A data table may read a pivot in turn: after as many rounds as there are such data tables all are
         // right, unless one goes by itself. A few rounds are made without counting.
         let mut circle_seen = 0;
@@ -708,7 +708,7 @@ impl Workbook {
             #[cfg(test)]
             FOLLOW_ROUNDS.with(|n| n.set(n.get() + 1));
             let before = self.sheet_epoch;
-            self.settle_data_tables(until, patience)?;
+            self.settle_data_tables(&mut until, patience)?;
             let settled = self.sheet_epoch;
             if settled == before || !crate::sheetpivots::any_pivots(&self.conn)? {
                 break;
@@ -725,7 +725,7 @@ impl Workbook {
     /// Undo and redo as well: a step puts back the results it knew, and those are of other inputs
     /// when the table did not follow then (up to 0.7.0 one on a hidden sheet did not) or was worked
     /// out since by no step. Where the step's results are the right ones, comparing is all it costs.
-    fn settle_data_tables(&mut self, until: Instant, patience: Patience) -> Result<()> {
+    fn settle_data_tables(&mut self, until: &mut Instant, patience: Patience) -> Result<()> {
         if !any(&self.conn)? {
             return Ok(());
         }
@@ -777,7 +777,7 @@ impl Workbook {
                 let patience = patience.min(if rounds > 2 * tables_before + 1 { Patience::None } else if rounds > tables_before { Patience::Little } else { Patience::Full });
                 let (mut given_up, mut unsure) = (false, HashSet::new());
                 if patience < Patience::Full && formulas.is_some() {
-                    let s = self.sheets();
+                    let (s, at) = (self.sheets(), Instant::now());
                     due.retain(|i| {
                         let t = &mut all.tables[*i];
                         let (circle, last) = (t.comes_back(judge, &s, info.index), patience == Patience::None);
@@ -788,6 +788,8 @@ impl Workbook {
                         }
                         !t.stale && (!last || unsure.contains(i))
                     });
+                    // Looking for a circle has a limit of its own, and takes no time from the tables.
+                    *until += at.elapsed();
                 }
                 if due.is_empty() {
                     if judged || given_up {
@@ -801,7 +803,7 @@ impl Workbook {
                 for i in due {
                     let t = &mut all.tables[i];
                     let values = match (&mut trial, &marks[i]) {
-                        (Some(trial), Some(_)) => work_out(trial, info.index, t, until).ok().flatten(),
+                        (Some(trial), Some(_)) => work_out(trial, info.index, t, *until).ok().flatten(),
                         _ => None,
                     };
                     match values {

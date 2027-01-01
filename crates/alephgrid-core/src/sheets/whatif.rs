@@ -15,9 +15,9 @@ use crate::goalseek::CellPlace;
 /// Workbooks with more cells are not copied to try numbers on.
 const MAX_CELLS: usize = 500_000;
 
-/// What is put into cells of a copy to see where it goes: an error goes through nearly every function, and a
-/// number through those that catch errors.
-pub(super) const SPOILS: [&str; 2] = ["#N/A", "1E+100"];
+/// What is put into cells of a copy to see where it goes: a number that goes through what catches errors, and
+/// last an error, which goes through nearly every other function.
+pub(super) const SPOILS: [&str; 2] = ["1E+100", "#N/A"];
 
 /// What a cell shows, before its number format.
 #[derive(Debug, Clone, PartialEq)]
