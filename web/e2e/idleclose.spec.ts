@@ -122,7 +122,8 @@ async function open(page: Page, server: Server, name: string): Promise<{ wb: str
 }
 
 /** Go to a cell of column A, and wait until the page has read it: what is entered over a cell that was not
- *  read yet is not checked against what others did. */
+ *  read yet is not checked against what others did. Only for a page that is connected: a paused one reads
+ *  nothing more. */
 async function goTo(page: Page, row: number): Promise<void> {
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");
@@ -242,6 +243,7 @@ test.describe("a change that meets the closing", () => {
 
   test("is saved too when it is made after the page was told", async ({ page }) => {
     const { wb, line } = await open(page, server, "Just after");
+    await goTo(page, 0);
     // The panel tells how large the workbook is. Until it knows that, the cells can be typed in.
     let answer = () => {};
     const answered = new Promise<void>((ok) => { answer = ok; });
@@ -252,7 +254,8 @@ test.describe("a change that meets the closing", () => {
     line.tell();
     line.cut();
     await expect(status(page)).toHaveText("Paused");
-    await enter(page, 0, "41");
+    await page.keyboard.type("41");
+    await page.keyboard.press("Enter");
     await expect(status(page)).not.toHaveText("Paused");
     answer();
     await savedOnce(page, server, wb, line);
