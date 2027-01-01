@@ -313,3 +313,36 @@ fn a_pivot_over_a_table_with_a_moving_column_has_no_mark() {
     assert!((6000.0..=7000.0).contains(&n), "{n}");
     assert!(b.t.wb.sheet_pivots(b.calc).unwrap().iter().all(|p| p.problem.is_none()));
 }
+
+/// Real circles through `INDIRECT` or `OFFSET` with random numbers on the way. Before, a data table kept its numbers
+/// there with no mark, and a pivot grew with every edit. Both keep their numbers now, and are marked.
+#[test]
+fn a_hidden_circle_with_random_numbers_is_marked_and_does_not_grow() {
+    for f in ["=INDIRECT(\"D5\")+1+$B$1+RAND()", "=OFFSET($D$3,2,0)+1+$B$1+RAND()", "=INDIRECT(\"K6\")+1+$B$1+RAND()", "=$D$5+1+$B$1+RAND()"] {
+        let mut b = book();
+        one_and_two(&mut b, "=$B$1");
+        pivot(&mut b, 3, "=D4", "=D5");
+        b.set("D3", f);
+        let now = look(&b, ["D4", "D5"]);
+        assert!(now.iter().all(|c| c.1), "{f}: {now:?}");
+        for v in ["1", "2", "3"] {
+            b.set("E1", v);
+            assert_eq!(look(&b, ["D4", "D5"]), now, "{f}: after E1={v}");
+        }
+        b.set("D3", "=$A$1+$B$1+10");
+        assert_eq!(look(&b, ["D4", "D5"]), fine(["11", "12"]), "{f}: ended");
+    }
+    for f in ["=INDIRECT(\"K6\")+1+RAND()", "=OFFSET($K$3,3,0)+1+RAND()", "=K6+1+RAND()"] {
+        let mut b = book();
+        let total = pivot(&mut b, 3, "1", "1");
+        b.set("G4", f);
+        let now = look(&b, [total.as_str()]);
+        assert!(now[0].1, "{f}: {now:?}");
+        for v in ["1", "2", "3"] {
+            b.set("E1", v);
+            assert_eq!(look(&b, [total.as_str()]), now, "{f}: after E1={v}");
+        }
+        b.set("G4", "9");
+        assert_eq!(look(&b, [total.as_str()]), fine(["10"]), "{f}: ended");
+    }
+}
