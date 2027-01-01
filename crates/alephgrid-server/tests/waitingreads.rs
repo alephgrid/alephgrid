@@ -2002,8 +2002,8 @@ async fn issue_443_a_data_table_that_cannot_follow_is_not_passed_off_as_exact() 
         if beside["exact"] != true {
             failed.push(format!("{when}: F1:G1 has nothing to do with it: {beside}"));
         }
-        let told = ws.ok("sheet_data_tables", json!({ "sheet": calc })).await.to_string();
-        if !told.contains("Calc!D1 reads a Table") {
+        let told = ws.ok("sheet_data_tables", json!({ "sheet": calc })).await;
+        if !told[0]["reason"].as_str().is_some_and(|why| why.contains("Calc!D1 reads a Table")) {
             failed.push(format!("{when}: the list of data tables gives no reason: {told}"));
         }
     }

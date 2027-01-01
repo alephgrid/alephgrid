@@ -80,10 +80,13 @@ impl Book {
         ["J2", "J3"].map(|c| (self.shows(c), self.marked(c)))
     }
 
-    /// Everything the list of data tables says of the first one, as it is sent.
+    /// Why the first data table cannot be worked out, as the list of data tables is sent; empty when it can.
+    /// The reason is worked out for the list and never stored.
     fn told(&self) -> String {
         let all = self.t.wb.reader().unwrap().data_tables(self.calc).unwrap();
-        serde_json::to_string(all.iter().find(|t| t.area == AREA).expect("the data table")).unwrap()
+        let kept: String = self.t.wb.conn.query_row("SELECT string_agg(value, ' ') FROM _rf_meta WHERE starts_with(key, 'sheet_data_tables:')", [], |r| r.get(0)).unwrap();
+        assert!(!kept.contains("\"reason\""), "{kept}");
+        reason(all.iter().find(|t| t.area == AREA).expect("the data table"))
     }
 
     fn flip(&mut self, redo: bool) {
@@ -108,6 +111,10 @@ impl Book {
     }
 }
 
+fn reason(t: &DataTable) -> String {
+    serde_json::to_value(t).unwrap()["reason"].as_str().unwrap_or_default().to_string()
+}
+
 fn data_table() -> DataTable {
     DataTable::new(AREA, None, Some(A1))
 }
@@ -122,6 +129,14 @@ fn marked(values: [&str; 2]) -> [(String, bool); 2] {
 
 fn refusal(cell: &str, who: &str) -> String {
     format!("{cell} reads a Table, and its result depends on A1. {who} cannot work that out for other values yet.")
+}
+
+fn refusal_of_a_result(cell: &str, who: &str) -> String {
+    format!("{cell} is a result of a data table, and it depends on A1. {who} cannot work that out for other values yet.")
+}
+
+fn refusal_in_doubt(who: &str) -> String {
+    format!("This workbook has too many formulas to tell whether the result depends on A1 through a Table. {who} cannot work that out for other values yet.")
 }
 
 /// One way from `A1` through a formula over a Table to `J1`.
@@ -351,17 +366,22 @@ fn issue_443_a_computed_reference_is_refused_beside_such_a_formula() {
     });
 }
 
-/// Too many formulas to follow, and one over a Table depends on the input: that counts as a yes.
+/// Too many formulas to follow, and one over a Table depends on the input: that counts as a yes, also
+/// where a person can see that the formula is beside the way.
 #[test]
 fn issue_443_a_way_too_long_to_follow_is_refused() {
-    let mut b = book();
-    with_values(&mut b);
-    b.set("D1", ABOVE);
-    b.set("E1", "=D1*2");
-    b.set("J1", "=E1");
-    MOST_FORMULAS.set(1);
-    let e = refuses(&mut b, data_table());
-    assert!(e.ends_with("A data table cannot work that out for other values yet."), "{e}");
+    for result in ["=E1", "=A1*2"] {
+        let mut b = book();
+        with_values(&mut b);
+        b.set("D1", ABOVE);
+        b.set("E1", "=D1*2");
+        b.set("J1", result);
+        MOST_FORMULAS.set(1);
+        assert_eq!(refuses(&mut b, data_table()), refusal_in_doubt("A data table"), "{result}");
+        assert_eq!(b.seek("J1", 500.0).expect_err("it gave an answer").to_string(), refusal_in_doubt("Goal seek"), "{result}");
+        assert_eq!(b.solve("J1", 500.0, vec![]).expect_err("it gave an answer").to_string(), refusal_in_doubt("The solver"), "{result}");
+        MOST_FORMULAS.set(usize::MAX);
+    }
 }
 
 // ---- What goes on working ----
@@ -506,11 +526,12 @@ fn issue_443_recalculate_leaves_it_marked_and_works_the_others_out() {
     b.t.wb.conn.execute_batch("UPDATE _rf_meta SET value = replace(value, '\"stale\":false', '\"stale\":true') WHERE starts_with(key, 'sheet_data_tables:')").unwrap();
     b.set("B1", "10");
     assert_eq!(second(&b), marked(["6", "7"]), "it did not follow");
+    let slow = b.t.wb.reader().unwrap().data_tables(b.calc).unwrap();
+    assert_eq!(reason(&slow[1]), "", "too slow is no reason: Recalculate helps");
     let all = b.t.wb.recalculate_data_tables(b.calc).unwrap();
     assert_eq!((b.results(), second(&b)), (marked(["1200", "2800"]), plain(["11", "12"])));
-    let of = |area: CellArea| serde_json::to_string(all.iter().find(|t| t.area == area).unwrap()).unwrap();
-    assert!(of(AREA).contains(WHY), "{}", of(AREA));
-    assert!(!of(CellArea { row: 5, ..AREA }).contains("reads a Table"), "{}", of(CellArea { row: 5, ..AREA }));
+    assert!(reason(&all[0]).contains(WHY), "{all:?}");
+    assert_eq!(reason(&all[1]), "", "{all:?}");
 }
 
 /// The mark is not for ever: with a formula that can be worked out the table follows again.
@@ -527,7 +548,7 @@ fn issue_443_the_table_follows_again_when_the_formula_is_changed_back() {
     b.set("D1", "=$A$1*3+SUM(big[amount])");
     let new = plain(["1300", "3700"]);
     assert_eq!(b.results(), new, "another formula");
-    assert!(!b.told().contains("reads a Table"), "{}", b.told());
+    assert_eq!(b.told(), "");
     b.flip(false);
     assert_eq!(b.results(), kept, "the second change undone");
     b.t.reopen();
@@ -594,14 +615,15 @@ fn issue_443_a_data_table_of_070_is_marked_when_the_workbook_is_opened() {
     let wrong = |b: &Book| ["O2", "O3"].map(|c| (b.shows(c), b.marked(c)));
     assert_eq!(wrong(&b), marked(["2000", "2000"]), "opened, before any change");
     assert_eq!((b.results(), second(&b)), (plain(["1200", "2800"]), plain(["6", "7"])), "the others are right");
-    let told = serde_json::to_string(&b.t.wb.reader().unwrap().data_tables(b.calc).unwrap()).unwrap();
-    assert!(told.contains("Calc!L1 reads a Table"), "{told}");
+    let why: Vec<String> = b.t.wb.reader().unwrap().data_tables(b.calc).unwrap().iter().map(reason).collect();
+    assert!(why[0].is_empty() && why[1].is_empty() && why[2].contains("Calc!L1 reads a Table"), "{why:?}");
     b.t.wb.recalculate_data_tables(b.calc).unwrap();
     assert_eq!(wrong(&b), marked(["2000", "2000"]), "recalculated");
 }
 
 // ---- Scenario report ----
 
+/// The last scenario holds the value that `A1` has, so its numbers are those of now.
 #[test]
 fn issue_443_a_scenario_report_writes_a_note_where_it_has_no_number() {
     let mut b = book();
@@ -609,25 +631,25 @@ fn issue_443_a_scenario_report_writes_a_note_where_it_has_no_number() {
         b.set(cell, formula);
     }
     let scenario = |name: &str, row: u32, column: u32, value: &str| Scenario { name: name.into(), note: String::new(), cells: vec![ScenarioCell { row, column, value: value.into() }] };
-    for s in [scenario("s100", 0, 0, "100"), scenario("s900", 0, 0, "900"), scenario("b6", 0, 1, "6")] {
+    for s in [scenario("s100", 0, 0, "100"), scenario("s900", 0, 0, "900"), scenario("b6", 0, 1, "6"), scenario("s0", 0, 0, "0")] {
         b.t.wb.set_scenario(b.calc, None, s).unwrap();
     }
     let results = ["D1", "E1", "G1", "H1"].map(|c| CellSpot { row: 0, column: at(c).1 });
     let report = b.t.wb.report_scenarios(b.calc, &results).unwrap();
     let s = b.t.wb.sheets();
-    let rows: Vec<Vec<String>> = (3..11).map(|r| (0..5).map(|c| s.shown_text(report.index, r, c).unwrap()).collect()).collect();
+    let rows: Vec<Vec<String>> = (3..11).map(|r| (0..6).map(|c| s.shown_text(report.index, r, c).unwrap()).collect()).collect();
     let note = "not worked out: Calc!D1 reads a Table";
     assert_eq!(
         rows,
         [
-            ["Changing cells", "", "", "", ""],
-            ["A1", "0", "100", "900", "0"],
-            ["B1", "5", "5", "5", "6"],
-            ["Results", "", "", "", ""],
-            ["D1", "1000", note, note, "1000"],
-            ["E1", "2005", note, note, "2006"],
-            ["G1", "1", "201", "1801", "1"],
-            ["H1", "1005", "1205", "2805", "1006"],
+            ["Changing cells", "", "", "", "", ""],
+            ["A1", "0", "100", "900", "0", "0"],
+            ["B1", "5", "5", "5", "6", "5"],
+            ["Results", "", "", "", "", ""],
+            ["D1", "1000", note, note, "1000", "1000"],
+            ["E1", "2005", note, note, "2006", "2005"],
+            ["G1", "1", "201", "1801", "1", "1"],
+            ["H1", "1005", "1205", "2805", "1006", "1005"],
         ]
     );
 }
@@ -766,30 +788,135 @@ fn issue_443_a_hidden_formula_is_not_named() {
     }
     let report = b.t.wb.report_scenarios(b.calc, &[J1]).unwrap();
     let note = b.t.wb.sheets().shown_text(report.index, 6, 2).unwrap();
-    assert!(note.starts_with("not worked out") && !note.contains("Other") && !note.contains("big"), "{note}");
+    assert_eq!(note, "not worked out: a formula on the way reads a Table");
 }
 
-// ---- Beyond the spec: no Table, the same fault ----
-
-/// The results of a data table are values, in the copy too. A second one that reads them gets those of
-/// now for every value it tries. Right are 23 and 43: for 10 in `A1` the first table gives
-/// 11 and 12, for 20 it gives 21 and 22. A refusal or a mark is as good.
+/// A changing cell on another sheet than the result is named with its sheet.
 #[test]
-fn a_data_table_over_another_data_table_shows_no_wrong_number() {
+fn issue_443_a_changing_cell_on_another_sheet_is_named_with_it() {
     let mut b = book();
-    for (cell, value) in [("D1", "=A1+B1"), ("C2", "1"), ("C3", "2"), ("I2", "10"), ("I3", "20"), ("J1", "=D2+D3")] {
+    let input = b.sheet("Input");
+    b.set_on(input, "A1", "0");
+    b.set("D1", "=SUMIFS(big[amount],big[k],\">\"&Input!$A$1)");
+    b.set("J1", "=D1*2");
+    let by = CellPlace { sheet: input, row: 0, column: 0 };
+    let e = b.t.wb.reader().unwrap().goal_seek(b.place("J1"), 500.0, by).expect_err("it gave an answer").to_string();
+    assert_eq!(e, "Calc!D1 reads a Table, and its result depends on Input!A1. Goal seek cannot work that out for other values yet.");
+}
+
+// ---- Results of a data table, which are values in the copy too ----
+
+/// In `C1:D3`, for 1 and 2 in `B1`: what `D1` gives. The results are in `D2:D3`.
+fn first_table(b: &mut Book, values: [&str; 2], formula: &str) {
+    for (cell, value) in [("C2", values[0]), ("C3", values[1]), ("D1", formula)] {
         b.set(cell, value);
     }
-    let first = DataTable::new(CellArea { row: 0, column: 2, rows: 3, columns: 2 }, None, Some(CellSpot { row: 0, column: 1 }));
-    b.t.wb.set_data_table(b.calc, first).unwrap();
-    assert_eq!([b.shows("D2"), b.shows("D3"), b.shows("J1")], ["1", "2", "3"]);
-    if b.make().is_ok() {
-        for ((text, marked), right) in b.results().into_iter().zip(["23", "43"]) {
-            assert!(marked || text == right, "{text} without a mark; right is {right}");
+    let table = DataTable::new(CellArea { row: 0, column: 2, rows: 3, columns: 2 }, None, Some(CellSpot { row: 0, column: 1 }));
+    b.t.wb.set_data_table(b.calc, table).unwrap();
+}
+
+/// How `A1` feeds the first data table, and how `J1` reads its result in `D2`.
+const OVER_RESULTS: &[Way] = &[
+    Way {
+        what: "its formula reads the cell",
+        lay: |b| {
+            first_table(b, ["1", "2"], "=A1+B1");
+            b.set("J1", "=D2*2");
+        },
+        first: "Calc!D2",
+    },
+    Way {
+        what: "its formula reads the cell through another",
+        lay: |b| {
+            b.set("E1", "=A1*3");
+            first_table(b, ["1", "2"], "=E1+B1");
+            b.set("J1", "=D2*2");
+        },
+        first: "Calc!D2",
+    },
+    Way {
+        what: "one of its values reads the cell",
+        lay: |b| {
+            first_table(b, ["=A1+1", "2"], "=B1*2");
+            b.set("J1", "=D2*2");
+        },
+        first: "Calc!D2",
+    },
+    Way {
+        what: "the result is read through another cell",
+        lay: |b| {
+            first_table(b, ["1", "2"], "=A1+B1");
+            b.set("G1", "=D2+1");
+            b.set("J1", "=G1*2");
+        },
+        first: "Calc!D2",
+    },
+];
+
+#[test]
+fn issue_443_results_of_a_data_table_are_refused_like_a_table_formula() {
+    every_way(OVER_RESULTS, |b, way| {
+        with_values(b);
+        assert_eq!(refuses(b, data_table()), refusal_of_a_result(way.first, "A data table"));
+        assert_eq!(b.seek("J1", 500.0).expect_err("goal seek gave an answer").to_string(), refusal_of_a_result(way.first, "Goal seek"));
+        assert_eq!(b.solve("J1", 500.0, vec![]).expect_err("the solver gave an answer").to_string(), refusal_of_a_result(way.first, "The solver"));
+        b.set("F1", "=A1*2");
+        let limit = SolveLimit { cells: CellArea { row: 1, column: 3, rows: 1, columns: 1 }, kind: LimitKind::Ge, value: Some(0.0), area: None };
+        assert_eq!(b.solve("F1", 500.0, vec![limit]).expect_err("the limit was taken").to_string(), refusal_of_a_result("Calc!D2", "The solver"));
+    });
+}
+
+#[test]
+fn issue_443_a_scenario_report_writes_a_note_for_results_of_a_data_table() {
+    every_way(OVER_RESULTS, |b, way| {
+        let now = b.shows("J1");
+        for (name, column, value) in [("s100", 0, "100"), ("s7", 6, "7")] {
+            let cells = vec![ScenarioCell { row: 9, column, value: value.into() }, ScenarioCell { row: 0, column: 0, value: if name == "s100" { "100" } else { "0" }.into() }];
+            b.t.wb.set_scenario(b.calc, None, Scenario { name: name.into(), note: String::new(), cells }).unwrap();
         }
-    }
-    match b.seek("J1", 23.0) {
-        Ok(g) => assert_eq!((g.found, g.value), (true, 10.0), "goal seek"),
-        Err(e) => assert!(!e.to_string().contains("gives no number"), "{e:#}"),
-    }
+        let report = b.t.wb.report_scenarios(b.calc, &[J1]).unwrap();
+        let s = b.t.wb.sheets();
+        // Three changing cells, then the heading of the results.
+        let row = [0, 1, 2, 3].map(|c| s.shown_text(report.index, 8, c).unwrap());
+        assert_eq!(row, ["J1".to_string(), now.clone(), format!("not worked out: {} is a result of a data table", way.first), now]);
+    });
+}
+
+#[test]
+fn issue_443_a_data_table_that_begins_to_read_results_of_another_is_marked() {
+    let mut b = book();
+    with_values(&mut b);
+    first_table(&mut b, ["1", "2"], "=A1+B1");
+    b.set("J1", "=A1*2");
+    b.make().unwrap();
+    assert_eq!(b.results(), plain(["200", "1800"]));
+    b.set("J1", "=D2*2");
+    let kept = marked(["200", "1800"]);
+    assert_eq!(b.results(), kept);
+    assert!(b.told().contains("Calc!D2 is a result of a data table"), "{}", b.told());
+    b.t.reopen();
+    b.t.wb.recalculate_data_tables(b.calc).unwrap();
+    assert_eq!((b.results(), b.marked("D2"), b.shows("D2")), (kept, false, "1".into()), "opened again and recalculated");
+    b.set("J1", "=A1*3");
+    assert_eq!((b.results(), b.told()), (plain(["300", "2700"]), String::new()));
+}
+
+/// The tried cell does not feed the first data table: the second may read its results, and follows when
+/// an ordinary change gives new ones.
+#[test]
+fn a_chain_of_data_tables_follows_and_may_be_tried() {
+    let mut b = book();
+    b.set("G1", "0");
+    b.set("I2", "10");
+    b.set("I3", "20");
+    first_table(&mut b, ["1", "2"], "=A1+B1");
+    b.set("J1", "=D2+D3+G1");
+    b.t.wb.set_data_table(b.calc, DataTable::new(AREA, None, Some(CellSpot { row: 0, column: 6 }))).unwrap();
+    assert_eq!(b.results(), plain(["13", "23"]));
+    b.set("A1", "5");
+    assert_eq!(([b.shows("D2"), b.shows("D3")], b.results()), (["6".into(), "7".into()], plain(["23", "33"])));
+    b.t.reopen();
+    assert_eq!((b.results(), b.told()), (plain(["23", "33"]), String::new()));
+    let g = b.t.wb.reader().unwrap().goal_seek(b.place("J1"), 20.0, b.place("G1")).unwrap();
+    assert_eq!((g.found, g.value), (true, 7.0));
 }
