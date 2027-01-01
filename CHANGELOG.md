@@ -90,8 +90,14 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   The same goes for results of another data table and for the cells of a pivot table. A formula over a Table and a
   pivot table that go by a marked result of a data table are marked now too, and so is what reads them. The
   advanced filter refuses a criteria formula that reads a Table: it compared with an error or with empty cells.
-- **A pivot table over the results of a data table follows them at once.** It showed the numbers from before the last
-  change, with no mark, until something else changed.
+- **Data tables and pivot tables that read each other follow in one change, however many there are** (#446). A pivot
+  table over the results of a data table showed the numbers from before the last change, with no mark, until
+  something else changed. So did the later ones in a row of more than four pivot tables.
+- **A data table follows every cell that its formula goes by.** It kept old numbers, with no mark, when the cell stood
+  beside a total over a Table, as `D2` in `=SUM(big[amount])*D2`, or was reached with `INDIRECT` or `OFFSET`. A data
+  table with one of these two functions on the way is now worked out again with every change.
+- **A data table or pivot table that reads its own numbers is marked as out of date.** Its numbers grew
+  with every change, with no mark. It follows again when the formulas allow it.
 - **A SQL function or query that needs something Alephgrid does not have says so.** It told you to install an
   extension of the database, which nobody can do here.
 

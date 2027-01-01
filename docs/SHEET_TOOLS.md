@@ -404,7 +404,8 @@ the size of the Table.
 A pivot table follows its source. A source of more than 1,000,000 rows is read again only when you
 choose *Refresh*, or *Refresh pivot tables* in the command palette; until then the panel and the
 formula bar say that it is out of date, with *Refresh* beside it. Every change of the fields or the place is one step to undo. A refresh is not a step: it
-changes nothing you decided.
+changes nothing you decided. A pivot table that reads its own numbers never comes to rest: it keeps
+them, marked, until its source or the formulas change. *Refresh* says why.
 
 - **Its cells are read-only.** Typing into them says why. Rows and columns cannot be inserted inside it.
 - **It never writes over filled cells.** If there is no room, nothing is written and the message names
@@ -609,7 +610,10 @@ keep their older results and a message offers *Recalculate*. A data table is not
 an input cell [through a Table](#what-if-tools-and-tables). When that begins later, the results stay as they were
 and are marked, with every cell that is made from them, also through a formula over a Table or a pivot table.
 The list under *Data table…* gives the reason. *Recalculate* does not help then. The table
-follows again when the formulas allow it. `NOW` and `RAND` alone do not start a new calculation of a table. An XLSX
+follows again when the formulas allow it. `NOW` and `RAND` alone do not start a new calculation of a table.
+A formula with `INDIRECT` or `OFFSET` can read any cell, so its table is worked out again with every change. A
+table whose formula reads the table's own results, also through a pivot table, never comes to rest: it keeps its
+results, marked, until the formulas change. An XLSX
 file gets the results as values.
 
 ## Scenarios
