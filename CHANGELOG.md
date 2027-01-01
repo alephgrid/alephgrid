@@ -34,7 +34,15 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     `^`, and around a sum that is joined with `+` or `-`. Examples are `=10-A1-B1`, if you meant `=10-(A1-B1)`,
     and `=A1+B1^2`, if you meant `=(A1+B1)^2`. These already show the wrong number.
 
-  If brackets are missing, type the formula again. It then keeps them.
+  If brackets are missing, type the formula again. It then keeps them. If the cut is still among the steps, Undo
+  brings them back too. Then cut again. Do not use Redo: it brings back the formulas without brackets.
+- **After you undo a step that was made before the upgrade, check the formulas it brings back.** An earlier
+  version may have recorded them without their brackets, and Undo then brings them back that way. For example,
+  `=(A1+B1)%` can come back as `=A1+B1%` and show 2.03 in place of 0.05. Type such a formula again. Steps that
+  you make in this version are not concerned.
+- **Some formulas may read the wrong cell, if you cut a block and pasted it over a part of its old place**, for
+  example one row or one column further. See the third entry under Fixed. This version cannot tell which
+  formulas these are. Look at the formulas in such a block, and correct the addresses that went too far.
 
 ### What behaves differently
 
@@ -75,6 +83,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   took brackets out of formulas on every sheet of the workbook. `=10-(A1-B1)` became `=10-A1-B1` and went from
   11 to 5, and `=(A1+B1)^2` became `=A1+B1^2`. Nothing marked it. Now a cut changes only the addresses of the
   cells that moved. Undo of such a cut, if it is still among the steps, brings the formulas back.
+- **A block that is cut and pasted over a part of its old place keeps its formulas right** (#460). In 0.7.0 and
+  earlier, an address in the block could move twice. With `=F1*100` in H1, F1:H1 cut and pasted one column to the
+  right gave `=H1*100` and not `=G1*100`. That showed a wrong number with no mark, or `#CIRC!`. Now each address
+  moves once.
 - **A formula over a Table that fills several cells stays as it is when a cell is cut and pasted** (#451). It
   showed `#ERROR!`. So did formulas with a list in braces, such as `=SUM({1,2,3})`.
 - **Hiding works again for every sheet: formulas on a hidden sheet are calculated like all others** (#393).

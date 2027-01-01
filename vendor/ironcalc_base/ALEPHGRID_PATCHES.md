@@ -484,6 +484,9 @@ Regression: alephgrid-core `tests::steps`, with steps as 0.6.0 stored them.
 - `cut_paste.rs`, `model.rs`: a cut reads the parsed formulas and no text, and writes only the formulas in which
   a reference moves. Before, every formula of every sheet was printed, parsed and printed again, and written
   when the two printers did not agree, also on the sheets of the host.
+- `cut_paste.rs`: that pass runs after the paste, and now leaves out the target area as well as the source.
+  Upstream moved a reference twice when the target covers a part of the source: F1:H1 with `=F1*100` in H1, cut
+  to G1, gave `=H1*100`. The formulas in the target are all pasted ones, and already moved.
 - Two upstream tests that pinned the old text are updated: `correct_parenthesis` (`1+(3+5)`) and
   `test_move_formula_misc` (`P15*-N15*...`, as the other printer always wrote it).
 
@@ -495,7 +498,7 @@ Regression: `test/user_model/test_formula_print.rs`; alephgrid-core `tests::form
 
 ## The engine's own suite (25 December 2026)
 
-Last rerun on 2 January 2027, with every patch above: 2793 pass, none fails, 8 ignored (as upstream).
+Last rerun on 2 January 2027, with every patch above: 2795 pass, none fails, 8 ignored (as upstream).
 Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
 `fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
 sheet without meaning to; that case has its own test now).

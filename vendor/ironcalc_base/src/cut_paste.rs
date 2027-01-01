@@ -155,6 +155,8 @@ impl<'a> Model<'a> {
     /// cells inside `area`, excluding cells that are themselves inside `area`.
     /// Used during cut-paste to propagate the move to external observers.
     ///
+    /// Alephgrid patch: it is called after the paste, and leaves out the target area too.
+    ///
     /// Returns `(sheet_index, row, column, new_formula_string)` for each cell
     /// whose formula changed.
     pub(crate) fn get_external_formula_updates_for_cut(
@@ -175,6 +177,16 @@ impl<'a> Model<'a> {
         } else {
             Some(self.workbook.worksheet(target_sheet)?.get_name())
         };
+        // Alephgrid patch: the paste cleared the target, so each formula there is a pasted one, and
+        // `move_cell_value_to_area` has moved its references. Where the target covers a part of the
+        // source, a reference that was moved can lie in the source again. It must not move twice.
+        let pasted = Area {
+            sheet: target_sheet,
+            row: target_row,
+            column: target_column,
+            width: area.width,
+            height: area.height,
+        };
 
         // Alephgrid patch: the references are looked up in the parsed formulas, and only a formula
         // in which one moves is printed. The sheets of the host are read like all others.
@@ -186,8 +198,10 @@ impl<'a> Model<'a> {
                 let Some(formula_index) = cell.get_formula() else {
                     continue;
                 };
-                // skip cells inside the area being moved
-                if ref_is_in_area(sheet, row, column, area) {
+                // skip cells inside the area being moved, and those that were pasted
+                if ref_is_in_area(sheet, row, column, area)
+                    || ref_is_in_area(sheet, row, column, &pasted)
+                {
                     continue;
                 }
                 let (node, _static_result) = self
