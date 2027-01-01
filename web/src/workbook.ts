@@ -170,6 +170,18 @@ function told(value: CellValue | undefined): CellValue | undefined {
 
 /** An entry that goes on from `base`, in the place it had. */
 const afresh = (e: GridEdit, base: CellValue | undefined): GridEdit => ({ ...e, base, over: undefined, began: e.began && { ...e.began, over: undefined } });
+/** An entry without the ones of ours under it that were not saved: it goes on from what its cell had before them. */
+function without(e: GridEdit): GridEdit {
+  let w = e.over;
+  if (!w) return e;
+  if (w === "undo") return afresh(e, undefined);
+  while (w.over && (w.state === "refused" || w.state === "unsent")) w = w.over;
+  const saved = w.state === "saved", base = saved ? told(w.text) : w.state && w.base;
+  return saved && base === undefined ? { ...e, over: w } : afresh(e, base);
+}
+/** The person was told that somebody else changed the cells of these entries. So an entry made over one of them
+ *  is not asked about that again. */
+const asked = (edits: GridEdit[]): void => { for (const { write } of edits) if (write) write.base = undefined; };
 
 /** No workbook has this many sheets. */
 const NO_SHEET = 4_000_000_000;
@@ -4081,7 +4093,7 @@ export class WorkbookScreen {
   private lost(sheet: number, edits: GridEdit[], why: string, moved = true): boolean {
     const [e] = edits;
     if (edits.length !== 1 || !e.typed || e.value === null) return false;
-    this.keepDraft({ sheet, r: e.r, c: e.c }, e.value, e.value.length, `Not saved: ${why}`, false, moved ? "moved" : true);
+    this.keepDraft(moved ? { sheet, r: e.r, c: e.c } : placeOf(sheet, without(e)), e.value, e.value.length, `Not saved: ${why}`, false, moved ? "moved" : true);
     return true;
   }
 
@@ -4228,6 +4240,7 @@ export class WorkbookScreen {
         for (let i = 0; i < 300 && area.generation === generation && !this.disposed; i++) await new Promise((ok) => setTimeout(ok, 10));
         if (area.canAppend && area.lastRow > last) return this.commitTableEdits(area, edits, force, whole, made, true);
       }
+      if (err.code === "conflict") asked(edits);
       this.rowsSettled(area, edits, false);
       await this.refreshSheet(true);
       if (err.moved && !whole && sheet !== undefined && this.lost(sheet, edits, "rows of the table were added, deleted or moved before it was saved.")) return false;
@@ -4309,6 +4322,7 @@ export class WorkbookScreen {
           // Only the sheets have other places: once more, to its new one.
           if (lies !== undefined && lies !== layout && await this.sameCells(id, lay)) continue;
         }
+        if (code === "conflict") asked(edits);
         settle(false);
         await this.refreshSheet();
         if (this.active?.id === id && this.explainDataTable(e, edits[0])) return false;
