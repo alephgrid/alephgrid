@@ -81,6 +81,14 @@ replaced.
   computer. The page connects again by itself to send it, also when the workbook was closed for being
   idle. After that time the page gives the change up and says "Not saved". It does not wait longer,
   because a fill, a paste or a format has no bases to check: a late one could replace newer work.
+  The time goes on while the computer sleeps.
+* After an idle closing on a team server it is 90 seconds. A full server makes room only once another
+  workbook was not used for 30 seconds, and a start waits in line for up to 60. Waiting longer is safe
+  here: when somebody opens the workbook, this page is back within seconds.
+* An edit that waits in the page for the one before it has no time of its own yet. Its time begins when
+  that one is saved or given up.
+* The check of a formula is kept like the change that depends on it, and asked again first. So no
+  formula is saved unchecked because the connection was lost.
 
 ## Undo
 

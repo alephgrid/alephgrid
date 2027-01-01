@@ -103,10 +103,11 @@ Closing drains and checkpoints first, so every committed change is in the workbo
 lock and the reservation are released. Storage is kept as it is: the status and the paused screen
 show the workbook's size on disk, that nothing it reserves is held while it is paused, and that
 reopening takes a moment. Clients get `workbook_closed {reason: "idle"}`. A page that holds a change
-which was not acknowledged connects again by itself and sends it. So does a page where something was
-typed in a cell and not entered yet. With nothing to send, the page shows the workbook as paused and
-reconnects when the user acts (Open again, or any key or click), so a forgotten tab keeps no workbook
-open. An entry that was refused cannot be sent: the paused screen then says that it is not saved.
+which was not acknowledged connects again by itself and sends it. So does a page where an entry is open
+and the user pressed a key or clicked in the last minute. With nothing to send, the page shows the
+workbook as paused and reconnects when the user acts (Open again, or any key or click), so a forgotten
+tab keeps no workbook open. The page never finishes an entry by itself. One that was left open, or was
+refused, stays open under the paused screen, which says that it is not saved yet.
 
 ## Limits
 

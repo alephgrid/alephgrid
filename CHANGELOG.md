@@ -83,13 +83,17 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **A change made while the server closes an unused workbook is saved** (#439). The server closes a workbook
   that was not used for a while, or when it needs room for another one. A change made at that moment could be
   lost, after 30 seconds on a team server and after 60 minutes on your own computer, and the panel still said
-  "Everything is saved". Now the page opens the workbook again by itself and saves the change. It does the
-  same for what you typed in a cell and left open. The change is checked like any other: if somebody else
-  changed the cell meanwhile, the page says so and offers *Overwrite*. If the page cannot connect in that
-  time, it says "Not saved", and the panel no longer says that everything is saved. With nothing to save, the
-  workbook stays closed until you use it, as before.
-  - A formula that was still being checked when the connection was lost, for any reason, is now kept and sent
-    too. Before, a message appeared and the formula was gone. One that cannot be read shows `#ERROR!`.
+  "Everything is saved". Now the page opens the workbook again by itself and saves the change. If somebody
+  else changed the cell of a value you typed meanwhile, the page says so and offers *Overwrite*. If the page
+  cannot connect for 90 seconds (60 minutes on your own computer), also because the computer slept, it says
+  "Not saved", and the panel no longer says that everything is saved. With nothing to save, the workbook
+  stays closed until you use it, as before.
+  - What you typed in a cell and did not finish stays there. The panel says that it is not saved yet, and after
+    *Open again* you go on in the same cell. Before, it could be lost, and the panel said "Everything is
+    saved".
+  - A formula that was still being checked when the connection was lost, for any reason, is now checked again
+    when the page is connected, and then saved. One that cannot be read is not saved: it is back in its cell,
+    with the reason. Before, a message appeared and the formula was gone.
 
 ### Known issues
 
