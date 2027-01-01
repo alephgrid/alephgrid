@@ -15,9 +15,21 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   formulas. Where this version shows `#REF!` because the cell cannot be told, an earlier version can show a
   wrong number again. A change made there can also cost a formula over a Table on a hidden sheet the address of
   a cell it reads. Back in this version it shows `#REF!`, and you have to enter that address again.
+- **If a package manager installed Alephgrid, look where your workbooks are.** If there is an `alephgrid-data` in
+  the folder that holds the program, stop Alephgrid and move it to your home folder before you upgrade. The
+  package manager can delete it with the program. If your home folder has an `alephgrid-data` already, move it to
+  another place and start Alephgrid with `--data-dir`. Do not mix the two.
 
 ### What behaves differently
 
+- **New workbooks are no longer kept in a folder that a package manager deletes.** A double-click on the
+  program starts it in the program's own folder, and its workbooks were kept there. Scoop and winget delete that
+  folder when they remove the program, and every workbook in it. Now Alephgrid notices when it is started in a
+  folder of Scoop, winget, Homebrew, npm or a Python package manager. New workbooks then go to `alephgrid-data` in
+  your home folder, and Alephgrid says so. An `alephgrid-data` that is there already stays in use, with a warning.
+  Everywhere else nothing changes, also for a zip that you unpacked yourself
+  ([more](docs/OPERATIONS.md#where-workbooks-are-kept)).
+- **`alephgrid receipts export` reads `ALEPHGRID_DATA_DIR`**, as the other commands do. `--data-dir` still wins.
 - **The terminal is quieter on your own computer.** It no longer prints lines such as `allocation ready` for
   every workbook. Warnings stay. To see all lines again, set `RUST_LOG=alephgrid=info`. Nothing changes on a
   server with accounts.

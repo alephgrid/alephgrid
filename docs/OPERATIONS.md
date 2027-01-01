@@ -1,9 +1,30 @@
 # Operating Alephgrid
 
 A single `alephgrid` process serves the UI and the API. All state lives in one data directory
-(`--data-dir`, default `./alephgrid-data`). No other service is required. The guarantees behind
+(`--data-dir`, usually `./alephgrid-data`). No other service is required. The guarantees behind
 these steps are in [DURABILITY.md](DURABILITY.md), the security model in [SECURITY.md](SECURITY.md)
 and roles in [TEAMS.md](TEAMS.md).
+
+## Where workbooks are kept
+
+Alephgrid prints the folder in use after "Data:" when it starts. You can name one with `--data-dir` or
+`ALEPHGRID_DATA_DIR`. If you name none, it is `alephgrid-data` in the folder where you start Alephgrid.
+
+There is one exception. Scoop, winget, Homebrew, npm and the Python package managers keep each program
+in a folder of their own. They can delete that folder, and everything in it, when they update or remove
+the program. A double-click on the program starts Alephgrid in that folder. Then:
+
+- **New workbooks** go to `alephgrid-data` in your home folder, and Alephgrid says so.
+- **An `alephgrid-data` that is there already** stays in use, and Alephgrid prints a warning. Do what
+  the warning says before you update or remove Alephgrid.
+- **If that `alephgrid-data` is a link to another place**, Alephgrid uses it as it is.
+
+Alephgrid never moves workbooks itself. To move them, stop Alephgrid and move the whole folder. If there is
+an `alephgrid-data` in the new place, do not replace it, and do not mix the two: choose another place, and
+start Alephgrid with `--data-dir`.
+
+Alephgrid knows the folders of package managers by their names. If you told one to put the program into a
+folder with a name of your own, name a data folder too.
 
 ## What is in the data directory
 
