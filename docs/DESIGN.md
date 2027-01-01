@@ -390,7 +390,7 @@ charts attach to it and follow renames and moves.
 | Chart redrawing | Marks fade and a small badge sits in the chart |
 | Error | A toast, and the same text beside the field or in the panel. The view keeps its last good state |
 | Load failed | The reason and Try again |
-| Paused | "This workbook is paused" with Open again |
+| Paused | "This workbook is paused", whether everything is saved, and Open again |
 | Offline | The save state below; a panel keeps what was typed and turns Run and Save off |
 | Read-only | **View only** by the save state; change commands disabled with the reason. A reading window on Home says how to get a writing one |
 | Not visible | **Not found**, never forbidden |
@@ -402,7 +402,7 @@ The save state by the workbook name, first match wins:
 | **Not saved** | A change was lost while the connection was down |
 | **Not saved: open Alephgrid again** | The server restarted; changes are kept in this window |
 | **Not saved yet: reconnecting** | Changes are kept and sent again |
-| **Paused** | The workbook's compute sleeps |
+| **Paused** | The workbook's compute sleeps, and no change waits to be sent |
 | **Connecting…** | First connection |
 | **Reconnecting…** | Retrying |
 | **Saving…** | Changes are on their way |

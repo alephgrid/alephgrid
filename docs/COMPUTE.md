@@ -45,7 +45,7 @@ A **profile** is a named amount of compute an allocation reserves out of the hos
   | `ready` | the workbook | |
   | `draining` | closing or restarting; collaborators see why | |
   | `failed` | the server's reason and what to do (below) | Try again, Back |
-  | `stopped` after idle | paused, data kept, compute released | Resume |
+  | `stopped` after idle | paused, data kept, compute released | Open again |
 
 * **Queue.** When the host budget cannot fit another allocation and no workbook can be closed to
   make room, a start waits in a first-come queue for up to `--start-queue-timeout` (60 s), then fails
@@ -55,10 +55,10 @@ A **profile** is a named amount of compute an allocation reserves out of the hos
 * **Making room.** A workbook may be closed to make room when nothing runs on it and nobody has it
   open, or when it is open but was not used for `--make-room-after` (30 s). Those nobody has open
   go first, then the least recently used. Its pages show it as paused, and it opens again when
-  somebody uses it. A space can take the place of another space's workbook in this second way only
-  while that space has at least as many workbooks open as itself. One started for someone who has not
-  connected yet (the page follows the start, then connects) is spared for 10 s. Dedicated
-  allocations are never closed to make room.
+  somebody uses it, or when a page still has a change to save. A space can take the place of another
+  space's workbook in this second way only while that space has at least as many workbooks open as
+  itself. One started for someone who has not connected yet (the page follows the start, then
+  connects) is spared for 10 s. Dedicated allocations are never closed to make room.
 * **One owner, every collaborator routed to it.** All opens of a workbook go through one
   single-flight start: the second collaborator waits for the first one's allocation and joins it,
   never starting another. The allocation's holder (`ownership.holder`, `host:pid` here) is the only
@@ -102,9 +102,11 @@ A workbook's compute closes after `--idle-timeout` (10 minutes) without **meanin
 Closing drains and checkpoints first, so every committed change is in the workbook file; then the
 lock and the reservation are released. Storage is kept as it is: the status and the paused screen
 show the workbook's size on disk, that nothing it reserves is held while it is paused, and that
-reopening takes a moment. Clients get `workbook_closed {reason: "idle"}`; the page shows the
-workbook as paused and reconnects when the user acts (Resume, or any key or click), resending
-unacknowledged changes.
+reopening takes a moment. Clients get `workbook_closed {reason: "idle"}`. A page that holds a change
+which was not acknowledged connects again by itself and sends it. So does a page where something was
+typed in a cell and not entered yet. With nothing to send, the page shows the workbook as paused and
+reconnects when the user acts (Open again, or any key or click), so a forgotten tab keeps no workbook
+open. An entry that was refused cannot be sent: the paused screen then says that it is not saved.
 
 ## Limits
 

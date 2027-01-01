@@ -77,6 +77,10 @@ replaced.
   other, so if someone changed the cell meanwhile it is refused and reported, not silently
   applied over their value. A refused change is not recorded, so its id can be sent again once
   rebased.
+* A change without an answer is kept in the page for 30 seconds, or for 60 minutes on the person's own
+  computer. The page connects again by itself to send it, also when the workbook was closed for being
+  idle. After that time the page gives the change up and says "Not saved". It does not wait longer,
+  because a fill, a paste or a format has no bases to check: a late one could replace newer work.
 
 ## Undo
 

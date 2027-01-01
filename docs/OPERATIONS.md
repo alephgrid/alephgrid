@@ -989,7 +989,9 @@ When the server is full and somebody opens another workbook:
 3. If all were used in that time, the new one waits in line for up to `--start-queue-timeout`.
    Then it is refused.
 
-Closing loses nothing: every change is saved first. Dedicated profiles are never closed this way.
+Closing loses nothing: every change that has arrived is saved first. For one that comes too late, its
+page opens the workbook again by itself. On a team server it tries for 30 seconds. If there is no
+room in that time, the page says "Not saved". Dedicated profiles are never closed this way.
 
 For small workbooks, `--min-workbook-memory 128MiB` lets twice as many be open. Each then has less
 memory for large sorts and queries, which use the disk instead and take longer.

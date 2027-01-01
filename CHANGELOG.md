@@ -80,10 +80,21 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - While a cell waits for its new result, cells and rows of Tables that read it through a hidden sheet are
     marked too, and an agent is told so. (#395)
   - A column that a formula on a hidden sheet reads can no longer be deleted, as with a visible sheet.
+- **A change made while the server closes an unused workbook is saved** (#439). The server closes a workbook
+  that was not used for a while, or when it needs room for another one. A change made at that moment could be
+  lost, after 30 seconds on a team server and after 60 minutes on your own computer, and the panel still said
+  "Everything is saved". Now the page opens the workbook again by itself and saves the change. It does the
+  same for what you typed in a cell and left open. The change is checked like any other: if somebody else
+  changed the cell meanwhile, the page says so and offers *Overwrite*. If the page cannot connect in that
+  time, it says "Not saved", and the panel no longer says that everything is saved. With nothing to save, the
+  workbook stays closed until you use it, as before.
+  - A formula that was still being checked when the connection was lost, for any reason, is now kept and sent
+    too. Before, a message appeared and the formula was gone. One that cannot be read shows `#ERROR!`.
 
 ### Known issues
 
-The known issues of 0.7.0 below are still open, except those under "Hidden sheets" that are not repeated here.
+The known issues of 0.7.0 below are still open, except the change that is lost when an unused workbook is
+closed (#439), and those under "Hidden sheets" that are not repeated here.
 
 - If you hid a sheet in 0.6.0 or earlier, moved cells and then showed it again, check its formulas over Tables,
   and formulas copied from them to other sheets, by hand. See "Some workbooks can hold a wrong number" above.
