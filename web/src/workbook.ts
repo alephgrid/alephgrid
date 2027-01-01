@@ -45,7 +45,7 @@ import { computeDialog, pausedText, profileLabel, waitForCompute } from "./compu
 
 import { cellKey, COL_BLOCK, MAX_SHEET_ROWS, nextTurn, ROW_BLOCK, type Write } from "./cache";
 import { NAMES_SOMETHING } from "./plainnumbers";
-import { COLUMN_WIDTH, HEADER_ROW_HEIGHT, SheetModel, type TableArea } from "./sheetmodel";
+import { COLUMN_WIDTH, Drafts, HEADER_ROW_HEIGHT, SheetModel, type TableArea } from "./sheetmodel";
 import { describeFilter, TableColumns } from "./tablecolumns";
 import { confirmTableDelete } from "./tabledelete";
 import { SavedViews } from "./savedviews";
@@ -4055,16 +4055,18 @@ export class WorkbookScreen {
     const sheet = this.indexOf(id), known = edits.filter((e) => e.base !== undefined), unknown = { now: [], asks: known.map((e) => ({ e })) };
     if (!known.length) return { now: [], asks: [] };
     const range = boxOf(edits);
-    if (sheet === undefined || area?.writeBack || range.rows * range.columns > MAX_COPY_CELLS) return unknown;
+    if (sheet === undefined || range.rows * range.columns > MAX_COPY_CELLS) return unknown;
     try {
       const { cells, tables, revision } = await this.rpc.request("area_read", { sheet, range }, opts), t = area && tables.find((x) => x.table === area.name);
+      // What waits to be sent to a source is not in its rows.
+      const drafts = area?.writeBack ? new Drafts(await this.rpc.request("source_drafts", { table: area.name }, opts)) : undefined;
       const rows = new Map(t?.records.ids.map((id, i) => [id, t.records.rows[i]])), asks: { e: GridEdit; has?: CellValue }[] = [], other: { e: GridEdit; has: CellValue; since: Since }[] = [];
       const now = edits.map((e, i): CellValue | undefined => {
         if (e.base === undefined) return undefined;
-        const cell = cells.rows[e.r - cells.row_start]?.[e.c - (cells.column_start ?? 0)];
-        const has = area ? rows.get(records[i] ?? NaN)?.[e.c - t!.column_start] : cell ? cell[2] ?? cell[0] : "";
+        const cell = cells.rows[e.r - cells.row_start]?.[e.c - (cells.column_start ?? 0)], record = records[i] ?? NaN, column = area?.column(e.c)?.name ?? "", draft = drafts?.cell(record, column);
+        const has = draft ? draft.value : area ? rows.get(record)?.[e.c - t!.column_start] : cell ? cell[2] ?? cell[0] : "";
         if (has !== undefined && String(has ?? "") === String(e.base ?? "")) return has;
-        const read = sinceOf(e), mine = area ? this.mine.inRecord(area.name, records[i] ?? NaN, area.column(e.c)?.name ?? "") : this.mine.inCell(id, e.r, e.c);
+        const read = sinceOf(e), mine = area ? this.mine.inRecord(area.name, record, column) : this.mine.inCell(id, e.r, e.c);
         const since = read && (mine.at > read.at ? mine : read);
         if (has === undefined || !since || since.at < 0) asks.push({ e, has }); else other.push({ e, has, since });
         return has;
