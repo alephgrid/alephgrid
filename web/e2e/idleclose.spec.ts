@@ -136,11 +136,11 @@ async function enter(page: Page, row: number, text: string): Promise<void> {
   await page.keyboard.press("Enter");
 }
 
-/** Enter "41" in A1. What the page sends for it does not reach the server. */
-async function enterLate(page: Page, line: Line): Promise<void> {
-  line.intercept("sheet_set");
-  await enter(page, 0, "41");
-  await expect.poll(() => line.caught?.op).toBe("sheet_set");
+/** Enter `text` in A1. What the page sends for it first does not reach the server. */
+async function enterLate(page: Page, line: Line, text = "41", op = "sheet_set"): Promise<void> {
+  line.intercept(op);
+  await enter(page, 0, text);
+  await expect.poll(() => line.caught?.op).toBe(op);
 }
 
 /** A1 and A2 as they are stored. */
@@ -272,6 +272,15 @@ test.describe("a change that meets the closing", () => {
     if (await cell.isVisible()) await page.keyboard.press("Enter");
     await savedOnce(page, server, wb, line);
     await asBefore(page, server, wb);
+  });
+
+  test("is saved too when it is a formula that was still being checked", async ({ page }) => {
+    const { wb, line } = await open(page, server, "Formula");
+    // Before the page sends a formula it asks whether it can be read. This time the question meets the closing.
+    await enterLate(page, line, "=40+1", "sheet_check_formula");
+    refusedThenTold(line);
+    await storedOnce(page, server, wb, line);
+    await expect(status(page)).toHaveText("Saved");
   });
 
   test("does not replace what another person entered meanwhile", async ({ page }) => {
