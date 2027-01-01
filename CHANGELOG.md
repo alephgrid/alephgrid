@@ -13,7 +13,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **Do not work on a workbook in 0.7.0 or earlier after this version has opened it.** Earlier versions do not
   follow Tables on a hidden sheet. A total there can keep an old number with no mark, and 0.6.0 can damage the
   formulas. Where this version shows `#REF!` because the cell cannot be told, an earlier version can show a
-  wrong number again.
+  wrong number again. A change made there can also cost a formula over a Table on a hidden sheet the address of
+  a cell it reads. Back in this version it shows `#REF!`, and you have to enter that address again.
 
 ### Security
 
