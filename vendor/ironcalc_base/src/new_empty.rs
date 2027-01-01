@@ -496,7 +496,14 @@ impl<'a> Model<'a> {
             row: 1,
             column: 1,
         };
+        // Alephgrid patch: a name of a sheet that was deleted stays as it was, for undo: the sheet
+        // that it calls by `old_name` is not this one when this one came later.
+        let there: Vec<u32> = self.workbook.worksheets.iter().map(|w| w.sheet_id).collect();
         for defined_name in &mut self.workbook.defined_names {
+            if defined_name.sheet_id.is_some_and(|id| !there.contains(&id)) {
+                defined_names.push(defined_name.clone());
+                continue;
+            }
             let mut t = self.parser.parse(&defined_name.formula, cell_reference);
             rename_sheet_in_node(&mut t, sheet_index, new_name);
             let formula = to_localized_string(&t, cell_reference, self.locale, self.language);

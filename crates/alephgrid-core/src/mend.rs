@@ -481,7 +481,9 @@ impl Workbook {
         }
         self.sheets().set_table_cells(cells.iter().map(|c| (c.slot, c.formula.clone())).collect());
         let in_use = self.sheets().slot_cells().into_iter().map(|p| p.slot).collect();
-        self.sync_anchors(&mut cells, &in_use)?;
+        // One without a result got its references just now: they are right as they stand.
+        let stood = crate::links::with_value(&cells);
+        self.sync_anchors(&mut cells, &in_use, &stood)?;
         Ok(())
     }
 

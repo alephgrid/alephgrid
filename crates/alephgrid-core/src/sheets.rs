@@ -664,6 +664,27 @@ impl Sheets {
         self.model.as_ref().map(|m| m.get_model().workbook.worksheets.iter().map(|w| (w.sheet_id, w.name.clone())).collect()).unwrap_or_default()
     }
 
+    /// Hide or show a sheet by its id, whether it is hidden or not.
+    pub(crate) fn set_hidden_by_id(&mut self, id: u32, hidden: bool) {
+        if let Some(m) = self.model.as_mut() {
+            m.set_hidden_by_id(id, hidden);
+            self.changes += 1;
+        }
+    }
+
+    /// The formulas that undoing or redoing a step writes ([`UserModel::step_formulas`]).
+    pub(crate) fn step_formulas(&self, diffs: &StepDiffs, undo: bool) -> Vec<ironcalc::base::StepFormula> {
+        self.model.as_ref().map(|m| m.step_formulas(diffs, undo)).unwrap_or_default()
+    }
+
+    /// The defined names that belong to these sheets, with what they say. Those of a deleted sheet are
+    /// kept, for undo.
+    pub(crate) fn names_of_sheets(&self, ids: &std::collections::BTreeSet<u32>) -> Vec<(String, String)> {
+        let Some(m) = &self.model else { return Vec::new() };
+        let names = m.get_model().workbook.defined_names.iter();
+        names.filter(|n| n.sheet_id.is_some_and(|id| ids.contains(&id))).map(|n| (n.name.clone(), n.formula.clone())).collect()
+    }
+
     /// The result of calling `d` with `args` as cell inputs, as displayed, and its kind.
     pub fn test_function_call(&mut self, d: &crate::functions::FunctionDefinition, args: &[crate::functions::TestValue]) -> Result<(String, crate::functions::TestValueKind)> {
         use crate::functions::{TestValue, TestValueKind, TypedTestValue, TEST_ERRORS};

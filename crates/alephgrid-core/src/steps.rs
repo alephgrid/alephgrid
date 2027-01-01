@@ -19,6 +19,7 @@
 //!   have no safe address any more.
 //! * Columns are followed: other columns may have been added, renamed or deleted since. Steps
 //!   that name a column are rewritten when it is renamed or deleted (see [`Workbook::log_column`]).
+//! * A formula that comes back must read the cells that it read before (`comesback.rs`).
 //!
 //! Undo without a step takes back the caller's own latest step, never someone else's; redo
 //! puts back their own step that was undone last, when they changed nothing after it. Steps an agent made
@@ -43,6 +44,7 @@ use ironcalc::base::{StepCell, StepDiffs};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::comesback::{Rewritten, StepText, TextOf};
 use crate::comments::AnchorStep;
 use crate::datatables::SheetDataTables;
 use crate::sheetlabels::{Held, LabelMove};
@@ -205,23 +207,49 @@ pub(crate) enum Part {
 }
 
 /// What a step did in the sheet engine, by stable sheet id.
+///
+/// Since 0.7.1 it also keeps what undo needs to bring everything back as it was. These fields are at the
+/// end (`sheet_ids_used` in `workbook.rs` reads the first `tabs`), and left out when they say nothing.
+/// 0.7.0 passes over them, and leaves them as they are when it undoes or redoes the step. So whoever reads
+/// them looks whether they still hold.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Footprint {
-    touched: BTreeSet<u32>,
+    pub(crate) touched: BTreeSet<u32>,
     /// Sheets whose rows, columns or cells moved.
-    moved: BTreeSet<u32>,
+    pub(crate) moved: BTreeSet<u32>,
     /// Sheets added or removed.
-    tabs: BTreeSet<u32>,
-    settings: BTreeSet<u32>,
+    pub(crate) tabs: BTreeSet<u32>,
+    pub(crate) settings: BTreeSet<u32>,
     /// It inserted, deleted or moved whole rows or columns.
-    lines: bool,
+    pub(crate) lines: bool,
     reordered: bool,
     formulas: bool,
     names: bool,
+    /// Formulas over Tables whose text undo cannot tell from where the cells are (`comesback.rs`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) texts: Vec<StepText>,
+    /// Those of the sheets in `tabs` that were hidden when undo or redo took them away, and the
+    /// revision that did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hidden: Option<(u64, BTreeSet<u32>)>,
+    /// Sheets that it hid or showed; never stored (see [`Footprint::read_as`]).
+    #[serde(skip)]
+    shown: BTreeSet<u32>,
 }
 
 impl Footprint {
+    /// The footprint of a step that did `op`. Hiding and showing a sheet changes nothing in it: only
+    /// hiding or showing it again stands in the way. The log says `touched` and `settings` for it, as
+    /// it always did; other programs and `mend.rs` go by that.
+    fn read_as(mut self, op: &str) -> Footprint {
+        if matches!(op, "sheet_hide" | "sheet_unhide") {
+            self.shown = std::mem::take(&mut self.settings);
+            self.touched.clear();
+        }
+        self
+    }
+
     fn moves(&self) -> bool {
         !self.moved.is_empty() || !self.tabs.is_empty() || self.reordered
     }
@@ -245,7 +273,7 @@ impl Footprint {
     /// Why reversing `self` is not safe after `other` took effect (or was taken back).
     fn stopped_by(&self, other: &Footprint) -> Option<&'static str> {
         let meet = |a: &BTreeSet<u32>, b: &BTreeSet<u32>| !a.is_disjoint(b);
-        if meet(&other.tabs, &self.touched) || meet(&other.tabs, &self.tabs) {
+        if meet(&other.tabs, &self.touched) || meet(&other.tabs, &self.tabs) || meet(&other.tabs, &self.shown) {
             Some("a sheet it changed was added or removed since")
         } else if meet(&other.moved, &self.touched) {
             Some("rows, columns or cells of the sheet were moved since")
@@ -255,7 +283,7 @@ impl Footprint {
             Some("cells of the sheet were changed since")
         } else if !self.moved.is_empty() && !self.lines && other.formulas {
             Some("formulas that may read the cells it moved were written since")
-        } else if meet(&self.settings, &other.settings) {
+        } else if meet(&self.settings, &other.settings) || meet(&self.shown, &other.shown) {
             Some("the same sheet's layout or settings were changed since")
         } else if self.names && other.names {
             Some("named ranges were changed since")
@@ -266,6 +294,7 @@ impl Footprint {
 }
 
 const ALL_SHEETS: &str = "it made or removed all sheets at once";
+pub(crate) const TOO_MUCH: &str = "it changed too many cells to keep";
 
 /// What the change in progress did, collected until its transaction ends.
 #[derive(Default)]
@@ -280,6 +309,14 @@ pub(crate) struct StepDraft {
     /// It made the first sheet of the workbook ([`Part::FirstSheet`]).
     first_sheet: bool,
     rows: u64,
+    /// The texts that formulas over Tables got because cells they read moved or went.
+    pub(crate) texts: BTreeMap<TextOf, Rewritten>,
+    /// Those that the step being undone or redone keeps.
+    pub(crate) kept: Vec<StepText>,
+    /// The calculated columns that got the text it keeps: they say already what they say when its cells are back.
+    pub(crate) put: BTreeSet<TextOf>,
+    /// The step being undone or redone took cells out and made room for others (`comesback::mixes`).
+    mixed: bool,
     /// The step being undone or redone: what is done now is that, not a step of its own.
     flipping: Option<u64>,
     /// Cells of the step being undone or redone move after its other parts: until then, what
@@ -308,8 +345,47 @@ pub(crate) const REFRESHED_ON_SCHEDULE: &str = "its schedule read the table's ro
 /// A stored step.
 struct Step {
     info: StepInfo,
+    op: String,
+    /// As it is stored (see [`Footprint::read_as`]).
     foot: Option<Footprint>,
     parts: Vec<Part>,
+}
+
+/// A step that changed sheets, as the others look at it.
+pub(crate) struct SheetStep {
+    pub(crate) step: u64,
+    pub(crate) label: String,
+    pub(crate) foot: Footprint,
+    pub(crate) done: bool,
+    /// The revisions that made it, undid it, redid it, and so on.
+    pub(crate) flips: Vec<u64>,
+}
+
+impl SheetStep {
+    /// Whether it was in force at `revision`.
+    pub(crate) fn done_at(&self, revision: u64) -> bool {
+        self.flips.iter().filter(|f| **f <= revision).count() % 2 == 1
+    }
+
+    /// Whether it took effect, or was taken back, since `revision`. One that was done and undone again
+    /// is as if it had not been.
+    pub(crate) fn turned_since(&self, revision: u64) -> bool {
+        self.done != self.done_at(revision)
+    }
+}
+
+/// The steps that changed sheets and were made, undone or redone after `revision`, by when that was last.
+fn sheet_steps(conn: &Connection, revision: u64) -> Result<Vec<SheetStep>> {
+    let mut stmt = conn.prepare("SELECT step, label, op, sheets, done, CAST(to_json(flips) AS VARCHAR) FROM _rf_steps WHERE last > ? AND sheets IS NOT NULL ORDER BY last")?;
+    let rows = stmt
+        .query_map([revision as i64], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, bool>(4)?, r.get::<_, String>(5)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(step, label, op, sheets, done, flips)| {
+            let foot: Footprint = serde_json::from_str(&sheets)?;
+            Ok(SheetStep { step, label, foot: foot.read_as(&op), done, flips: serde_json::from_str(&flips)? })
+        })
+        .collect()
 }
 
 const INFO: &str = "s.step, s.label, s.actor, s.agent, s.run, s.at_ms, s.last, s.done, s.blocked,
@@ -356,6 +432,17 @@ fn next(conn: &Connection, actor: Option<&str>, redo: bool, kinds: Kinds) -> Res
     }))
 }
 
+/// Refuse when a step that took effect, or was taken back, since this one's last flip stands in the
+/// way in the sheet engine.
+fn expect_clear(info: &StepInfo, foot: &Footprint, since: &[SheetStep], what: &str) -> Result<()> {
+    for other in since.iter().filter(|o| o.step != info.step && o.turned_since(info.last)) {
+        if let Some(why) = foot.stopped_by(&other.foot) {
+            bail!(Conflict::moved(format!("{what}: {why} (“{}”); nothing was changed", other.label)));
+        }
+    }
+    Ok(())
+}
+
 fn blocked_error(label: &str, why: &str) -> anyhow::Error {
     anyhow!("“{label}” cannot be undone: {why}")
 }
@@ -368,12 +455,12 @@ fn list(conn: &Connection, actor: Option<&str>, limit: usize) -> Result<StepList
 
 fn load(conn: &Connection, step: u64) -> Result<Option<Step>> {
     let found = conn
-        .query_row(&format!("SELECT {INFO}, s.sheets, s.parts FROM _rf_steps s WHERE s.step = ?"), [step as i64], |r| {
-            Ok((info_of(r)?, r.get::<_, Option<String>>(10)?, r.get::<_, String>(11)?))
+        .query_row(&format!("SELECT {INFO}, s.sheets, s.parts, s.op FROM _rf_steps s WHERE s.step = ?"), [step as i64], |r| {
+            Ok((info_of(r)?, r.get::<_, Option<String>>(10)?, r.get::<_, String>(11)?, r.get::<_, String>(12)?))
         })
         .optional()?;
-    let Some((info, foot, parts)) = found else { return Ok(None) };
-    Ok(Some(Step { info, foot: foot.map(|f| serde_json::from_str(&f)).transpose()?, parts: serde_json::from_str(&parts)? }))
+    let Some((info, foot, parts, op)) = found else { return Ok(None) };
+    Ok(Some(Step { info, op, foot: foot.map(|f| serde_json::from_str(&f)).transpose()?, parts: serde_json::from_str(&parts)? }))
 }
 
 fn revisions(flips: &[u64]) -> String {
@@ -885,7 +972,7 @@ impl Workbook {
     pub(crate) fn step_problem(&self, bytes: usize) -> Option<String> {
         self.step.blocked.clone().or_else(|| {
             let kept: usize = self.step.sheets.iter().map(|d| d.to_bytes().len()).sum();
-            (kept > bytes).then(|| "it changed too many cells to keep".to_string())
+            (kept > bytes).then(|| TOO_MUCH.to_string())
         })
     }
 
@@ -980,8 +1067,8 @@ impl Workbook {
     /// Write the step of the change in progress to the log, in its transaction.
     pub(crate) fn finish_step(&mut self, op: &str) -> Result<()> {
         let draft = std::mem::take(&mut self.step);
-        if draft.flipping.is_some() {
-            return Ok(());
+        if let Some(step) = draft.flipping {
+            return self.finish_flip(step, draft.kept, draft.texts, draft.mixed);
         }
         if draft.replaced {
             self.forget_sheets(None)?;
@@ -990,15 +1077,19 @@ impl Workbook {
             return Ok(());
         }
         let mut blocked = draft.blocked;
+        let mut foot = draft.foot;
         let (mut cells, mut marks, mut kept) = (None, None, 0);
         if blocked.is_none() {
-            if let Some(foot) = &draft.foot {
+            if let Some(foot) = &mut foot {
                 let bytes = pack(&draft.sheets.iter().map(StepDiffs::to_bytes).collect::<Vec<_>>());
-                if bytes.len() > limits::UNDO_STEP_BYTES {
-                    blocked = Some("it changed too many cells to keep".to_string());
+                let mixed = crate::comesback::mixes(&draft.sheets, &draft.parts);
+                foot.texts = self.texts_to_keep(draft.texts, &draft.parts, !foot.moved.is_empty(), mixed)?;
+                if bytes.len() + foot.texts.iter().map(StepText::size).sum::<usize>() > limits::UNDO_STEP_BYTES {
+                    foot.texts.clear();
+                    blocked = Some(TOO_MUCH.to_string());
                 } else {
                     let at = marked(&draft.sheets, foot);
-                    kept = at.len() as u64;
+                    kept = (at.len() + foot.texts.len()) as u64;
                     marks = Some(mark_bytes(&self.sheets().cell_marks(&at)));
                     cells = Some(bytes);
                 }
@@ -1027,7 +1118,7 @@ impl Workbook {
                 revision as i64,
                 blocked,
                 parts,
-                draft.foot.map(|f| serde_json::to_string(&f)).transpose()?,
+                foot.map(|f| serde_json::to_string(&f)).transpose()?,
                 cells,
                 marks,
                 rows as i64,
@@ -1096,7 +1187,7 @@ impl Workbook {
     /// do (`None`: whichever the step's state allows).
     pub(crate) fn flip_step(&mut self, step: u64, redo: Option<bool>) -> Result<StepOutcome> {
         self.drop_old_calculations()?;
-        let Some(Step { info, foot, mut parts }) = load(&self.conn, step)? else {
+        let Some(Step { info, op, foot: mut stored, mut parts }) = load(&self.conn, step)? else {
             bail!("this change can no longer be undone: the last {} changes are kept", limits::UNDO_STEPS);
         };
         let undo = info.done;
@@ -1111,27 +1202,31 @@ impl Workbook {
             bail!("a change undoes one step, and nothing else");
         }
         let what = format!("“{}” cannot be {verb}", info.label);
-        let mut followed = Vec::new();
+        let foot = stored.clone().map(|f| f.read_as(&op));
+        let diffs = match &foot {
+            Some(_) => self.cells_of(step)?.ok_or_else(|| anyhow!("{what}: its cells were not kept"))?,
+            None => Vec::new(),
+        };
+        let since = sheet_steps(&self.conn, info.step)?;
+        self.expect_free_names(&diffs, undo, &what)?;
         if let Some(foot) = &foot {
-            self.expect_clear(&info, foot, &what)?;
-            if self.has_locks()? {
-                let cells: Option<Vec<u8>> = self.conn.query_row("SELECT cells FROM _rf_steps WHERE step = ?", [step as i64], |r| r.get(0))?;
-                if let Some(cells) = cells {
-                    let shift = parts.iter().find_map(|p| match p {
-                        Part::Shift { sheet, area, how } => Some((*sheet, crate::cellshift::Block::of(area, if undo { how.reversed() } else { *how }))),
-                        _ => None,
-                    });
-                    followed = self.check_locks_of_step(&unpack(&cells)?, shift.as_ref(), undo).map_err(|e| e.context(what.clone()))?;
-                }
-            }
+            expect_clear(&info, foot, &since, &what)?;
+        }
+        self.expect_same_cells(&info, foot.as_ref(), &parts, &diffs, &since, &what)?;
+        let mut followed = Vec::new();
+        if foot.is_some() && self.has_locks()? {
+            let shift = parts.iter().find_map(|p| match p {
+                Part::Shift { sheet, area, how } => Some((*sheet, crate::cellshift::Block::of(area, if undo { how.reversed() } else { *how }))),
+                _ => None,
+            });
+            followed = self.check_locks_of_step(&diffs, shift.as_ref(), undo).map_err(|e| e.context(what.clone()))?;
         }
         if foot.is_some() && self.has_pivots()? {
-            let cells: Option<Vec<u8>> = self.conn.query_row("SELECT cells FROM _rf_steps WHERE step = ?", [step as i64], |r| r.get(0))?;
-            if let Some(cells) = cells {
-                self.check_pivots_of_step(&unpack(&cells)?, undo).map_err(|e| e.context(what.clone()))?;
-            }
+            self.check_pivots_of_step(&diffs, undo).map_err(|e| e.context(what.clone()))?;
         }
         let labels = self.labels_held()?;
+        self.step.kept = foot.as_ref().map(|f| f.texts.clone()).unwrap_or_default();
+        self.step.mixed = crate::comesback::mixes(&diffs, &parts);
         self.step.flipping = Some(step);
         self.step.cells_follow = foot.is_some();
         self.step.has_cells = foot.is_some();
@@ -1168,7 +1263,13 @@ impl Workbook {
         let mut marks = None;
         if let Some(foot) = &foot {
             self.step.cells_follow = false;
-            marks = self.flip_cells(step, foot, undo, &results, &what)?;
+            let was = self.sheets().tabs();
+            marks = self.flip_cells(step, foot, &diffs, undo, &results, &what)?;
+            self.expect_unread(&was, &what)?;
+            let hidden = self.hidden_as_before(&info, foot, &was, &what)?;
+            if let Some(stored) = &mut stored {
+                stored.hidden = hidden;
+            }
             // Locks the step moved were put back above; those set since go along with their cells.
             let own: Vec<&String> = parts.iter().filter_map(|p| match p { Part::Setting { key, .. } => Some(key), _ => None }).collect();
             followed.retain(|(sheet, _)| !own.contains(&&crate::SheetLocks::key(*sheet)));
@@ -1176,7 +1277,7 @@ impl Workbook {
                 self.put_thing_of(*sheet, locks)?;
             }
             out.sheets = true;
-            out.tabs |= !foot.tabs.is_empty() || foot.reordered || !foot.settings.is_empty();
+            out.tabs |= !foot.tabs.is_empty() || foot.reordered || !foot.settings.is_empty() || !foot.shown.is_empty();
         }
         for i in late {
             self.flip_part(step, &mut parts[i], undo, &what, &mut out)?;
@@ -1187,33 +1288,40 @@ impl Workbook {
         out.tables.dedup();
         out.views.dedup();
         self.conn.execute(
-            &format!("UPDATE _rf_steps SET flips = list_append(flips, {rev}::BIGINT), last = {rev}, done = ?, parts = ?, marks = ? WHERE step = ?", rev = self.txn_revision),
-            params![!undo, serde_json::to_string(&parts)?, marks, step as i64],
+            &format!("UPDATE _rf_steps SET flips = list_append(flips, {rev}::BIGINT), last = {rev}, done = ?, parts = ?, marks = ?, sheets = ? WHERE step = ?", rev = self.txn_revision),
+            params![!undo, serde_json::to_string(&parts)?, marks, stored.map(|f| serde_json::to_string(&f)).transpose()?, step as i64],
         )?;
         prune(&self.conn)?;
         Ok(out)
     }
 
-    /// Refuse when a step that took effect, or was taken back, since this one's last flip
-    /// stands in the way in the sheet engine.
-    fn expect_clear(&self, info: &StepInfo, foot: &Footprint, what: &str) -> Result<()> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT label, sheets, done, CAST(to_json(flips) AS VARCHAR) FROM _rf_steps WHERE last > ? AND step <> ? AND sheets IS NOT NULL ORDER BY last")?;
-        let rows = stmt
-            .query_map(params![info.last as i64, info.step as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, String>(3)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (label, sheets, done, flips) in rows {
-            let flips: Vec<u64> = serde_json::from_str(&flips)?;
-            if done == (flips.iter().filter(|f| **f <= info.last).count() % 2 == 1) {
-                // Done and undone again: as if it had not been.
-                continue;
-            }
-            if let Some(why) = foot.stopped_by(&serde_json::from_str(&sheets)?) {
-                bail!(Conflict::moved(format!("{what}: {why} (“{label}”); nothing was changed")));
+    /// A sheet that undo or redo brings back is hidden or shown as it was when undo or redo took it
+    /// away. Returns what to keep of those that went now (`was`: the sheets before the cells were
+    /// put back). Refused when no sheet would be left that is shown.
+    fn hidden_as_before(&mut self, info: &StepInfo, foot: &Footprint, was: &crate::sheetlocks::Tabs, what: &str) -> Result<Option<(u64, BTreeSet<u32>)>> {
+        let mut now = self.sheets().tabs();
+        if let Some((_, hidden)) = foot.hidden.as_ref().filter(|(at, _)| *at == info.last) {
+            let came = |id: u32| foot.tabs.contains(&id) && !was.iter().any(|t| t.0 == id);
+            let other: Vec<u32> = now.iter().filter(|t| came(t.0) && t.2 != hidden.contains(&t.0)).map(|t| t.0).collect();
+            if !other.is_empty() {
+                self.with_sheets(|s| {
+                    other.iter().for_each(|id| s.set_hidden_by_id(*id, hidden.contains(id)));
+                    Ok(())
+                })?;
+                now = self.sheets().tabs();
             }
         }
-        Ok(())
+        if was.iter().any(|t| !t.2) && !now.is_empty() && now.iter().all(|t| t.2) {
+            bail!(Conflict::moved(format!("{what}: no sheet would be left that is shown. Show a hidden sheet, and try again.")));
+        }
+        let went: Vec<_> = was.iter().filter(|t| foot.tabs.contains(&t.0) && !now.iter().any(|n| n.0 == t.0)).collect();
+        Ok((!went.is_empty()).then(|| (self.txn_revision, went.iter().filter(|t| t.2).map(|t| t.0).collect())))
+    }
+
+    /// What a step did in the sheet engine; `None` when it was not kept.
+    pub(crate) fn cells_of(&self, step: u64) -> Result<Option<Vec<StepDiffs>>> {
+        let cells: Option<Vec<u8>> = self.conn.query_row("SELECT cells FROM _rf_steps WHERE step = ?", [step as i64], |r| r.get(0))?;
+        cells.map(|c| unpack(&c)).transpose()
     }
 
     /// The data tables, by the id of their sheet, whose results were worked out again since the step
@@ -1234,11 +1342,9 @@ impl Workbook {
 
     /// Replay a step's diffs in the sheet engine; returns the marks of its cells after it. `results`:
     /// data tables that were worked out since. Nobody typed over their results, which come anew.
-    fn flip_cells(&mut self, step: u64, foot: &Footprint, undo: bool, results: &[(u32, SheetDataTables)], what: &str) -> Result<Option<Vec<u8>>> {
-        let (cells, marks): (Option<Vec<u8>>, Option<Vec<u8>>) =
-            self.conn.query_row("SELECT cells, marks FROM _rf_steps WHERE step = ?", [step as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let diffs = unpack(&cells.ok_or_else(|| anyhow!("{what}: its cells were not kept"))?)?;
-        let at = marked(&diffs, foot);
+    fn flip_cells(&mut self, step: u64, foot: &Footprint, diffs: &[StepDiffs], undo: bool, results: &[(u32, SheetDataTables)], what: &str) -> Result<Option<Vec<u8>>> {
+        let marks: Option<Vec<u8>> = self.conn.query_row("SELECT marks FROM _rf_steps WHERE step = ?", [step as i64], |r| r.get(0))?;
+        let at = marked(diffs, foot);
         let now = self.sheets().cell_marks(&at);
         let then = marks.unwrap_or_default();
         let changed: Vec<String> = at
@@ -1253,6 +1359,7 @@ impl Workbook {
             let more = if changed.len() > 5 { format!(" and {} more", changed.len() - 5) } else { String::new() };
             bail!(Conflict::values(format!("{what}: {}{more} changed since; nothing was changed", changed[..changed.len().min(5)].join(", "))));
         }
+        self.put_texts(undo, what)?;
         self.with_sheets(|s| {
             let mut chunks: Vec<&StepDiffs> = diffs.iter().collect();
             if undo {
@@ -1261,7 +1368,7 @@ impl Workbook {
             chunks.into_iter().try_for_each(|c| s.replay(c, undo, foot.moves()))
         })
         .map_err(|e| e.context(format!("{what}; nothing was changed")))?;
-        self.pivots_follow_step(&diffs, undo)?;
+        self.pivots_follow_step(diffs, undo)?;
         self.derived_sheets = true;
         Ok(Some(mark_bytes(&self.sheets().cell_marks(&at))))
     }
@@ -1476,11 +1583,7 @@ impl Workbook {
                 if !self.sheets().sheet_ids().contains(sheet) {
                     bail!(Conflict::moved(format!("{what}: its sheet was removed since")));
                 }
-                // The guard ends with this statement: the check below takes it again.
-                let at = self.sheets().index_of(*sheet);
-                if let Some(at) = at {
-                    self.expect_unlocked(at)?;
-                }
+                self.expect_unlocked_by_id(*sheet)?;
                 let (from, to) = if undo { (&*after, &*before) } else { (&*before, &*after) };
                 let now = storage::meta_get(&self.conn, key)?;
                 if now != *from && crate::datatables::worked_out_since(key, now.as_deref(), from.as_deref()).is_none() {
@@ -1503,16 +1606,18 @@ impl Workbook {
 
     /// Remove a column a step added (or deleted, to redo that).
     fn take_column(&mut self, step: u64, table: &str, name: &str, added: bool, formula: Option<&str>, what: &str) -> Result<()> {
+        let changed = |why: &str| anyhow!(Conflict::values(format!("{what}: {why} since; nothing was changed")));
+        // What the step keeps is what comes back, so a calculated column goes only as that.
+        if let Some(f) = formula {
+            if !self.column_as_kept(table, name, f, added)? {
+                return Err(changed(&format!("the formula of {name:?} changed")));
+            }
+        }
         if added {
-            let changed = |why: &str| anyhow!(Conflict::values(format!("{what}: {why} since; nothing was changed")));
-            match formula {
-                Some(f) if self.formula_text(table, name)?.as_deref() != Some(f) => return Err(changed(&format!("the formula of {name:?} changed"))),
-                Some(_) => {}
-                None => {
-                    let filled: i64 = self.conn.query_row(&format!("SELECT count({}) FROM main.{}", ident(name), ident(table)), [], |r| r.get(0))?;
-                    if filled > 0 {
-                        return Err(changed(&format!("{filled} value{} of {name:?} were entered", if filled == 1 { "" } else { "s" })));
-                    }
+            if formula.is_none() {
+                let filled: i64 = self.conn.query_row(&format!("SELECT count({}) FROM main.{}", ident(name), ident(table)), [], |r| r.get(0))?;
+                if filled > 0 {
+                    return Err(changed(&format!("{filled} value{} of {name:?} were entered", if filled == 1 { "" } else { "s" })));
                 }
             }
             let view = sheettables::home_of(&self.conn, table)?.map(|h| h.view).unwrap_or_default();
@@ -1575,7 +1680,7 @@ impl Workbook {
         Ok(Some(rows))
     }
 
-    fn formula_text(&self, table: &str, column: &str) -> Result<Option<String>> {
+    pub(crate) fn formula_text(&self, table: &str, column: &str) -> Result<Option<String>> {
         Ok(self.conn.query_row("SELECT formula FROM _rf_columns WHERE table_name = ? AND name = ?", [table, column], |r| r.get(0)).optional()?)
     }
 

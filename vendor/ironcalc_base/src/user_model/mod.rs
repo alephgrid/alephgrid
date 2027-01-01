@@ -24,4 +24,4 @@ pub use ui::SelectedView;
 
 pub use clipboard::ClipboardData;
 pub use common::BorderArea;
-pub use steps::{LineChange, StepCell, StepDiffs, StepFootprint, StepLines};
+pub use steps::{LineChange, StepCell, StepDiffs, StepFootprint, StepFormula, StepLines, StepSheet};

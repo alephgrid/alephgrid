@@ -14,6 +14,7 @@ pub mod buckets;
 mod calccolumn;
 pub mod calculation;
 mod booklinks;
+mod comesback;
 pub mod comments;
 mod cellshift;
 mod cleanup;
