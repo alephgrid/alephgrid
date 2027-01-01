@@ -22,6 +22,9 @@
 #                                  and print who the certificate names. Publishes nothing
 #   tools/ci.sh tap-check [branch] install the public Homebrew formula on a Mac, and test and audit
 #                                  it. Publishes nothing
+#   tools/ci.sh windows-packages-check [branch]
+#                                  install the public Windows release with the branch's Scoop and
+#                                  winget files, use it and remove it. Publishes nothing
 #   tools/ci.sh status [number]    the workflows of a pipeline (default: the latest)
 #   tools/ci.sh release vX.Y.Z     build, test and package a release from tag vX.Y.Z (pushed);
 #                                  publishes only after approval in CircleCI (docs/RELEASING.md).
@@ -54,6 +57,25 @@ app_url() { # pipeline number
     gh/*) echo "https://app.circleci.com/pipelines/github/${SLUG#gh/}/$1" ;;
     *) echo "https://app.circleci.com/pipelines/$SLUG/$1" ;;
   esac
+}
+
+# CircleCI reads the configuration only after it has answered. If it refuses it, no job ever starts, and
+# nothing else says so.
+refused() { # a pipeline as JSON; prints the reason
+  [ "$(jq -r .state <<<"$1")" = errored ] || return 1
+  echo "CircleCI refused the configuration, so nothing runs:"
+  jq -r '.errors[].message' <<<"$1" | head -n 6
+}
+
+started() { # pipeline number; waits until CircleCI has read the configuration
+  local pipeline
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 2
+    pipeline=$(call GET "/project/$SLUG/pipeline/$1") || continue
+    if refused "$pipeline" >&2; then exit 1; fi
+    [ "$(jq -r .state <<<"$pipeline")" != created ] || return 0
+  done
+  echo "CircleCI has not read the configuration yet. Look again with: tools/ci.sh status $1" >&2
 }
 
 # ---- scope: what the PR tier runs for a change (docs/CI.md, "Scope"; tools/test-ci-scope.sh).
@@ -121,7 +143,7 @@ case "${1:-}" in
     echo "This commit needs the scope ${found%% *} (${found#* }); this run has $given"
     [ "$(rank "${found%% *}")" -le "$(rank "$given")" ] || { echo "too little would run: use tools/ci.sh check --all" >&2; exit 1; }
     ;;
-  check|pr|nightly|full|windows|windows-release|sign-check|tap-check)
+  check|pr|nightly|full|windows|windows-release|sign-check|tap-check|windows-packages-check)
     need
     command=$1; shift
     everything="" branch=""
@@ -145,6 +167,7 @@ case "${1:-}" in
       windows-release) params='{"run_windows_release":true}' ;;
       sign-check) params='{"run_sign_check":true}' ;;
       tap-check) params='{"run_tap_check":true}' ;;
+      windows-packages-check) params='{"run_windows_packages_check":true}' ;;
       *) params='{"run_nightly":true}' ;;
     esac
     if [ -n "${CIRCLECI_DEFINITION_ID:-}" ]; then
@@ -158,6 +181,7 @@ case "${1:-}" in
     number=$(jq -r '.number' <<<"$reply")
     echo "Started $command on $branch: pipeline $number"
     app_url "$number"
+    started "$number"
     ;;
   release)
     need
@@ -185,21 +209,22 @@ case "${1:-}" in
     number=$(jq -r '.number' <<<"$reply")
     echo "Started release $tag: pipeline $number. Approve \"approve-publish\" there once the draft release looks right."
     app_url "$number"
+    started "$number"
     ;;
   status)
     need
     if [ -n "${2:-}" ]; then
-      id=$(call GET "/project/$SLUG/pipeline/$2" | jq -r '.id'); number=$2
+      pipeline=$(call GET "/project/$SLUG/pipeline/$2")
     else
-      latest=$(call GET "/project/$SLUG/pipeline" | jq '.items[0]')
-      id=$(jq -r '.id' <<<"$latest"); number=$(jq -r '.number' <<<"$latest")
+      pipeline=$(call GET "/project/$SLUG/pipeline" | jq '.items[0]')
     fi
+    id=$(jq -r '.id' <<<"$pipeline"); number=$(jq -r '.number' <<<"$pipeline")
     echo "Pipeline $number"
-    call GET "/pipeline/$id/workflow" | jq -r '.items[] | "  \(.name): \(.status)"'
+    refused "$pipeline" || call GET "/pipeline/$id/workflow" | jq -r '.items[] | "  \(.name): \(.status)"'
     app_url "$number"
     ;;
   *)
-    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
