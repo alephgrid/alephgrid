@@ -433,6 +433,12 @@ impl Shared {
         c.views.remove(&id)
     }
 
+    /// Close a view without a connection. The next read on any connection drops its rows, or
+    /// [`crate::Reader::drop_unused`]. Waits for no statement and no change.
+    pub fn close_view(&self, id: u64) {
+        self.remove_view(id);
+    }
+
     pub(crate) fn views(&self) -> Vec<Arc<ViewEntry>> {
         self.catalog().views.values().cloned().collect()
     }

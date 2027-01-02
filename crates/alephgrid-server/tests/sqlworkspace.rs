@@ -10,6 +10,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::*;
+use alephgrid_server::state::ReadFor;
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -327,11 +328,11 @@ async fn every_open_workbook_is_locked_down_but_application_files_still_work() {
     let (status, _) = server.upload(&wb, "data.csv", b"a,b\n1,x\n2,y\n".to_vec()).await;
     assert_eq!(status, 200, "imports go through the workbook's own upload directory");
     let h = server.state.controller.handle(&wb).unwrap();
-    let settings = h.with_reader(|r| Ok((r.setting("enable_external_access")?, r.setting("allowed_directories")?, r.setting("autoload_known_extensions")?))).unwrap();
+    let settings = h.read_blocking(ReadFor::server(), |r| Ok((r.setting("enable_external_access")?, r.setting("allowed_directories")?, r.setting("autoload_known_extensions")?))).unwrap();
     assert_eq!(settings.0, "false");
     assert_eq!(settings.2, "false");
     // Or an export that fails or is cancelled can hang for good (`storage::Lockdown`).
-    assert_eq!(h.with_reader(|r| r.setting("async_threads")).unwrap(), "0");
+    assert_eq!(h.read_blocking(ReadFor::server(), |r| r.setting("async_threads")).unwrap(), "0");
     let allowed = settings.1;
     assert!(allowed.contains(&format!(".uploads/{wb}/")) && allowed.contains(&format!(".exports/{wb}/")), "{allowed}");
     assert!(!allowed.contains(".backups") && !allowed.contains(".trash"), "{allowed}");
@@ -339,13 +340,13 @@ async fn every_open_workbook_is_locked_down_but_application_files_still_work() {
     let other = server.create_workbook("other").await;
     let mut ws = server.ws(&other).await;
     ws.ok("tables", json!({})).await;
-    let other_allowed = server.state.controller.handle(&other).unwrap().with_reader(|r| r.setting("allowed_directories")).unwrap();
+    let other_allowed = server.state.controller.handle(&other).unwrap().read_blocking(ReadFor::server(), |r| r.setting("allowed_directories")).unwrap();
     assert!(!other_allowed.contains(&wb), "{other_allowed}");
     ws.close().await;
     // Even reached past the SQL policy, the database refuses files and settings.
     let outside = dir.path().join("outside.csv");
     std::fs::write(&outside, "x\n1\n").unwrap();
-    let r = h.with_reader(|r| r.backup_to(&dir.path().join("stolen.duckdb")));
+    let r = h.read_blocking(ReadFor::server(), |r| r.backup_to(&dir.path().join("stolen.duckdb")));
     assert!(r.is_err(), "the database cannot write outside its directories");
     assert!(!dir.path().join("stolen.duckdb").exists());
     drop(h);

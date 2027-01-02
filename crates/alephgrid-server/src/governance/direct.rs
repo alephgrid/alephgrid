@@ -40,7 +40,7 @@ use crate::auth::store::AgentConnection;
 use crate::auth::{AuthMode, Cap, Principal, Space};
 use crate::ops::{authorize_risk, Mode, Risk};
 use crate::sched::Class;
-use crate::state::{Shared, Work};
+use crate::state::{ReadFor, Shared, Work};
 use crate::ws::Event;
 
 /// Filled cells an agent may overwrite without a person, in [`WINDOW_MS`]. A workbook's owner
@@ -469,7 +469,7 @@ fn refuse_stopped(wb: &Workbook, connection: &str) -> Result<()> {
 /// Refuse a proposal of an agent a person stopped (blocking).
 pub fn check_not_stopped(state: &Shared, conn: &AgentConnection, workbook: &str) -> Result<()> {
     let id = format!("stopped:{}", conn.id);
-    if state.get(workbook)?.with_reader(|r| r.agent_notes(&id))?.iter().any(|(rest, _)| rest.is_empty()) {
+    if state.get(workbook)?.read_blocking(ReadFor::agent(state), |r| r.agent_notes(&id))?.iter().any(|(rest, _)| rest.is_empty()) {
         bail!(crate::auth::conflict("a person stopped this agent in this workbook; it can read, and it can change things again when they resume it"));
     }
     Ok(())
@@ -639,7 +639,7 @@ pub async fn submit(state: &Shared, conn: &AgentConnection, principal: &Principa
         tokio::task::spawn_blocking(move || -> Result<(Space, Space0, String)> {
             let space = may_write(&s, &n)?;
             s.check_storage(&space.id, 0)?;
-            s.get(&w)?.with_reader(|r| r.check_proposal(n.max_label, &o))?;
+            s.get(&w)?.read_blocking(ReadFor::agent(&s), |r| r.check_proposal(n.max_label, &o))?;
             let run = super::runs::touch(&s.auth.store, &n.id, l.as_deref());
             let set = Space0 {
                 rules: policy::rules(&s.auth.store, &n.space_id)?.rules,
@@ -851,12 +851,7 @@ fn follow_up(state: &Shared, handle: &std::sync::Arc<crate::state::WorkbookHandl
     }
     handle.recalculate_later(a.queued, a.revision, state.config.job_timeout);
     handle.compute_functions_later();
-    let h = handle.clone();
-    tokio::task::spawn_blocking(move || {
-        if let Err(e) = if a.structural { h.refresh_summary() } else { h.touch(false) } {
-            tracing::warn!("updating workbook metadata: {e:#}");
-        }
-    });
+    handle.note_change_later(a.structural);
 }
 
 /// Take back a step the same connection made.

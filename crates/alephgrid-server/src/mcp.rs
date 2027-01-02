@@ -30,7 +30,7 @@ use crate::auth::{bad_request as bad, Cap, Principal};
 use crate::governance::runs;
 use crate::http::{blocking, ApiResult};
 use crate::runtime::hex;
-use crate::state::Shared;
+use crate::state::{ReadFor, Shared};
 
 /// Prefix of agent connection secrets (distinct from service tokens, so an agent
 /// credential is refused everywhere except `/mcp`).
@@ -136,6 +136,11 @@ fn needs_time_zones(message: &str) -> bool {
     message.contains("extension 'icu") || message.contains("(TIMESTAMP WITH TIME ZONE -> ")
 }
 
+/// What to do about `e`: `hint`, unless the workbook or the server had no time for the request.
+fn hint_for(e: &anyhow::Error, hint: &'static str) -> &'static str {
+    if e.chain().any(|c| c.is::<crate::sched::JobError>()) { "try again shortly" } else { hint }
+}
+
 impl From<anyhow::Error> for ToolError {
     fn from(e: anyhow::Error) -> Self {
         let text = format!("{e:#}");
@@ -144,6 +149,8 @@ impl From<anyhow::Error> for ToolError {
         }
         let hint = match crate::ws::error_code(&e) {
             Some("not_found") => "check the workbook, table or sheet name with list_workbooks or describe_workbook",
+            Some("overloaded") => "try again shortly",
+            Some("deadline_exceeded") => "try again shortly, or ask for less at once",
             Some("forbidden") => "this connection is limited to the workbooks it was given and to what its person may do there",
             _ => "check the arguments against the tool's input schema; for SQL, see the table and column names from describe_workbook",
         };
@@ -605,6 +612,8 @@ fn scheduled<T: Send + 'static>(
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
     f: impl FnOnce(&alephgrid_core::Reader) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    // This thread stands still until the read is done.
+    let _standing = crate::sched::Standing::begin(crate::sched::Who::Agent)?;
     let _slot = state.job_slot(&agent.conn.space_id)?;
     let job = crate::http::http_job(crate::sched::Class::Bulk, state);
     let handle = lease.handle();
@@ -635,7 +644,7 @@ fn read_error(state: &Shared, agent: &Agent, workbook: Option<&str>, own: &Value
     }
     let Some(id) = workbook.filter(|w| agent.workbook(state, w).is_ok()) else { return };
     let names = state.get(id).and_then(|lease| {
-        lease.with_reader(|r| {
+        lease.read_blocking(ReadFor::agent(state), |r| {
             let mut names: Vec<String> = r.sheets().list().into_iter().map(|s| s.name).collect();
             for t in r.list_tables()? {
                 names.extend(r.columns(&t.name)?.into_iter().map(|c| c.name));
@@ -1240,7 +1249,7 @@ fn load(state: &Shared, agent: &Agent, handle: &str) -> Result<(Receipt, Value)>
     agent.workbook(state, &receipt.workbook)?;
     // A result read before the workbook's labels masked more is not served again.
     let label = agent.label();
-    let now = state.get(&receipt.workbook)?.with_reader(|r| r.masking_for(label))?;
+    let now = state.get(&receipt.workbook)?.read_blocking(ReadFor::agent(state), |r| r.masking_for(label))?;
     if masking_digest(&now) != receipt.masking {
         bail!(crate::auth::forbidden("read this result: the workbook's column labels changed since it was made; run the request again"));
     }
@@ -1453,7 +1462,7 @@ fn tools() -> Vec<Value> {
     let tolerance = json!({ "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "For a one-row numeric result: the change this run proposes stays valid while each number moves by at most this fraction (0.02 is 2%). Without it, any change to the rows read counts." });
     let because = json!({ "type": "array", "maxItems": 50, "description": "The rows this change relies on, as {table, ids}: row ids (_rf_id) your run read. Checked against the run's read proof; citing a row the run never read refuses the proposal.", "items": { "type": "object", "properties": { "table": { "type": "string" }, "ids": { "type": "array", "items": { "type": "integer" } } }, "required": ["table", "ids"] } });
     vec![
-        tool("list_workbooks", "List workbooks", "The workbooks this connection may read, with their tables and sheets.", obj(json!({}), &[])),
+        tool("list_workbooks", "List workbooks", "The workbooks this connection may read, with their tables and sheets. A workbook that is too busy to answer has not_listed instead, which says why; its tables are missing from the answer, not from the workbook.", obj(json!({}), &[])),
         tool("search_catalog", "Search the catalog", "Find tables, columns, sheets, saved queries and analyses by words, across the readable workbooks.", obj(json!({ "query": { "type": "string" }, "limit": { "type": "integer", "minimum": 1, "maximum": 50 } }), &["query"])),
         tool("describe_workbook", "Describe a workbook", "Schema cards: every table with its columns, types, row count and a few sample values; sheets with their used range, the Tables on them (address, column letters and names, sort and filters) and their charts; saved queries and analyses.", obj(json!({ "workbook": wb }), &["workbook"])),
         tool("preview_table", "Read table rows", "Rows of a table (optionally some columns, filtered and sorted), at most 500 from an offset; the first 100 are shown and the rest are behind the handle. exact is false when rows were left out, when the sort or a filter goes by formula results that are out of date, or when a formula column reads a sheet cell that still waits for a new result; details.outdated then says why and whether reading again helps.",
@@ -1722,7 +1731,7 @@ async fn changesets_for_agent(state: &Shared, agent: &Agent, workbook: &str, too
         let mut v = v;
         let label = a.label();
         // The masked columns, and whether anything is masked: a column or a sheet range.
-        let masking = s.get(&w).and_then(|l| l.with_reader(|r| {
+        let masking = s.get(&w).and_then(|l| l.read_blocking(ReadFor::agent(&s), |r| {
             let m = r.masking_for(label)?;
             let hide = !m.is_empty() || r.sheet_ranges_masked(label)?;
             Ok((m, hide))
@@ -1824,9 +1833,25 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
         "list_workbooks" => on(Box::new(|s, a| {
             let list = readable(s, a)?;
             let mut out = Vec::new();
+            // One time limit for the whole list. After it, a workbook that is not busy still answers.
+            let until = std::time::Instant::now() + s.config.request_timeout;
             for m in list {
                 let lease = s.get(&m.id)?;
-                let (tables, sheets) = lease.with_reader(|r| Ok((r.list_tables()?, r.sheets().list())))?;
+                let left = until.saturating_duration_since(std::time::Instant::now()).max(Duration::from_secs(1));
+                let (tables, sheets) = match lease.read_blocking(ReadFor::agent(s).within(left), |r| Ok((r.list_tables()?, r.sheets().list()))) {
+                    Ok(v) => v,
+                    // One busy workbook does not hide the others.
+                    Err(e) if e.chain().any(|c| c.is::<crate::sched::JobError>()) => {
+                        out.push(json!({ "id": m.id, "name": m.name, "updated_ms": m.updated_at,
+                            "not_listed": format!("its tables and sheets could not be read now ({e:#}); try again shortly") }));
+                        // Only the name is the workbook's; the reason is our own sentence.
+                        if runs::has_sentence(&json!(m.name)) {
+                            read_text(s, a, &m.id);
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 out.push(json!({ "id": m.id, "name": m.name, "updated_ms": m.updated_at,
                     "tables": tables.iter().map(|t| json!({ "name": t.name, "rows": t.row_count, "columns": t.column_count })).collect::<Vec<_>>(),
                     "sheets": sheets.iter().map(|x| x.name.clone()).collect::<Vec<_>>() }));
@@ -1895,7 +1920,7 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
                 }
                 a.workbook(s, &wb)?;
                 let label = a.label();
-                let plan = s.get(&wb)?.with_reader(|r| r.explain_query_as(label, &sql))?;
+                let plan = s.get(&wb)?.read_blocking(ReadFor::agent(s), |r| r.explain_query_as(label, &sql))?;
                 // It spells out the formulas of calculated columns, with the words in them.
                 if runs::plan_has_text(&plan, &sql) {
                     read_text(s, a, &wb);
@@ -1909,7 +1934,7 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
             let found = on(Box::new(move |s, a| {
                 a.workbook(s, &wb)?;
                 let lease = s.get(&wb)?;
-                let saved = lease.with_reader(|r| r.saved_queries())?.into_iter().find(|x| x.id == q || x.name.eq_ignore_ascii_case(&q)).ok_or_else(|| tool_err(format!("saved query {q:?} not found"), "describe_workbook lists the saved queries"))?;
+                let saved = lease.read_blocking(ReadFor::agent(s), |r| r.saved_queries())?.into_iter().find(|x| x.id == q || x.name.eq_ignore_ascii_case(&q)).ok_or_else(|| tool_err(format!("saved query {q:?} not found"), "describe_workbook lists the saved queries"))?;
                 Ok(json!({ "workbook": wb, "sql": saved.sql, "params": saved.params }))
             }))
             .await?;
@@ -1946,7 +1971,7 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
             let handle = arg(args, "handle")?.to_string();
             on(Box::new(move |s, a| {
                 let (receipt, _) = load(s, a, &handle)?;
-                let now = s.get(&receipt.workbook)?.with_reader(|r| r.revision())?;
+                let now = s.get(&receipt.workbook)?.read_blocking(ReadFor::agent(s), |r| r.revision())?;
                 if now != receipt.revision {
                     let mut out = json!({ "verified": false, "reason": "stale", "detail": format!("the workbook moved from revision {} to {now}; run the request again for current data", receipt.revision) });
                     mark_inexact(&mut out, &receipt);
@@ -1983,7 +2008,7 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
                 // A proposal may not use a column masked for this connection (C1).
                 a.workbook(s, &wb)?;
                 let label = a.label();
-                s.get(&wb)?.with_reader(|r| r.check_query_refs(label, &sql)).map_err(|e| tool_err(format!("{e:#}"), "leave masked columns out of the query"))?;
+                s.get(&wb)?.read_blocking(ReadFor::agent(s), |r| r.check_query_refs(label, &sql)).map_err(|e| tool_err(format!("{e:#}"), hint_for(&e, "leave masked columns out of the query")))?;
                 // The query must run, read-only, now: the person approving sees a working query.
                 let req = Request::Query { workbook: wb.clone(), sql: sql.clone(), params: params.clone() };
                 let checked = compute(s, a, &req, None)?;
@@ -2021,10 +2046,10 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
             // samples would tell the agent what the column holds.
             {
                 let (s, w, o, label) = (state.clone(), wb.clone(), op.clone(), a.label());
-                tokio::task::spawn_blocking(move || s.get(&w)?.with_reader(|r| r.check_proposal(label, &o)))
+                tokio::task::spawn_blocking(move || s.get(&w)?.read_blocking(ReadFor::agent(&s), |r| r.check_proposal(label, &o)))
                     .await
                     .map_err(|e| tool_err(e.to_string(), "try again"))?
-                    .map_err(|e| tool_err(format!("{e:#}"), "leave masked columns out of the change; describe_workbook marks them"))?;
+                    .map_err(|e| tool_err(format!("{e:#}"), hint_for(&e, "leave masked columns out of the change; describe_workbook marks them")))?;
             }
             // A token issued with RFC 9396 authorization details proposes only what they cover.
             let details = match &a.token {
@@ -2127,7 +2152,7 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
             // Publishing copies every column out of the workbook, where the agent could read it.
             {
                 let (s, w, t, label) = (state.clone(), wb.clone(), arg(args, "table")?.to_string(), a.label());
-                let masked = tokio::task::spawn_blocking(move || s.get(&w)?.with_reader(|r| r.masking_for(label)).map(|m| m.has_table(&t)))
+                let masked = tokio::task::spawn_blocking(move || s.get(&w)?.read_blocking(ReadFor::agent(&s), |r| r.masking_for(label)).map(|m| m.has_table(&t)))
                     .await
                     .map_err(|e| tool_err(e.to_string(), "try again"))?
                     .map_err(|e| tool_err(format!("{e:#}"), "try again"))?;
@@ -2169,7 +2194,7 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
                 taint,
                 because: vec![],
             };
-            let v = crate::governance::changesets::propose(state, &a.conn, &wb, p).await.map_err(|e| tool_err(format!("{e:#}"), "fix the proposal and try again"))?;
+            let v = crate::governance::changesets::propose(state, &a.conn, &wb, p).await.map_err(|e| tool_err(format!("{e:#}"), hint_for(&e, "fix the proposal and try again")))?;
             Ok(changesets_for_agent(state, &a, &wb, "propose", v).await)
         }
         "list_controls" => {
@@ -2179,7 +2204,7 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
             // with columns masked for this connection (C1).
             let (masking, ranges_masked) = {
                 let (s, w, label) = (state.clone(), wb.clone(), a.label());
-                tokio::task::spawn_blocking(move || s.get(&w)?.with_reader(|r| Ok((r.masking_for(label)?, r.sheet_ranges_masked(label)?))))
+                tokio::task::spawn_blocking(move || s.get(&w)?.read_blocking(ReadFor::agent(&s), |r| Ok((r.masking_for(label)?, r.sheet_ranges_masked(label)?))))
                     .await
                     .map_err(|e| tool_err(e.to_string(), "try again"))?
                     .map_err(|e| tool_err(format!("{e:#}"), "try again"))?

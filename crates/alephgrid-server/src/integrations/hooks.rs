@@ -706,7 +706,7 @@ async fn propose(state: &Shared, hook: &GatewayHook, conn: &AgentConnection, cal
     // A proposal may not use a column masked for the connection (C1).
     {
         let (s, w, o, label) = (state.clone(), workbook.clone(), op.clone(), conn.max_label);
-        tokio::task::spawn_blocking(move || s.get(&w)?.with_reader(|r| r.check_proposal(label, &o))).await.map_err(|e| anyhow!("{e}"))??;
+        tokio::task::spawn_blocking(move || s.get(&w)?.read_blocking(crate::state::ReadFor::agent(&s), |r| r.check_proposal(label, &o))).await.map_err(|e| anyhow!("{e}"))??;
     }
     let who = [call.user.as_deref().map(|u| format!("for {}", one(u))), call.agent.as_deref().map(|a| format!("agent {}", one(a)))].into_iter().flatten().collect::<Vec<_>>().join(", ");
     let title = super::one_line(&format!("{} through {}: {what}", call.tool, hook.name), 200);

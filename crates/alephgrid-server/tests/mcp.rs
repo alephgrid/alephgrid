@@ -84,6 +84,42 @@ async fn setup(server: &TestServer) -> (String, String, Mcp) {
     (a, b, mcp)
 }
 
+/// Guards the list of an agent's workbooks when one of them has no reader to give: the others are
+/// listed as always, and the busy one says why its Tables are missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_busy_workbook_does_not_hide_the_others() {
+    use alephgrid_server::sched::{Class, Lane};
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_with(dir.path(), |c| c.request_timeout = std::time::Duration::from_secs(2)).await;
+    let (busy, idle) = (server.create_workbook("Busy").await, server.create_workbook("Idle").await);
+    for wb in [&busy, &idle] {
+        let mut ws = server.ws(wb).await;
+        ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT i FROM range(3) r(i)" })).await;
+        ws.close().await;
+    }
+    let (status, created) = server.send(reqwest::Method::POST, "/api/agents", Some(json!({ "name": "Lister", "workbooks": [busy, idle], "days": 7 }))).await;
+    assert_eq!(status, 200, "{created}");
+    let mut mcp = Mcp { url: server.url("/mcp"), token: created["secret"].as_str().unwrap().into(), http: server.http.clone(), next: 0 };
+    let h = server.state.controller.handle(&busy).unwrap();
+    eventually("nothing else runs", || h.is_quiet()).await;
+    let mut readers: Vec<_> = (0..2).map(|n| h.sched.submit((u64::MAX, n), Lane::Read, Class::Interactive).unwrap()).collect();
+    for reader in &mut readers {
+        reader.granted().await;
+    }
+    let find = |list: &Value, id: &str| list["workbooks"].as_array().unwrap().iter().find(|w| w["id"] == id).cloned().unwrap_or_else(|| panic!("{id} is missing: {list}"));
+    let list = mcp.tool("list_workbooks", json!({})).await;
+    let (b, i) = (find(&list, &busy), find(&list, &idle));
+    assert_eq!((&i["name"], &i["tables"][0]["rows"]), (&json!("Idle"), &json!(3)), "{list}");
+    assert!(i.get("not_listed").is_none(), "{list}");
+    assert_eq!(b["name"], "Busy");
+    assert!(b.get("tables").is_none() && b.get("sheets").is_none(), "an empty list would say that it has none: {list}");
+    assert!(b["not_listed"].as_str().is_some_and(|why| why.contains("try again shortly")), "{list}");
+    drop(readers);
+    let list = mcp.tool("list_workbooks", json!({})).await;
+    assert_eq!(find(&list, &busy)["tables"][0]["rows"], 3, "{list}");
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_read_only_their_workbooks_with_pinned_results() {
     let dir = tempfile::tempdir().unwrap();
