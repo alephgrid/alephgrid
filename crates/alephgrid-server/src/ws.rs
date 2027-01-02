@@ -2552,16 +2552,8 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
     let outbox = Arc::new(Outbox::new(state.config.outbox_pause_bytes, state.config.outbox_max_bytes));
     state.sessions.lock().unwrap().insert(session, SessionInfo { workbook: handle.id.clone(), actor: principal.actor(), outbox: outbox.clone() });
     state.metrics.inc("alephgrid_websocket_connections_total", &[]);
-    let revision = {
-        let h = handle.clone();
-        tokio::task::spawn_blocking(move || {
-            // Keep home-screen counts accurate, including for workbooks made by older versions.
-            let _ = h.refresh_summary();
-            h.with_reader(|r| r.revision()).unwrap_or(0)
-        })
-        .await
-        .unwrap_or(0)
-    };
+    // Keep home-screen counts accurate, including for workbooks made by older versions.
+    let revision = handle.open_at().await.unwrap_or(0);
     let (mut sink, mut stream) = socket.split();
     outbox.latest.fetch_max(revision, Ordering::SeqCst);
     let hello = json!({ "event": "hello", "session": session, "workbook": handle.meta.lock().unwrap().clone(), "revision": revision, "role": role });
@@ -2813,14 +2805,7 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
             let result = match envelope.op {
                 Op::CloseView { view_id } => {
                     views.lock().unwrap().remove(&view_id);
-                    let h = handle.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        h.with_reader(|r| {
-                            r.close_view(view_id);
-                            Ok(())
-                        })
-                    })
-                    .await;
+                    handle.close_views([view_id]);
                     Value::Null
                 }
                 Op::Cancel { request } => {
@@ -2829,11 +2814,8 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
                 }
                 Op::CancelRecalculation { table } => json!(handle.cancel_recalculation(&table)),
                 Op::Recalculate { table } => {
-                    let h = handle.clone();
-                    let t = table.clone();
-                    let ticket = tokio::task::spawn_blocking(move || h.with_reader(|r| Ok(r.shared().results_queued(&t)))).await;
-                    match ticket {
-                        Ok(Ok(k)) => {
+                    match handle.results_queued(&table) {
+                        Ok(k) => {
                             handle.recalculate_later(vec![(table, k)], 0, state.config.job_timeout);
                             json!(true)
                         }
@@ -3017,13 +2999,7 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
                         // New sheet cells or columns may call Python functions not computed yet.
                         handle.compute_functions_later();
                         if let Some(structural) = structural {
-                            let h = handle.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let result = if structural { h.refresh_summary() } else { h.touch(false) };
-                                if let Err(e) = result {
-                                    tracing::warn!("updating workbook metadata: {e:#}");
-                                }
-                            });
+                            handle.note_change_later(structural);
                         }
                         let mut r = json!({ "id": id, "ok": true, "result": c.result, "revision": c.revision });
                         if c.replayed {
@@ -3097,16 +3073,7 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
     handle.session_ended();
     let leftover: Vec<u64> = views.lock().unwrap().drain().collect();
     if !leftover.is_empty() && !handle.is_closing() {
-        let h = handle.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            h.with_reader(|r| {
-                for v in leftover {
-                    r.close_view(v);
-                }
-                Ok(())
-            })
-        })
-        .await;
+        handle.close_views(leftover);
     }
     // The home screen shows the workbook as it was left.
     if handle.sessions() == 0 && !handle.is_closing() {

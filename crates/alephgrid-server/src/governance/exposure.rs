@@ -670,10 +670,12 @@ pub mod routes {
     use serde::Deserialize;
     use serde_json::{json, Value};
 
+    use alephgrid_core::figures::FIGURE_TIME;
+
     use super::ExposureBudget;
     use crate::auth::{Cap, Principal};
     use crate::http::ApiResult;
-    use crate::state::Shared;
+    use crate::state::{ReadFor, Shared};
 
     /// Check budgets against their workbooks: each must be in `space`.
     fn check_in(state: &Shared, space: &str, budget: &ExposureBudget) -> anyhow::Result<()> {
@@ -682,7 +684,8 @@ pub mod routes {
             anyhow::bail!(crate::auth::not_found(format!("workbook {} not found", budget.workbook)));
         }
         let lease = state.get(&budget.workbook)?;
-        lease.with_reader(|r| match budget.valuation() {
+        // The expression is tried on no rows, for FIGURE_TIME at most.
+        lease.read_blocking(ReadFor::person(state).and(FIGURE_TIME), |r| match budget.valuation() {
             Some(v) => r.check_valuation(&v),
             None => {
                 if r.key_figures()?.iter().any(|f| f.id == budget.figure) {

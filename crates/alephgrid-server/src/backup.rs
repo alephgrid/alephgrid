@@ -214,7 +214,7 @@ pub fn backup_online(state: &Shared, dest: &Path) -> Result<BackupManifest> {
             let dir = dest.join(&id);
             std::fs::create_dir_all(&dir)?;
             let db = dir.join(DB_FILE);
-            let revision = state.snapshot_to(&handle, &id, &db)?;
+            let revision = state.snapshot_to(&handle, &id, &db, crate::state::ReadFor::server().bulk())?;
             let meta = handle.meta.lock().unwrap().clone();
             crate::state::write_meta(&dir, &meta)?;
             entries.push(entry(&meta, &db, revision, &mut files)?);

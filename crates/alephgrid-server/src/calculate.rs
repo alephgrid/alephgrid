@@ -12,7 +12,7 @@ use alephgrid_core::{Reader, Workbook};
 use tokio::sync::watch;
 
 use crate::sched::{Class, JobError};
-use crate::state::{Job, WorkbookHandle, Work};
+use crate::state::{Job, ReadFor, WorkbookHandle, Work};
 use crate::ws::Event;
 
 /// How long one round may read before its cells say that it took too long.
@@ -102,7 +102,7 @@ impl WorkbookHandle {
     async fn calculate_pivots(self: &Arc<Self>) -> anyhow::Result<()> {
         self.store(|wb| wb.calculate_pivots()).await?;
         // Someone may have the sheet open already: where its pivots are can have changed.
-        let revision = self.with_reader(|r| r.revision())?;
+        let revision = self.run(ReadFor::server().job(), None, None, Work::Read(Box::new(|r: &Reader| r.revision()))).await?;
         let _ = self.events.send(Event::SheetChanged { sheet: None, origin: 0, revision });
         Ok(())
     }
