@@ -166,7 +166,6 @@ impl JobError {
 
 struct Waiting {
     id: JobId,
-    key: Key,
     class: Class,
     since: Instant,
     grant: oneshot::Sender<usize>,
@@ -349,7 +348,7 @@ impl Scheduler {
             inner.unlimited += usize::from(!limited);
             *inner.per_session.entry(key.0).or_default() += 1;
             let ci = usize::from(class == Class::Bulk);
-            inner.lane(lane).queues[ci].entry(key.0).or_default().push_back(Waiting { id, key, class, since: Instant::now(), grant: tx, stands: None });
+            inner.lane(lane).queues[ci].entry(key.0).or_default().push_back(Waiting { id, class, since: Instant::now(), grant: tx, stands: None });
             self.pump(&mut inner, lane);
         }
         Ok(Ticket { sched: self.clone(), id, key, lane, grant: Some(rx), slot: None, done: false, queued_at: Instant::now() })
