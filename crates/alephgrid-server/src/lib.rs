@@ -7,6 +7,7 @@ pub mod calculate;
 pub mod client;
 pub mod cluster;
 pub mod controls_report;
+pub mod data_folder;
 pub mod diagnostics;
 pub mod governance;
 pub mod health;

@@ -375,6 +375,15 @@ Regression: `sheet_data/test.rs` (`bounds_follow_every_change`, `bounds_are_not_
 
 Check: run `cargo build -p alephgrid-server` twice; the second run compiles nothing.
 
+2 January 2027: the script now watches `HEAD` only. `refs` and `packed-refs` belong to the whole repository,
+not to one worktree, so a commit, a fetch or a tag in any worktree built the engine, the core and the server
+again in every other one. `HEAD` changes when another branch or commit is checked out. After a new commit on
+the same branch `INFO("release")` can name the commit before it until the next full build; a release is built
+from a fresh checkout of its tag and is exact.
+
+Check: build, make a commit on another branch of the same repository, build again; the second run compiles
+nothing.
+
 ## Sheet ids are not used twice (25 December 2026)
 
 - `sheet_ids.rs`, `model.rs`, `new_empty.rs`: the model remembers the highest id a sheet ever had, and a new
@@ -468,6 +477,34 @@ Regression: `formatter/test/test_time.rs`; alephgrid-core `tests::elapsedtimes` 
 
 Regression: alephgrid-core `tests::steps`, with steps as 0.6.0 stored them.
 
+## A printed formula means what was typed (#457, #451, #459; 1 January 2027)
+
+- `expressions/parser/stringify.rs`: one rule decides where brackets go (`binding`): the level of the grammar
+  at which an operand is read, and the side it stands on. Upstream had a list for each operator and lost
+  brackets that the formula needs: `(A1+B1)%`, `A1&(B1=C1)`, `A1+(B1&C1)`, `-(A1*B1)`, `1+(3+5)`, `@(A1:A3+1)`,
+  `(Other!A1):B2`. A sheet is stored as this text, so the formula changed when it was read again, and two
+  formulas with the same text shared one meaning.
+- Beside `^` the brackets that are not needed stay (`2^(-1)`, `(SUM(A1:B1))^2`), because the marks of undo steps
+  are a hash of this text. A text that was right before is the same now. One exception: `A1:B3 B2:C9^2` no longer
+  gets brackets around the common cells. With them it was read as another tree.
+- `expressions/parser/move_formula.rs`: the second printer is gone. A cut changes the references in the tree and
+  `stringify` prints it. `move_formula` gives `None` when no reference changes. The second printer lost the
+  brackets of `10-(A1-B1)` and `(A1+B1)^2`, wrote `{1,2}` as `{{1;2}}`, and `[y]` of a LAMBDA as `y`.
+- `cut_paste.rs`, `model.rs`: a cut reads the parsed formulas and no text, and writes only the formulas in which
+  a reference moves. Before, every formula of every sheet was printed, parsed and printed again, and written
+  when the two printers did not agree, also on the sheets of the host.
+- `cut_paste.rs`: that pass runs after the paste, and now leaves out the target area as well as the source.
+  Upstream moved a reference twice when the target covers a part of the source: F1:H1 with `=F1*100` in H1, cut
+  to G1, gave `=H1*100`. The formulas in the target are all pasted ones, and already moved.
+- Two upstream tests that pinned the old text are updated: `correct_parenthesis` (`1+(3+5)`) and
+  `test_move_formula_misc` (`P15*-N15*...`, as the other printer always wrote it).
+
+Not changed: a name in brackets before a union or a colon, `(rate) (A1,B1)` and `(tax):A1`, loses its brackets
+and then shows an error. In a locale with a decimal comma an array is printed with `/` between its rows and read
+with `\`.
+
+Regression: `test/user_model/test_formula_print.rs`; alephgrid-core `tests::formulaprint`.
+
 ## What undo needs to bring a sheet back as it was (#433, #435, #450; 1 January 2027)
 
 - `user_model/undo_redo.rs`: undoing `DeleteSheet` brings back the comments, conditional formats and hyperlinks
@@ -513,7 +550,7 @@ Regression: `test/user_model/test_waiting_names.rs`; alephgrid-core `tests::shee
 
 ## The engine's own suite (25 December 2026)
 
-Last rerun on 2 January 2027, with every patch above: 2788 pass, none fails, 8 ignored (as upstream).
+Last rerun on 2 January 2027, with every patch above: 2795 pass, none fails, 8 ignored (as upstream).
 Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
 `fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
 sheet without meaning to; that case has its own test now).

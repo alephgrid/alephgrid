@@ -17,6 +17,7 @@ tier) refuses unlisted skips, forgiving test commands, retries, and options that
 | **windows** | `run_windows = true` (`tools/ci.sh windows`) | the native Windows port alone, on a Windows VM: client type check and bundle, build, smoke test (`tools/windows_smoke.py`), every Rust suite (`tools/windows_tests.sh`), on three machines: two share the library tests, the third has the smoke test and the server's suites; the job stops at the first failing stage and after about an hour |
 | **windows-release** | `run_windows_release = true` (`tools/ci.sh windows-release`) | the Windows part of a release, on a branch: release build with the C++ runtime linked in, smoke tests, zip, SBOM, artifact check, then the npm package, the wheel and `tools/install.ps1` installed from the built files on another machine (`tools/release/windows_install.sh`); the job `release-windows` keeps the zip as an artifact. Beside it, the Windows tests in the form of a release: `windows-build` builds the program without a cache, `windows-compile` the tests, then `windows` runs them. Publishes nothing |
 | **sign-check** | `run_sign_check = true` (`tools/ci.sh sign-check`) | signs a throwaway file, and an image in a registry inside the job, with the scripts of a release; verifies both, checks that a changed file is refused and that a tag is not set after a digest changed, and prints who the certificate names ([RELEASING.md](RELEASING.md#signatures)). Publishes nothing, but Sigstore's public log keeps its entries |
+| **windows-packages-check** | `run_windows_packages_check = true` (`tools/ci.sh windows-packages-check`) | on a Windows machine, with the Scoop and winget files of the branch: compares them with the official schemas and the released zip, then installs the public release, starts it, reads its page, removes it and shows what is left. Two jobs, `scoop-check` and `winget-check` ([RELEASING.md](RELEASING.md#winget-and-scoop)). Publishes nothing |
 | **tap-check** | `run_tap_check = true` (`tools/ci.sh tap-check`) | installs the public Homebrew formula on a Mac, runs its test, checks the version, and shows what `brew audit --strict` finds ([RELEASING.md](RELEASING.md#homebrew)). Publishes nothing |
 
 The nightly long runs are three jobs side by side, each well inside the job time limit:
@@ -234,6 +235,7 @@ tools/ci.sh scope              # show the scope of the current branch and why; s
 tools/ci.sh nightly my-branch  # the nightly tier, on a named branch
 tools/ci.sh sign-check         # sign and verify a throwaway file and image
 tools/ci.sh tap-check          # install the Homebrew formula on a Mac
+tools/ci.sh windows-packages-check   # install the Scoop and winget packages on Windows
 tools/ci.sh status             # workflows of the latest pipeline, with a link
 tools/ci.sh status 42          # of pipeline 42
 ```
@@ -300,6 +302,7 @@ tier:
 | nightly | yes (7 Nov) | not yet: no schedule set up and not started by hand since these jobs were added |
 | windows-release | yes (25 Dec) | yes, on 25 December 2026 (pipeline 172, without a cache), and on 30 December 2026 with the scoped npm name. The Windows tests in the form of a release ran twice that day. The first run passed (pipeline 437). In the second, one job that built the program and the tests ran out of time (pipeline 441), so it is now two jobs. They passed without a cache on 31 December 2026 (pipeline 452): `windows-build` 32.8 minutes, `windows-compile` 18.6, the tests on three machines 31.5, and the three machines compiled nothing again |
 | sign-check | yes (31 Dec) | yes, on the branch that added it: the file and the image were signed and verified, and the documents name the same signer. A release has not signed anything yet |
+| windows-packages-check | yes (1 Jan 2027) | yes, on 1 January 2027, on the branch that added it (pipelines 579, 586 and 602), with 0.7.0: both jobs passed. Scoop and winget installed, started and removed the program, winget without administrator rights and with them. 586 and 602 showed that both delete workbooks that 0.7.0 keeps inside the program's own folder. From 0.7.1 on, the program keeps them in the home folder, and the jobs fail if one is lost. That part runs for the first time with files for 0.7.1 |
 | tap-check | yes (31 Dec) | yes, on the same branch, with the formula of 0.6.0: installed, tested, no audit findings |
 | release | yes (test jobs and artifact check added 7 Nov) | yes: `v0.7.0-rc.1` (pipeline 538) and `v0.7.0` (pipeline 554), both before the signing jobs were added |
 

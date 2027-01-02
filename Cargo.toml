@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/alephgrid-auth", "crates/alephgrid-core", "crates/alephgrid-server"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.7.1-rc.1"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.89"

@@ -155,10 +155,12 @@ impl<'a> Model<'a> {
     /// cells inside `area`, excluding cells that are themselves inside `area`.
     /// Used during cut-paste to propagate the move to external observers.
     ///
+    /// Alephgrid patch: it is called after the paste, and leaves out the target area too.
+    ///
     /// Returns `(sheet_index, row, column, new_formula_string)` for each cell
     /// whose formula changed.
     pub(crate) fn get_external_formula_updates_for_cut(
-        &mut self,
+        &self,
         area: &Area,
         target_sheet: u32,
         target_row: i32,
@@ -175,72 +177,56 @@ impl<'a> Model<'a> {
         } else {
             Some(self.workbook.worksheet(target_sheet)?.get_name())
         };
+        // Alephgrid patch: the paste cleared the target, so each formula there is a pasted one, and
+        // `move_cell_value_to_area` has moved its references. Where the target covers a part of the
+        // source, a reference that was moved can lie in the source again. It must not move twice.
+        let pasted = Area {
+            sheet: target_sheet,
+            row: target_row,
+            column: target_column,
+            width: area.width,
+            height: area.height,
+        };
 
-        let num_sheets = self.workbook.worksheets.len();
-
-        // Phase 1 – collect formula cells outside the cut area (immutable reads only)
-        let mut candidates: Vec<(u32, i32, i32, String)> = Vec::new();
-        for ws_idx in 0..num_sheets {
-            let ws_idx_u32 = ws_idx as u32;
-            // collect (row, col) pairs first to avoid holding the ws borrow
-            let formula_positions: Vec<(i32, i32)> = {
-                let ws = &self.workbook.worksheets[ws_idx];
-                ws.sheet_data
-                    .cells()
-                    .filter_map(|(row, col, cell)| {
-                        cell.get_formula()?;
-                        // skip cells inside the area being moved
-                        if ws_idx_u32 == area.sheet
-                            && row >= area.row
-                            && row < area.row + area.height
-                            && col >= area.column
-                            && col < area.column + area.width
-                        {
-                            return None;
-                        }
-                        Some((row, col))
-                    })
-                    .collect()
-            };
-            // now collect the user-facing formula strings
-            for (row, col) in formula_positions {
-                let formula_str = self.get_localized_cell_content(ws_idx_u32, row, col)?;
-                candidates.push((ws_idx_u32, row, col, formula_str));
-            }
-        }
-
-        // Phase 2 – rewrite references that land inside the moved area
+        // Alephgrid patch: the references are looked up in the parsed formulas, and only a formula
+        // in which one moves is printed. The sheets of the host are read like all others.
         let mut updates: Vec<(u32, i32, i32, String)> = Vec::new();
-        for (ws_idx_u32, row, col, formula_str) in candidates {
-            let sheet_name = self.workbook.worksheets[ws_idx_u32 as usize].get_name();
-            let formula_body = match self.formula_without_prefix(&formula_str) {
-                Some(s) => s.to_owned(),
-                None => continue,
-            };
-            let cell_ref = CellReferenceRC {
-                sheet: sheet_name.clone(),
-                row,
-                column: col,
-            };
-            let node = self.parser.parse(&formula_body, &cell_ref);
-            let new_body = move_formula(
-                &node,
-                &MoveContext {
-                    source_sheet_name: &sheet_name,
-                    row,
-                    column: col,
-                    area,
-                    target_sheet_name: &sheet_name,
-                    row_delta,
-                    column_delta,
-                    moved_to: moved_to.as_deref(),
-                },
-                self.locale,
-                self.language,
-            );
-            let new_formula = format!("={new_body}");
-            if new_formula != formula_str {
-                updates.push((ws_idx_u32, row, col, new_formula));
+        for (index, worksheet) in self.workbook.worksheets.iter().enumerate() {
+            let sheet = index as u32;
+            let sheet_name = worksheet.get_name();
+            for (row, column, cell) in worksheet.sheet_data.cells() {
+                let Some(formula_index) = cell.get_formula() else {
+                    continue;
+                };
+                // skip cells inside the area being moved, and those that were pasted
+                if ref_is_in_area(sheet, row, column, area)
+                    || ref_is_in_area(sheet, row, column, &pasted)
+                {
+                    continue;
+                }
+                let (node, _static_result) = self
+                    .parsed_formulas
+                    .get(index)
+                    .and_then(|formulas| formulas.get(formula_index as usize))
+                    .ok_or("missing formula")?;
+                let new_body = move_formula(
+                    node,
+                    &MoveContext {
+                        source_sheet_name: &sheet_name,
+                        row,
+                        column,
+                        area,
+                        target_sheet_name: &sheet_name,
+                        row_delta,
+                        column_delta,
+                        moved_to: moved_to.as_deref(),
+                    },
+                    self.locale,
+                    self.language,
+                );
+                if let Some(new_body) = new_body {
+                    updates.push((sheet, row, column, format!("={new_body}")));
+                }
             }
         }
 
@@ -435,10 +421,10 @@ impl<'a> Model<'a> {
                 get_default_locale(),
                 get_default_language(),
             );
-            if has_eq {
-                format!("={new_body}")
-            } else {
-                new_body
+            match new_body {
+                Some(new_body) if has_eq => format!("={new_body}"),
+                Some(new_body) => new_body,
+                None => formula.to_string(),
             }
         };
 
