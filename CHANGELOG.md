@@ -6,8 +6,18 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Changed
+
+- **The import of a Parquet or Arrow file can use every thread.** The rows take their ids from the file's own row
+  numbers, and the Table is the same as before. This also holds for the first read of a linked Table. One thread does
+  the work, as before, when the file has one row group, when the row groups are large for the memory limit, or when a
+  column of the file is named `file_row_number`. The step that reads an Arrow file first still uses one thread.
+
 ### Fixed
 
+- **A file or query with a column named `_rf_id` keeps its row order.** The Table was ordered by the values of that
+  column, or the import was refused when they were text. A Table that was made this way before keeps its order;
+  import the file again to get the right one.
 - **What-if tools no longer show numbers that did not follow the value they stand for** (#443). Goal seek, data
   tables, scenario reports and the solver try values on a copy of the sheets. There, what a formula takes from a
   Table kept its present value. So a result that depends on the tried cell through a Table was wrong, with no mark.

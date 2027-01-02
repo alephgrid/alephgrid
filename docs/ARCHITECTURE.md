@@ -174,6 +174,15 @@ suggested type), so the UI can offer the fix and retry the same upload. `.xlsx` 
 preview the sheets they would add and what will not come across (charts, pivots, macros,
 links, comments, unsupported functions).
 
+Rows get the ids 0, 1, 2 and so on in the order of the file, and order keys from them. For
+Parquet and Arrow files the reader gives the number of each row, so every thread can read and
+write. A window numbers the rows of CSV and JSON files, and puts the import on one thread. A
+Parquet or Arrow file takes the window too in three cases: it has a column named
+`file_row_number`, its path stands for several files, or its largest row groups, one for each
+thread, could take more than a quarter of the memory limit. After the import the engine
+checks that the numbers run from 0 without holes. If they do not, it makes the table again with
+the window.
+
 ## Views
 
 A view is `(table, sort keys, filters)`.
