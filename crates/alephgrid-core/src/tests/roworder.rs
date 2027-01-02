@@ -281,6 +281,12 @@ fn answers_as_sorted(conn: &Connection, index: &PosIndex, most: u64) -> anyhow::
             anyhow::ensure!(place == below(k) as u64, "{} rows stand before key {k}, the index says {place}", below(k));
         }
     }
+    // Many keys at once: in no order, some twice, between rows, and beyond the first and the last one.
+    let many: Vec<i64> = places.iter().rev().flat_map(|&p| [keys[p].saturating_add(1), keys[p], keys[p].saturating_sub(1)]).chain([i64::MAX, 0, i64::MIN, 0]).collect();
+    let at: Vec<u64> = many.iter().map(|k| below(*k) as u64).collect();
+    let got = index.positions(conn, "t", &many)?;
+    anyhow::ensure!(got == at, "the keys {many:?} stand at {at:?}, the index says {got:?}");
+    anyhow::ensure!(index.positions(conn, "t", &[])?.is_empty(), "no key has no place");
     anyhow::ensure!(index.ord_at(conn, "t", rows).is_err(), "there is no row past the end");
 
     let count = |condition: &str| -> anyhow::Result<usize> {
