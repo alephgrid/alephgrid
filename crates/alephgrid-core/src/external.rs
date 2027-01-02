@@ -375,6 +375,14 @@ impl ResultCache {
         std::mem::take(&mut *p).into_iter().map(|((function, version, key), args)| PendingCall { function, version, key, args }).collect()
     }
 
+    /// Give calls of [`Self::take_pending`] back that could not be computed now.
+    pub fn put_back(&self, calls: Vec<PendingCall>) {
+        let mut p = self.pending.lock().unwrap();
+        for c in calls {
+            p.entry((c.function, c.version, c.key)).or_insert(c.args);
+        }
+    }
+
     /// Whether sheet cells can call a SQL function here (they need no runtime).
     pub fn has_sql_functions(&self) -> bool {
         self.active.read().unwrap().values().any(|f| f.engine == Engine::Sql)

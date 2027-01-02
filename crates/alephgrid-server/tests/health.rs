@@ -299,7 +299,7 @@ async fn metrics_follow_workbook_lifecycle_events_with_bounded_labels() {
         // Allocations, scheduled backups and receipt self-verification (`pending` until the
         // first run ends).
         ("state", &["requested", "starting", "running", "ready", "draining", "held", "released", "off", "pending", "ok", "failed", "stale"]),
-        ("class", &["interactive", "bulk"]),
+        ("class", &["interactive", "bulk", "long"]),
         ("lane", &["read", "write"]),
         ("outcome", &["ok", "failed", "cancelled", "deadline_exceeded", "rejected", "refused"]),
         ("result", &["ok", "failed", "hit", "miss"]),

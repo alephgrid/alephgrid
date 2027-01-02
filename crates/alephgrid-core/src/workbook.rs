@@ -332,6 +332,11 @@ impl Workbook {
         &self.shared
     }
 
+    /// The same, for use without a connection, while those are busy.
+    pub fn shared_state(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
     /// Tables whose stored formula results the committed data has made stale (F.09); the
     /// server recalculates them in the background.
     pub fn stale_results(&self) -> Result<Vec<String>> {
@@ -2611,6 +2616,11 @@ impl Reader {
 
     pub fn close_view(&self, id: u64) {
         self.shared.remove_view(id);
+        self.drop_unused();
+    }
+
+    /// Drop the rows kept for views that are gone (see [`Shared::close_view`]).
+    pub fn drop_unused(&self) {
         self.shared.sweep(&self.conn);
     }
 

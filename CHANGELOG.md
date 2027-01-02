@@ -12,6 +12,16 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Fixed
 
+- **Stopping one read could stop another person's read.** When somebody cancelled a query, closed the page or
+  ran out of time, another read of the same workbook could stop with it. Key figures then came back without a
+  value, evidence for a change was shown as not checked, or an agent's tool call failed for no reason. Now
+  only the read that was meant stops. The same could happen to a change that the server made itself, such as
+  storing results of functions, and is fixed too. All reads now wait in one line. So opening, sorting or
+  filtering a Table, a query, an export, totals and find no longer start while the workbook is being copied,
+  its key figures or the evidence of a change are worked out, or missing function results are searched for.
+  They wait until that has ended. Opening the workbook does not wait for it. An agent that lists its workbooks
+  still gets the others when one is too busy to answer. When 192 requests of people, or 192 reads of agents,
+  wait in the whole server, the next one is told to try again shortly.
 - **What-if tools no longer show numbers that did not follow the value they stand for** (#443). Goal seek, data
   tables, scenario reports and the solver try values on a copy of the sheets. There, what a formula takes from a
   Table kept its present value. So a result that depends on the tried cell through a Table was wrong, with no mark.
