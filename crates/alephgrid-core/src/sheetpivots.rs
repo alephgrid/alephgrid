@@ -14,7 +14,7 @@
 //!   a refresh needs more room, the pivot keeps its last result and says what is in the way.
 //! * Nobody else writes its cells ([`Workbook::check_pivot_cells`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -33,6 +33,7 @@ use crate::recalc::READ_WITHIN_CHANGE;
 use crate::reports::{aggregate_of, Measure};
 use crate::sheetfollow::{area_after, line_after, SheetThing};
 use crate::sheetrules::inside;
+use crate::sheets::blind::Judge;
 use crate::sheets::{column_name, CellArea, HiddenToo, TypedColumn, MAX_COLUMNS, MAX_ROWS};
 use crate::sql::ident;
 use crate::storage;
@@ -56,6 +57,21 @@ const MAX_ROW_FIELDS: usize = 6;
 const MAX_COLUMN_FIELDS: usize = 4;
 const MAX_VALUES: usize = 8;
 const MAX_PIVOT_FILTERS: usize = 8;
+/// The problem of a pivot whose numbers change what it reads, every time it is worked out.
+const RESTLESS: &str = "this pivot table goes by its own numbers, so they never come to rest; change its source or the formulas that read it";
+/// The same where nobody can tell: `INDIRECT` or `OFFSET` is on the way, or there are too many formulas.
+const MAYBE_RESTLESS: &str = "this pivot table may go by its own numbers: that cannot be told here, and they did not come to rest; change its source or the formulas that read it";
+
+fn is_restless(problem: Option<&str>) -> bool {
+    problem.is_some_and(|p| p == RESTLESS || p == MAYBE_RESTLESS)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most rounds in which one call of [`Workbook::sync_pivots`] wrote pivots on this thread.
+    pub(crate) static PIVOT_ROUNDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The staged cells of a range while its pivot is worked out.
 const STAGE: &str = "_rf_pivot_source";
 const BLANK: &str = "(blank)";
@@ -407,7 +423,7 @@ fn find<'a>(columns: &'a [Column], name: &str) -> Result<&'a Column> {
 }
 
 /// Of the filters of a Table's view, those on columns that a slicer of any sheet lists.
-fn sliced(conn: &Connection, table: &str, view: Vec<Filter>) -> Result<Vec<Filter>> {
+pub(crate) fn sliced(conn: &Connection, table: &str, view: Vec<Filter>) -> Result<Vec<Filter>> {
     if view.is_empty() { return Ok(view); }
     let columns = crate::slicers::columns_of(conn, table)?;
     Ok(view.into_iter().filter(|f| columns.contains(&f.column)).collect())
@@ -1131,21 +1147,35 @@ impl Workbook {
         self.sheet_pivots(sheet)?.into_iter().find(|p| p.id == id).ok_or_else(gone)
     }
 
+    /// A Table, and the Tables its formulas read, in lower case.
+    fn tables_behind(&self, table: &str) -> Result<BTreeSet<String>> {
+        let readers = self.db().table_readers()?;
+        let mut seen = BTreeSet::from([table.to_lowercase()]);
+        loop {
+            let more: Vec<String> = readers.iter().filter(|(read, by)| !seen.contains(*read) && by.iter().any(|b| seen.contains(b))).map(|(read, _)| read.clone()).collect();
+            if more.is_empty() {
+                return Ok(seen);
+            }
+            seen.extend(more);
+        }
+    }
+
+    /// Whether the Table of this pivot changed again after the pivot read it in this change. The mark of a Table
+    /// ([`Self::source_mark`]) is one for the whole change, and a calculated column can read a cell that goes by
+    /// another pivot or a data table, which is written later.
+    fn read_too_early(&self, sheet_id: u32, p: &SheetPivot) -> Result<bool> {
+        let PivotSource::Table { table } = &p.spec.source else { return Ok(false) };
+        let Some(read) = self.pivots_read_at.get(&(sheet_id, p.id.clone())).filter(|read| **read < self.link_rounds) else { return Ok(false) };
+        Ok(self.tables_behind(table)?.iter().any(|t| self.linked_at.get(t).is_some_and(|at| at > read)))
+    }
+
     /// What a pivot's source holds now, in brief, and whether reading it after every change is
     /// cheap.
     fn source_mark(&self, spec: &PivotSpec, before: Option<&str>) -> Result<(String, bool)> {
         match &spec.source {
             PivotSource::Table { table } => {
                 // The table, and the tables its formulas read, each with its last change.
-                let readers = self.db().table_readers()?;
-                let mut seen = std::collections::BTreeSet::from([table.to_lowercase()]);
-                loop {
-                    let more: Vec<String> = readers.iter().filter(|(read, by)| !seen.contains(*read) && by.iter().any(|b| seen.contains(b))).map(|(read, _)| read.clone()).collect();
-                    if more.is_empty() {
-                        break;
-                    }
-                    seen.extend(more);
-                }
+                let seen = self.tables_behind(table)?;
                 let mut stmt = self.conn.prepare("SELECT lower(table_name), data_rev FROM _rf_tables ORDER BY 1")?;
                 let all = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?.collect::<duckdb::Result<Vec<_>>>()?;
                 let marks: Vec<String> = all.into_iter().filter(|(t, _)| seen.contains(t)).map(|(t, rev)| format!("{t}:{}", if rev < 0 { self.txn_revision as i64 } else { rev })).collect();
@@ -1273,6 +1303,7 @@ impl Workbook {
         let mut all = all_written(&self.conn)?;
         let before = all.get(&sheet_id).and_then(|w| w.get(&pivot.id)).cloned();
         let own = before.as_ref().map(|b| b.area);
+        self.pivots_read_at.insert((sheet_id, pivot.id.clone()), self.link_rounds);
         let (source, _) = self.source_mark(&pivot.spec, None)?;
         let outcome = self.work_out(&pivot.spec).and_then(|l| {
             let area = CellArea { row: pivot.row, column: pivot.column, rows: l.rows, columns: l.columns };
@@ -1328,22 +1359,80 @@ impl Workbook {
     /// Bring every pivot in line with its definition and its source. Runs at the end of every
     /// change, inside its transaction.
     pub(crate) fn sync_pivots(&mut self) -> Result<()> {
-        // A pivot may read cells that read another pivot; one that reads itself stops here.
-        for _ in 0..4 {
+        // A pivot may read cells that read another pivot: after as many rounds as there are pivots all are
+        // right, unless one reads itself. Those over cells that change by themselves, such as RAND, would find
+        // other numbers in every round: when no pivot goes by theirs, another round is of no use.
+        let mut circles = false;
+        for round in 0.. {
             // On hidden sheets, and over their cells, as well.
             let hidden = HiddenToo::new();
-            if !any_pivots(&self.conn)? || !self.sync_pivots_once()? {
+            if !any_pivots(&self.conn)? {
                 break;
             }
+            let Some(written) = self.sync_pivots_once()? else { break };
+            #[cfg(test)]
+            PIVOT_ROUNDS.with(|n| n.set(n.get().max(round as u32 + 1)));
+            let all = cells_of(&self.conn)?.len();
+            let last = round > 2 * all + 1;
+            if round > all {
+                circles |= self.give_up_pivots(&written, last)?;
+            }
+            // By then every chain has come to its end, unless one that goes by itself, or may, held it up.
+            let ends = last || round > all && !circles || round >= 3 && !self.another_round_helps(&written, round <= all)?;
             drop(hidden);
             self.save_sheets()?;
             self.sync_links()?;
+            if ends {
+                break;
+            }
         }
         self.pivots_epoch = self.sheet_epoch;
         Ok(())
     }
 
-    fn sync_pivots_once(&mut self) -> Result<bool> {
+    /// Whether a pivot may go by one of these, which have other numbers now, or one may find `room` now.
+    fn another_round_helps(&self, written: &[(u32, String)], room: bool) -> Result<bool> {
+        let all = all_written(&self.conn)?;
+        let waits = |w: &Written| w.problem.is_some() && !is_restless(w.problem.as_deref());
+        if written.is_empty() || room && all.values().flat_map(|w| w.values()).any(waits) {
+            return Ok(true);
+        }
+        let areas: Vec<(u32, CellArea)> = written.iter().filter_map(|(sheet, id)| Some((*sheet, all.get(sheet)?.get(id)?.area))).collect();
+        let judge = Judge::of(&self.db())?;
+        let helps = judge.pivots_go_by(&self.sheets(), &areas);
+        Ok(helps)
+    }
+
+    /// Say of those of these pivots that go by themselves that they do not come to rest. Of those where that
+    /// cannot be told only in the `last` round: they may have followed one that did not come to rest. Returns
+    /// whether any goes by itself, or may.
+    fn give_up_pivots(&mut self, written: &[(u32, String)], last: bool) -> Result<bool> {
+        let (mut any, mut marked) = (false, false);
+        let mut all = all_written(&self.conn)?;
+        {
+            let judge = Judge::of(&self.db())?;
+            let s = self.sheets();
+            for (sheet_id, id) in written {
+                let Some(w) = all.get_mut(sheet_id).and_then(|w| w.get_mut(id)) else { continue };
+                let circle = judge.pivot_comes_back(&s, *sheet_id, &w.area);
+                any |= circle != Some(false);
+                if circle == Some(true) || last && circle.is_none() {
+                    w.problem = Some(if circle.is_some() { RESTLESS } else { MAYBE_RESTLESS }.into());
+                    marked = true;
+                }
+            }
+        }
+        if marked {
+            self.put_written(&all)?;
+            self.derived_sheets = true;
+            // The marks go by this.
+            self.sheet_epoch += 1;
+        }
+        Ok(any)
+    }
+
+    /// The pivots that have other cells now; `None` when nothing changed at all.
+    fn sync_pivots_once(&mut self) -> Result<Option<Vec<(u32, String)>>> {
         let ids = self.sheets().sheet_ids();
         let mut written = all_written(&self.conn)?;
         // A pivot whose sheet was deleted is written again if undo brings the sheet back.
@@ -1366,16 +1455,27 @@ impl Workbook {
         if changed {
             self.wipe_pivots(&gone)?;
         }
+        let mut anew = Vec::new();
+        let mut judge = None;
         for (sheet_id, p) in &wanted {
             let w = written.get(sheet_id).and_then(|w| w.get(&p.id));
             let Some(w) = w.filter(|w| (w.row, w.column) == (p.row, p.column) && w.spec == serde_json::to_string(&p.spec).unwrap_or_default()) else {
                 self.render_pivot(*sheet_id, p, false)?;
                 changed = true;
+                anew.push((*sheet_id, p.id.clone()));
                 continue;
             };
+            if is_restless(w.problem.as_deref()) {
+                if judge.is_none() {
+                    judge = Some(Judge::of(&self.db())?);
+                }
+                if judge.as_ref().is_some_and(|j| j.pivot_comes_back(&self.sheets(), *sheet_id, &w.area) != Some(false)) {
+                    continue;
+                }
+            }
             let (source, cheap) = self.source_mark(&p.spec, Some(&w.source))?;
             // What was in the way may be gone.
-            let again = w.problem.is_some() && self.sheet_epoch != self.pivots_epoch;
+            let again = w.problem.is_some() && self.sheet_epoch != self.pivots_epoch || source == w.source && self.read_too_early(*sheet_id, p)?;
             if source == w.source && !again {
                 continue;
             }
@@ -1383,7 +1483,11 @@ impl Workbook {
                 let before = w.clone();
                 self.render_pivot(*sheet_id, p, false)?;
                 let now = all_written(&self.conn)?.get(sheet_id).and_then(|w| w.get(&p.id)).cloned();
-                changed |= now.is_some_and(|n| n.at != before.at);
+                if now.is_some_and(|n| n.at != before.at) {
+                    changed = true;
+                    judge = None;
+                    anew.push((*sheet_id, p.id.clone()));
+                }
             } else if !w.stale {
                 let mut all = all_written(&self.conn)?;
                 if let Some(w) = all.get_mut(sheet_id).and_then(|w| w.get_mut(&p.id)) {
@@ -1393,7 +1497,7 @@ impl Workbook {
                 self.derived_sheets = true;
             }
         }
-        Ok(self.show_pivots()? || changed)
+        Ok((self.show_pivots()? || changed).then_some(anew))
     }
 
     /// Mark the pivots over these Tables as out of date that were written with another reading of
@@ -1578,6 +1682,27 @@ pub(crate) fn written_areas(conn: &Connection, sheet_id: u32) -> Result<Vec<Cell
         return Ok(Vec::new());
     }
     Ok(all_written(conn)?.get(&sheet_id).map(|w| w.values().map(|w| w.area).filter(|a| a.rows > 0).collect()).unwrap_or_default())
+}
+
+/// Whether a pivot of the file did not come to rest.
+pub(crate) fn any_restless(conn: &Connection) -> Result<bool> {
+    Ok(storage::meta_get(conn, WRITTEN)?.is_some_and(|w| w.contains(RESTLESS) || w.contains(MAYBE_RESTLESS)))
+}
+
+/// The cells that each pivot of the workbook fills, by the id of the sheet, what it shows, and whether it did
+/// not come to rest.
+pub(crate) fn cells_of(conn: &Connection) -> Result<Vec<(u32, CellArea, PivotSpec, bool)>> {
+    let mut out = Vec::new();
+    if any_pivots(conn)? {
+        for (sheet_id, written) in all_written(conn)? {
+            for p in definitions(conn, sheet_id)?.0 {
+                if let Some(w) = written.get(&p.id).filter(|w| w.area.rows > 0) {
+                    out.push((sheet_id, w.area, p.spec, is_restless(w.problem.as_deref())));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether a pivot fills this cell.

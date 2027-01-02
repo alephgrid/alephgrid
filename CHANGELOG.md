@@ -18,6 +18,36 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   They wait until that has ended. Opening the workbook does not wait for it. An agent that lists its workbooks
   still gets the others when one is too busy to answer. When 192 requests of people, or 192 reads of agents,
   wait in the whole server, the next one is told to try again shortly.
+- **What-if tools no longer show numbers that did not follow the value they stand for** (#443). Goal seek, data
+  tables, scenario reports and the solver try values on a copy of the sheets. There, what a formula takes from a
+  Table kept its present value. So a result that depends on the tried cell through a Table was wrong, with no mark.
+  Now goal seek, the solver and a new data table refuse such a result and name the cell. A scenario report says
+  `not worked out` and why. A data table that you already have keeps its numbers, marked as out of date, and the list of
+  data tables gives the reason. This version also marks such data tables of earlier versions when you open the workbook.
+  The same goes for results of another data table and for the cells of a pivot table. A formula over a Table and a
+  pivot table that go by a marked result of a data table are marked now too, and so is what reads them. The
+  advanced filter refuses a criteria formula that reads a Table: it compared with an error or with empty cells.
+- **Data tables and pivot tables that read each other follow in one change, however many there are** (#446). A pivot
+  table over the results of a data table showed the numbers from before the last change, with no mark, until
+  something else changed. So did the later ones in a row of more than four pivot tables.
+- **A data table follows every cell that its formula goes by.** It kept old numbers, with no mark, when the cell stood
+  beside a total over a Table, as `D2` in `=SUM(big[amount])*D2`, or was reached with `INDIRECT` or `OFFSET`. A data
+  table with one of these two functions on the way is now worked out again with every change.
+- **A pivot table over a Table follows when the Table changes twice in one step.** A calculated column can read a cell
+  that goes by another pivot table or a data table. Then the pivot table kept an old total, with no mark. This was
+  wrong in 0.7.0 and before as well.
+- **A data table or pivot table that reads its own numbers is marked as out of date.** Its numbers grew
+  with every change, with no mark. It follows again when the formulas allow it.
+- **A SQL function or query that needs something Alephgrid does not have says so.** It told you to install an
+  extension of the database, which nobody can do here.
+
+### Known issues
+
+- A data table or pivot table that reads its own results through `INDIRECT` or `OFFSET`, with a random number such
+  as `RAND` on the way, is not marked, and its numbers change with every edit. (#476)
+- A data table or pivot table with `INDIRECT` or `OFFSET` on the way can keep older numbers, marked as out of date,
+  although it could follow: a data table beside a pivot table whose source also uses one of them, and a pivot table
+  over a random number that is read through `INDIRECT`. (#478)
 
 ## 0.7.1-rc.1 - 2027-01-02
 
