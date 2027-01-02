@@ -4730,11 +4730,11 @@ export class WorkbookScreen {
     if (step === undefined) acts.note(redo ? "redo" : "undo", made);
     this.ourTurn = Infinity;
     // After any edit still being sent, whichever kind it is. It can bring back or take away rows.
-    await this.rearranging(async () => { await this.inTableOrder(() => this.inSheetOrder(async () => {
+    await this.rearranging(async (stays) => { await this.inTableOrder(() => this.inSheetOrder(async () => {
       try {
         // What was lost with the connection takes this one along, and names it (see `CallOptions`).
         if (step === undefined && acts.missed(made) && !this.rpc.behindLost(made)) {
-          this.grid.stayed();
+          stays();
           toast(`Nothing was ${redo ? "redone" : "undone"}: the change that this was meant for was not saved.`);
           return;
         }
@@ -5599,22 +5599,26 @@ export class WorkbookScreen {
 
   /** A command of the person that adds, removes, hides or orders rows or columns. What is typed before
    *  its answer and the rows as they are then is kept, and is for the cell that is selected then. `makes`:
-   *  the empty cells that it puts in. */
-  private rearranging<T>(work: () => Promise<T>, makes?: Range): Promise<T> {
+   *  the empty cells that it puts in. `work` can call `stays` when it turns out to do nothing: what was refused until
+   *  then was made before it, and moved nothing. */
+  private rearranging<T>(work: (stays: () => void) => Promise<T>, makes?: Range): Promise<T> {
     // Not when another command moves rows too: where they are in the end is not known.
     this.made = this.grid.still && makes && this.active ? { sheet: this.active.id, ...makes } : null;
-    const { active } = this, refused = this.turnedDown + this.rpc.refused.count, others = this.othersMoved, { drops } = this.rpc;
+    const { active } = this, count = () => this.turnedDown + this.rpc.refused.count, others = this.othersMoved, { drops } = this.rpc;
+    let refused = count();
     if (this.grid.still && !this.grid.keeping) this.movedSince = this.heardTo;
     // What waits is for what there is now, which can be later than the press.
     const lay = active && this.lay(active.id, this.grid.active.r, { model: this.model, sheets: this.sheets, listedAt: this.listedAt });
     /** Why what waits is for no cell that is known, if it is not. */
     const lost = async () => {
-      if (this.turnedDown + this.rpc.refused.count !== refused) return this.rpc.refused.why || "The rows or columns were not moved";
+      if (count() !== refused) return this.rpc.refused.why || "The rows or columns were not moved";
       if (this.othersMoved !== others || (active && lay && !await this.sameCells(active.id, lay))) return this.rpc.drops === drops ? "Someone else moved rows or columns at the same time" : "The connection was lost while the rows or columns were being moved";
       return null;
     };
     const run = this.grid.holdKeys(() => this.somewhere(async () => {
-      try { return await work(); } finally {
+      // Not into a text that was refused and is back in its cell or in the bar.
+      const stays = () => { this.grid.stayed(); if (!this.grid.editField() && !this.barEdit) refused = count(); };
+      try { return await work(stays); } finally {
         await this.rowsRead();
         const why = this.grid.keeping ? await lost() : null;
         if (why) this.grid.giveUp(why);
