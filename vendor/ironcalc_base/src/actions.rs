@@ -386,6 +386,72 @@ pub(crate) struct CutFormula {
     pub(crate) cell: Cell,
 }
 
+/// The same formula in a cell that stands so many rows and columns further on (Alephgrid patch):
+/// references without `$` are counted from the cell.
+fn seen_from(node: &mut Node, rows: i32, columns: i32) {
+    let counted = |node: &Node| {
+        matches!(
+            node,
+            Node::ReferenceKind { .. }
+                | Node::RangeKind { .. }
+                | Node::WrongReferenceKind { .. }
+                | Node::WrongRangeKind { .. }
+        )
+    };
+    let back = |absolute: bool, line: &mut i32, by: i32| {
+        if !absolute {
+            *line -= by;
+        }
+    };
+    visit(node, &counted, &mut |node| match node {
+        Node::ReferenceKind {
+            absolute_row,
+            absolute_column,
+            row,
+            column,
+            ..
+        }
+        | Node::WrongReferenceKind {
+            absolute_row,
+            absolute_column,
+            row,
+            column,
+            ..
+        } => {
+            back(*absolute_row, row, rows);
+            back(*absolute_column, column, columns);
+        }
+        Node::RangeKind {
+            absolute_row1,
+            absolute_column1,
+            row1,
+            column1,
+            absolute_row2,
+            absolute_column2,
+            row2,
+            column2,
+            ..
+        }
+        | Node::WrongRangeKind {
+            absolute_row1,
+            absolute_column1,
+            row1,
+            column1,
+            absolute_row2,
+            absolute_column2,
+            row2,
+            column2,
+            ..
+        } => {
+            back(*absolute_row1, row1, rows);
+            back(*absolute_column1, column1, columns);
+            back(*absolute_row2, row2, rows);
+            back(*absolute_column2, column2, columns);
+        }
+        _ => {}
+    });
+}
+
 impl<'a> Model<'a> {
     /// What rows put in (`delta` above 0) or deleted do to references. On a sheet with tables of
     /// the host (see `guarded_columns`) the rows of those stay (Alephgrid patch).
@@ -510,7 +576,8 @@ impl<'a> Model<'a> {
             );
             if formula != formula_displaced {
                 if self.is_cut(node, &cell_reference, displace_data) {
-                    cut = Some(self.formula_before(sheet, row, column, &formula, displace_data)?);
+                    let place = (sheet, row, column);
+                    cut = Some(self.formula_before(place, f, node, &formula, displace_data)?);
                 }
                 self.clear_spill_of(sheet, row, column)?;
                 self.update_cell_with_formula(sheet, row, column, format!("={formula_displaced}"))?;
@@ -532,13 +599,13 @@ impl<'a> Model<'a> {
     }
 
     /// The cell with a formula as it was before lines were deleted (Alephgrid patch). `formula` is
-    /// its text from then. When the cell moved since, its formula has another number: the one that
-    /// gives this text at the old place is looked up.
+    /// its text from then, and `node` what it is at the place of now. When the cell moved since, its
+    /// formula has another number: the one that means the same at the old place is looked up.
     fn formula_before(
         &mut self,
-        sheet: u32,
-        row: i32,
-        column: i32,
+        (sheet, row, column): (u32, i32, i32),
+        number: i32,
+        node: &Node,
         formula: &str,
         data: &DisplaceData,
     ) -> Result<CutFormula, String> {
@@ -548,21 +615,17 @@ impl<'a> Model<'a> {
             return Err("There is no formula in this cell".to_string());
         };
         let number = if (old_row, old_column) == (row, column) {
-            None
+            number
         } else {
-            let context = CellReferenceRC {
-                sheet: worksheet.get_name(),
-                row: old_row,
-                column: old_column,
-            };
-            let node = self.parser.parse(formula, &context);
+            let mut node = node.clone();
+            seen_from(&mut node, old_row - row, old_column - column);
             let result = run_static_analysis_on_node(&node);
-            Some(self.shared_formula_index(sheet, node, result)?)
+            self.shared_formula_index(sheet, node, result)?
         };
         match &mut cell {
-            Cell::CellFormula { f, .. } => *f = number.unwrap_or(*f),
+            Cell::CellFormula { f, .. } => *f = number,
             Cell::ArrayFormula { f, r, kind, .. } => {
-                *f = number.unwrap_or(*f);
+                *f = number;
                 if matches!(kind, ArrayKind::Dynamic) {
                     // It fills its cells anew.
                     *r = (1, 1);

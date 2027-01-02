@@ -1076,7 +1076,14 @@ impl<'a> UserModel<'a> {
     pub fn text_marks(&self, cells: &[Option<StepCell>]) -> Vec<u64> {
         let index: HashMap<u32, u32> = self.sheet_ids().into_iter().enumerate().map(|(i, id)| (id, i as u32)).collect();
         let mark = |cell: &StepCell| {
-            let text = self.model.cell_content(*index.get(&cell.sheet)?, cell.row, cell.column, crate::model::DateText::Shown).ok()?;
+            let sheet = *index.get(&cell.sheet)?;
+            let worksheet = self.model.workbook.worksheet(sheet).ok()?;
+            // A formula says the same as long as its cell has this text of it, which costs nothing to get.
+            if let Some(number) = worksheet.cell(cell.row, cell.column).and_then(|held| held.get_formula()) {
+                let text = worksheet.shared_formulas.get(usize::try_from(number).ok()?)?;
+                return Some(fnv(&[b"=", text.as_bytes()]));
+            }
+            let text = self.model.cell_content(sheet, cell.row, cell.column, crate::model::DateText::Shown).ok()?;
             Some(fnv(&[text.as_bytes()]))
         };
         cells.iter().map(|cell| cell.as_ref().and_then(mark).unwrap_or(0)).collect()
