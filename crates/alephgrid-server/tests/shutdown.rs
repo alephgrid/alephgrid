@@ -195,10 +195,12 @@ async fn sigterm_during_an_import_leaves_a_whole_table_or_none() {
     for i in 0..4_000_000u64 {
         csv.push_str(&format!("{i},{},{}\n", i % 97, i * 3));
     }
-    sigterm_during_import("big.csv", csv.into_bytes()).await;
+    // A short grace period, so the import is interrupted rather than waited for.
+    sigterm_during_import("big.csv", csv.into_bytes(), "1").await;
 }
 
-/// A Parquet file is read and written by several threads at once.
+/// A Parquet file is read and written by several threads at once. That is soon done, so there is no
+/// grace period here, and at least one of three imports must really have been interrupted.
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_during_a_parquet_import_leaves_a_whole_table_or_none() {
     let files = tempfile::tempdir().unwrap();
@@ -207,34 +209,37 @@ async fn sigterm_during_a_parquet_import_leaves_a_whole_table_or_none() {
     wb.create_table_from_query("big", "SELECT i AS a, i % 97 AS b, 'text ' || (i * 3) AS c FROM range(4000000) r(i)").unwrap();
     wb.export_table("big", &path, alephgrid_core::ExportFormat::Parquet).unwrap();
     drop(wb);
-    sigterm_during_import("big.parquet", std::fs::read(&path).unwrap()).await;
+    let file = std::fs::read(&path).unwrap();
+    let mut interrupted = 0;
+    for _ in 0..3 {
+        interrupted += usize::from(!sigterm_during_import("big.parquet", file.clone(), "0").await);
+    }
+    assert!(interrupted > 0, "every import was done before it could be interrupted; make the file larger");
 }
 
-/// Ends the server while it imports `file`, which has 4,000,000 rows.
-async fn sigterm_during_import(filename: &str, file: Vec<u8>) {
+/// Sends `file` to the workbook `wb`. The address that imports it.
+async fn staged_import(p: &Proc, wb: &str, filename: &str, file: Vec<u8>) -> String {
+    let uploads = format!("http://{}/api/workbooks/{wb}/uploads", p.addr);
+    let staged: Value = p.http.post(format!("{uploads}?filename={filename}")).body(file).send().await.unwrap().json().await.unwrap();
+    format!("{uploads}/{}/import", staged["upload_id"].as_str().unwrap())
+}
+
+/// Ends the server, with so many seconds of grace, while it imports `file`, which has 4,000,000 rows.
+/// Whether the Table is there after the next start.
+async fn sigterm_during_import(filename: &str, file: Vec<u8>, grace: &str) -> bool {
     let dir = tempfile::tempdir().unwrap();
-    // A short grace period, so the import is interrupted rather than waited for.
-    let p = spawn(dir.path(), &["--shutdown-grace", "1"]).await;
+    let p = spawn(dir.path(), &["--shutdown-grace", grace]).await;
     let wb = create(&p, "import").await;
+    let url = staged_import(&p, &wb, filename, file.clone()).await;
     let http = p.http.clone();
-    let staged: Value = http
-        .post(format!("http://{}/api/workbooks/{wb}/uploads?filename={filename}", p.addr))
-        .body(file)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let upload = staged["upload_id"].as_str().unwrap().to_string();
-    let url = format!("http://{}/api/workbooks/{wb}/uploads/{upload}/import", p.addr);
     let import = tokio::spawn(async move { http.post(url).json(&json!({ "job": "j" })).send().await.map(|r| r.status().as_u16()) });
     // Signal once the import is running.
     let status_url = format!("http://{}/api/workbooks/{wb}/jobs/j", p.addr);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let st: Value = reqwest::get(&status_url).await.unwrap().json().await.unwrap();
-        if st["running"] == true {
+        // Or it is done already: then it counts as one that was not interrupted.
+        if st["running"] == true || import.is_finished() {
             break;
         }
         assert!(Instant::now() < deadline, "the import never started");
@@ -254,8 +259,16 @@ async fn sigterm_during_import(filename: &str, file: Vec<u8>) {
     assert!(!matches!(reply, Ok(200)) || tables.len() == 1, "an acknowledged import must be there");
     eprintln!("import reply during shutdown: {reply:?}; tables after restart: {}", tables.len());
     assert!(files_under(&dir.path().join(".uploads")).is_empty(), "staged files do not survive a restart");
+    if tables.is_empty() {
+        // It was the signal that ended it: the same file comes in now.
+        let url = staged_import(&p, &wb, filename, file).await;
+        let done = p.http.post(url).json(&json!({})).send().await.unwrap();
+        let (status, body) = (done.status().as_u16(), done.json::<Value>().await.unwrap());
+        assert_eq!((status, &body["table"]["row_count"]), (200, &json!(4_000_000)), "{body}");
+    }
     p.signal("-TERM");
     assert_eq!(p.exit_code(Duration::from_secs(20)).await, Some(0));
+    tables.len() == 1
 }
 
 #[tokio::test(flavor = "multi_thread")]

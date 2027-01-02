@@ -374,8 +374,18 @@ const GAP: i64 = crate::storage::ORD_GAP;
 /// A workbook in a file, opened as the server opens one. Threads and the order on disk can only be
 /// tested so: in memory the engine writes nothing early.
 fn on_disk(threads: u32, memory: &str) -> TempWb {
+    on_disk_with_spill(threads, memory, "4GB")
+}
+
+/// [`on_disk`], with a limit for the temporary files too.
+fn on_disk_with_spill(threads: u32, memory: &str, spill: &str) -> TempWb {
     let dir = tempfile::tempdir().unwrap();
-    let settings = [("threads", threads.to_string()), ("memory_limit", memory.to_string()), ("temp_directory", dir.path().join("spill").to_string_lossy().to_string())];
+    let settings = [
+        ("threads", threads.to_string()),
+        ("memory_limit", memory.to_string()),
+        ("temp_directory", dir.path().join("spill").to_string_lossy().to_string()),
+        ("max_temp_directory_size", spill.to_string()),
+    ];
     let lock = crate::storage::Lockdown { allowed: vec![dir.path().to_path_buf()], settings: settings.into_iter().map(|(k, v)| (k.to_string(), v)).collect() };
     let wb = Workbook::open_locked(&dir.path().join("wb.duckdb"), &lock).unwrap();
     assert_eq!(wb.setting("threads").unwrap(), threads.to_string());
@@ -396,8 +406,20 @@ fn row_groups(wb: &Workbook, path: &std::path::Path) -> i64 {
     number(wb, &format!("SELECT num_row_groups FROM parquet_file_metadata({})", crate::sql::lit(&path.to_string_lossy())))
 }
 
-/// `rows` rows of the usual kinds of columns. `place` is the row's place in the file, from 0.
+/// `rows` rows of the usual kinds of columns, and two nested ones: a list that may be NULL, empty or
+/// of another length, and a struct that may be NULL or have a NULL field. `place` is the row's place
+/// in the file, from 0.
 fn many_kinds(rows: u64) -> String {
+    format!(
+        "SELECT *, CASE WHEN place % 4 = 0 THEN NULL ELSE range(place % 4 - 1) END AS steps,
+           CASE WHEN place % 11 = 0 THEN NULL ELSE struct_pack(n := place % 10, w := CASE WHEN place % 6 = 0 THEN NULL ELSE 'w' || (place % 7) END) END AS pair
+         FROM ({})",
+        flat_kinds(rows)
+    )
+}
+
+/// The flat columns of [`many_kinds`].
+fn flat_kinds(rows: u64) -> String {
     format!(
         "SELECT i::BIGINT AS place, (i * 7919) % {rows} AS mixed, CASE WHEN i % 3 = 0 THEN NULL ELSE 'row ' || (i % 1000) END AS words,
            (i * 1.25)::DECIMAL(14,2) AS amount, DATE '2026-01-01' + (i % 365)::INTEGER AS day, CASE WHEN i % 5 = 0 THEN 'nan'::DOUBLE ELSE i / 7 END AS part, 1 AS same
@@ -441,7 +463,12 @@ fn made_by(wb: &Workbook, name: &str) -> Vec<String> {
 pub(super) fn made_with_window(wb: &Workbook, name: &str) -> bool {
     let ran = made_by(wb, name);
     assert_eq!(ran.len(), 1, "one statement makes the table {name}: {ran:?}");
-    let select = ran[0].split_once(" AS ").unwrap().1;
+    has_window(wb, &ran[0])
+}
+
+/// Whether the plan of a statement of [`made_by`] has a window.
+fn has_window(wb: &Workbook, statement: &str) -> bool {
+    let select = statement.split_once(" AS ").unwrap().1;
     let plan = format!("{:?}", wb.raw_query(&format!("EXPLAIN {select}")).unwrap()).to_uppercase();
     assert!(plan.contains("PARQUET") || plan.contains("CSV") || plan.contains("JSON"), "the plan reads a file: {plan}");
     plan.contains("WINDOW")
@@ -482,6 +509,22 @@ fn arrow_file(t: &TempWb, name: &str, select: &str) -> std::path::PathBuf {
     let path = t.dir.path().join(name);
     t.wb.export_query(select, &[], &path, crate::ExportFormat::Arrow).unwrap();
     path
+}
+
+/// What the comparison with the old way rests on: rows that differ only inside a list or a struct differ.
+#[test]
+fn the_comparison_of_tables_sees_lists_and_structs() {
+    let wb = Workbook::open_in_memory().unwrap();
+    wb.conn.execute_batch(&format!("CREATE TEMP TABLE old_way AS {}; CREATE TEMP TABLE other AS FROM old_way;", many_kinds(100))).unwrap();
+    assert_same_as_the_old_way(&wb, "other");
+    assert_eq!(number(&wb, "SELECT count(DISTINCT coalesce(len(steps), -1)) FROM old_way"), 4, "NULL, empty, one and two values");
+    assert!(number(&wb, "SELECT count(*) FROM old_way WHERE pair IS NOT NULL AND pair.w IS NULL") > 0);
+    // Row 1 has an empty list, row 6 a struct with a NULL field.
+    for change in ["steps = NULL WHERE place = 1", "steps = [7] WHERE place = 2", "pair = struct_pack(n := 6, w := 'x') WHERE place = 6", "pair = NULL WHERE place = 6"] {
+        wb.conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE other AS FROM old_way; UPDATE other SET {change};")).unwrap();
+        assert_eq!(number(&wb, "SELECT count(*) FROM (SELECT * FROM other EXCEPT ALL SELECT * FROM old_way)"), 1, "{change}");
+        assert_eq!(number(&wb, "SELECT count(*) FROM (SELECT * FROM old_way EXCEPT ALL SELECT * FROM other)"), 1, "{change}");
+    }
 }
 
 #[test]
@@ -679,6 +722,15 @@ fn a_file_with_its_own_rf_id_column_keeps_its_order() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The same for a query: its own `_rf_id` gives no order.
+#[test]
+fn a_query_with_its_own_rf_id_column_keeps_its_order() {
+    let mut t = on_disk(8, "2GB");
+    t.wb.create_table_from_query("own", "SELECT i AS place, 9 - i AS _rf_id FROM range(9) r(i)").unwrap();
+    assert_ids_are_places(&t.wb, "own", 9);
+    assert_eq!(t.wb.columns("own").unwrap().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["place", "rf_id"]);
+}
+
 /// The import is one change with the same records as ever, and later work names its rows by id.
 #[test]
 fn a_parquet_import_keeps_its_records() {
@@ -730,10 +782,11 @@ fn a_wrong_value_refuses_the_whole_parquet_file() {
     }
     assert_eq!(fingerprint(&t.wb), before, "a refused file changes nothing");
     // The next change works, and so does the next open.
-    t.wb.import_file(&path, Some("wrong")).unwrap();
-    assert_ids_are_places(&t.wb, "wrong", ROWS);
+    t.wb.import_file(&path, Some("right")).unwrap();
+    assert_ids_are_places(&t.wb, "right", ROWS);
+    assert!(!made_with_window(&t.wb, "right"), "one thread read the file, so several were not tested");
     t.reopen();
-    assert_ids_are_places(&t.wb, "wrong", ROWS);
+    assert_ids_are_places(&t.wb, "right", ROWS);
 }
 
 /// Stopped at twenty different moments. Each time the import ends soon, and leaves nothing.
@@ -781,12 +834,13 @@ fn a_running_parquet_import_can_be_cancelled() {
         }
     }
     assert!(cancelled >= 5, "only {cancelled} of 20 imports were still running when they were stopped");
-    wb.import_file(&path, Some("big")).unwrap();
-    assert_ids_are_places(&wb, "big", ROWS);
-    assert_stored_by_id(&wb, "big");
+    wb.import_file(&path, Some("last")).unwrap();
+    assert_ids_are_places(&wb, "last", ROWS);
+    assert_stored_by_id(&wb, "last");
+    assert!(!made_with_window(&wb, "last"), "one thread read the file, so several were not tested");
     let mut t = TempWb { dir, wb };
     t.reopen();
-    assert_ids_are_places(&t.wb, "big", ROWS);
+    assert_ids_are_places(&t.wb, "last", ROWS);
 }
 
 /// Each thread that reads holds a whole row group. Where the row groups of all threads are more than
@@ -811,6 +865,37 @@ fn a_file_with_large_row_groups_comes_in_under_a_small_limit() {
     assert!(made_with_window(&t.wb, "wide"), "eight threads were let in");
 }
 
+/// Text that repeats is small in the file, and large in the parts of the Table that each thread
+/// builds. Such a file may be too much for all threads at once. It comes in all the same.
+#[test]
+fn a_file_of_long_text_that_repeats_comes_in_under_a_small_limit() {
+    const ROWS: u64 = 1_000_000;
+    let mut t = on_disk_with_spill(8, "1GB", "500MB");
+    let text = ["a", "b", "c", "d"].map(|c| format!("repeat(md5((i % 100)::VARCHAR), 25) AS {c}")).join(", ");
+    let path = parquet_file(t.dir.path(), "repeats.parquet", &format!("SELECT i::BIGINT AS place, {text} FROM range({ROWS}) r(i)"), 122_880);
+    // One thread has room enough, or this asks for what was never possible.
+    let select = crate::import::reader_select(&path, &[]).unwrap();
+    t.wb.conn
+        .execute_batch(&format!("CREATE TABLE by_window AS SELECT (row_number() OVER () - 1)::BIGINT AS _rf_id, _rf_id * {GAP} AS _rf_ord, * FROM ({select});"))
+        .unwrap_or_else(|e| panic!("the limits are too small for the old statement, raise them: {e}"));
+    assert_ids_are_places(&t.wb, "by_window", ROWS);
+    t.wb.conn.execute_batch("DROP TABLE by_window;").unwrap();
+    t.wb.checkpoint().unwrap();
+
+    t.wb.import_file(&path, Some("repeats")).unwrap();
+    let ran = made_by(&t.wb, "repeats");
+    let windows: Vec<bool> = ran.iter().map(|statement| has_window(&t.wb, statement)).collect();
+    println!("statements that made the Table, true with a window: {windows:?}; the first try ran out of memory: {}", ran.len() == 2);
+    assert!(matches!(windows[..], [_] | [false, true]), "{windows:?}");
+    assert_ids_are_places(&t.wb, "repeats", ROWS);
+    assert_stored_by_id(&t.wb, "repeats");
+    let wrong = number(&t.wb, "SELECT count(*) FROM repeats WHERE a IS DISTINCT FROM repeat(md5((place % 100)::VARCHAR), 25) OR b IS DISTINCT FROM a OR c IS DISTINCT FROM a OR d IS DISTINCT FROM a");
+    assert_eq!(wrong, 0, "rows with another text than the file has");
+    // A try that failed leaves nothing: one Table, one change.
+    assert_eq!(t.wb.list_tables().unwrap().len(), 1);
+    assert_eq!(t.wb.history(0, 10).unwrap().iter().map(|h| h.op.as_str()).collect::<Vec<_>>(), ["import"]);
+}
+
 /// How long the statement of an import takes with a window and with the file's own row numbers, and
 /// the whole import as it is now (`--ignored --nocapture`).
 #[test]
@@ -819,7 +904,7 @@ fn parquet_import_timings() {
     const ROWS: u64 = 2_000_000;
     let files = tempfile::tempdir().unwrap();
     for group in [122_880, 1_000_000] {
-        let path = parquet_file(files.path(), &format!("g{group}.parquet"), &many_kinds(ROWS), group);
+        let path = parquet_file(files.path(), &format!("g{group}.parquet"), &flat_kinds(ROWS), group);
         let file = crate::sql::lit(&path.to_string_lossy());
         let window = format!("CREATE TABLE timed AS SELECT (row_number() OVER () - 1)::BIGINT AS _rf_id, _rf_id * {GAP} AS _rf_ord, * FROM (SELECT * FROM read_parquet({file}));");
         let numbers = format!(
@@ -848,17 +933,33 @@ fn parquet_import_timings() {
             }
         }
     }
+    // What is read before an import to tell whether there is memory for every thread: one row for
+    // each column and row group. Here 200,000 of them.
+    let columns: Vec<String> = (0..1_000).map(|c| format!("(i % 3)::TINYINT AS c{c}")).collect();
+    let path = parquet_file(files.path(), "columns.parquet", &format!("SELECT {} FROM range({}) r(i)", columns.join(", "), 200 * 2_048), 2_048);
+    let wb = Workbook::open_in_memory().unwrap();
+    println!("metadata of {} row groups of 1,000 columns", row_groups(&wb, &path));
+    for _ in 0..3 {
+        let at = std::time::Instant::now();
+        wb.raw_query(&format!(
+            "SELECT row_group_id, sum(total_compressed_size), sum(total_uncompressed_size), min(num_values - row_group_num_rows) FROM parquet_metadata({}) GROUP BY row_group_id",
+            crate::sql::lit(&path.to_string_lossy())
+        ))
+        .unwrap();
+        println!("  {:.3} s", at.elapsed().as_secs_f64());
+    }
 }
 
 /// Row numbers that are not 0 to n-1 are never taken as ids: the Table is made again with a window.
+/// There are rows enough that the first Table is partly on disk before it is dropped.
 #[test]
 fn row_numbers_with_holes_are_not_taken_as_ids() {
-    const ROWS: u64 = 10_000;
+    const ROWS: u64 = 300_000;
     let mut t = on_disk(8, "2GB");
     let select = format!("SELECT i::BIGINT AS place, 'v' || i AS v FROM range({ROWS}) r(i)");
     let numbers = [
         ("right", "i", 1),
-        ("two_files", "i % 5000", 2),
+        ("two_files", "i % 150000", 2),
         ("holes", "i * 2", 2),
         ("from_one", "i + 1", 2),
         ("below_zero", "i - 1", 2),
@@ -872,5 +973,14 @@ fn row_numbers_with_holes_are_not_taken_as_ids() {
         let meta = crate::storage::table_meta(&t.wb.conn, name).unwrap();
         assert_eq!((meta.next_id, meta.dense, meta.gen), (ROWS as i64, true, 0), "{name}");
         assert_eq!(made_by(&t.wb, name).len(), statements, "{name}: statements that made the Table");
+        // Whether the room of the first Table is free again shows in the size.
+        t.wb.checkpoint().unwrap();
+        println!("{name}: the workbook file has {} bytes", std::fs::metadata(t.path()).unwrap().len());
     }
+    t.reopen();
+    for (name, _, _) in numbers {
+        assert_ids_are_places(&t.wb, name, ROWS);
+        assert_stored_by_id(&t.wb, name);
+    }
+    println!("opened again: the workbook file has {} bytes", std::fs::metadata(t.path()).unwrap().len());
 }
