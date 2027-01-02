@@ -78,6 +78,18 @@ fn expected_json(model: &Model) -> Vec<Vec<Value>> {
         .collect()
 }
 
+/// The rows of the model as a CSV file has them: no value here needs quotes.
+fn expected_lines(model: &Model) -> Vec<String> {
+    model.rows.iter().map(|(_, r)| format!("{},{}", r[0].as_deref().unwrap_or(""), r[1].as_deref().unwrap_or(""))).collect()
+}
+
+/// The rows of a CSV export of `view`, without the header.
+fn exported(t: &TempWb, view: u64) -> Vec<String> {
+    let out = t.dir.path().join("out.csv");
+    t.wb.export_view(view, &out, ExportFormat::Csv).unwrap();
+    std::fs::read_to_string(&out).unwrap().lines().skip(1).map(String::from).collect()
+}
+
 /// The records, in order, that [`Op::InsertAndDelete`] deletes once its rows are in `model`.
 fn two_records(model: &Model, i: usize, j: usize) -> Vec<i64> {
     let n = model.rows.len();
@@ -152,6 +164,8 @@ fn apply_model(model: &mut Model, op: &Op) -> bool {
 fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
     let mut t = TempWb::new();
     t.wb.create_table_from_query("t", "SELECT 1::INTEGER AS n, 'x'::VARCHAR AS s WHERE false").unwrap();
+    // Small Tables too are exported without a sort when their order is proved.
+    t.wb.shared().set_export_min_rows(0);
     let mut view = t.wb.open_view(spec("t")).unwrap().view_id;
     let mut model = Model::default();
     let mut revision = t.wb.revision().unwrap();
@@ -199,6 +213,7 @@ fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
             }
             Op::Reopen => {
                 t.reopen();
+                t.wb.shared().set_export_min_rows(0);
                 view = t.wb.open_view(spec("t")).unwrap().view_id;
                 Ok(())
             }
@@ -238,6 +253,7 @@ fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
         prop_assert_eq!(&block.rows, &expected_json(&model), "after {:?}", op);
         let ids: Vec<i64> = model.rows.iter().map(|(id, _)| *id).collect();
         prop_assert_eq!(&block.ids, &ids, "record ids after {:?}", op);
+        prop_assert_eq!(exported(&t, view), expected_lines(&model), "export after {:?}", op);
         t.wb.verify_index("t").map_err(|e| TestCaseError::fail(format!("{e:#} after {op:?}")))?;
         // Windows agree with the full read (positions map correctly at every offset).
         for start in [1u64, 2, 5] {

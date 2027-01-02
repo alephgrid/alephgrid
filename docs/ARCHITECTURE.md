@@ -216,6 +216,9 @@ A view is `(table, sort keys, filters)`.
   A snapshot is a separate, explicit action that copies the view's rows into a new table.
 * Copies into sheets are bounded (`--sheet-copy-rows`, and one edit's cell budget) and
   report what was left out.
+* An export of an identity view or of a whole Table sorts by `_rf_ord` only when it has to
+  (`exportorder.rs`). In the snapshot it writes, it looks at the engine's plan (one scan and
+  projections, no join) and checks that `_rf_ord` rises with the stored rows. Any doubt means a sort.
 
 ## Wire protocol
 

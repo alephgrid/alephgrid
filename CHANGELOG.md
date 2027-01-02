@@ -20,9 +20,26 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   129 s before, 38 s with 4 threads and 22 s with 8. A file with very many columns gains less, or nothing when the
   memory limit is small. With very small row groups as well, it can take a little longer than before: about 2 s more
   in an import of 17 to 18 s, for 1,000 columns in 200 row groups of 2,048 rows.
+- **Exporting a big Table no longer sorts it when its rows lie in the right order already.** Such an export needs no
+  temporary disk space for a sort. It can still use some when memory is short. The file holds the same rows in the
+  same order as before. This is for downloads of a Table without a sort or filter, and for publishing a Table to a
+  lake. Each export checks the order first. It still sorts if rows were inserted between others, if a delete between
+  others was undone, or if the Table has a lookup or a formula that reads other rows.
+  Measured on a laptop with 8 cores and 8 GB, in a development build. With 2 million rows, the middle of six runs,
+  Parquet took 0.10 s both ways, and CSV 0.26 s in place of 0.41 s. The check took 0.02 s. With little memory the gain
+  is larger. A Table of 800,000 rows of long text, with 256 MiB for the database and two threads, took about two
+  thirds of the time, as Parquet and as CSV. With 192 MiB the export with the sort failed in 7 of 20 runs, and the one
+  without it in none of 20.
+  With 1 billion rows only the database alone was timed, not Alephgrid: from its own command line, in a slightly newer
+  version with its own default settings, on a large machine (16 processors, 100 GB of memory for it). Parquet took
+  100 s and about 53 GB of memory, in place of 342 s and more than 90 GB. CSV took 174 s, and failed each time with the
+  sort. A simpler form of the check took 4 s and 2 GB there. The one in this version was not timed at that size.
 
 ### Fixed
 
+- **A CSV file for spreadsheet applications holds the rows in the right order** (#490). In an export of more than
+  122,880 rows with a text column (`csv_excel`), blocks of rows could change places, with or without a sort. The
+  rows themselves were right. Other formats were not affected.
 - **A file or query with a column named `_rf_id` keeps its row order.** The Table was ordered by the values of that
   column, or the import was refused when they were text. A Table that was made this way before keeps its order;
   import the file again to get the right one.
