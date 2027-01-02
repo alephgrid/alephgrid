@@ -140,6 +140,8 @@ test("deleting a table says what reads it, and a pivot without its source has tw
   await expect(held.getByRole("button", { name: /^Delete/ })).toHaveCount(0);
   await held.getByRole("button", { name: "Go to Report!G1" }).click();
   await expect(page.locator(".cell-ref")).toHaveText("G1");
+  // The page asks before it clears a cell that it has not read yet (#458).
+  await expect(page.locator(".formula-input")).toHaveValue("=SUM(orders[amount])");
   await page.keyboard.press("Delete");
   await expect.poll(async () => (await ws.call("table_uses", { table: "orders" })).formulas).toEqual([]);
 
