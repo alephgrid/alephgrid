@@ -879,12 +879,8 @@ impl Workbook {
     /// [`Workbook::create_table_from_select`]).
     pub(crate) fn create_table_from_user_query(&mut self, name: &str, q: &crate::reads::Expanded, params: &[QueryParam]) -> Result<u64> {
         let cols = self.db().describe_query(q, params)?;
-        let rest = self.renamed_internals(&cols);
-        let sql = format!(
-            "CREATE TABLE {} AS SELECT (row_number() OVER () - 1)::BIGINT AS {ID}, {ID} * {ORD_GAP} AS {ORD}, {rest} FROM (\n{}\n);",
-            ident(name),
-            q.sql
-        );
+        // The query starts on the second line: the lines that errors name are counted from there.
+        let sql = self.create_by_window(name, &cols, &format!("\n{}\n", q.sql));
         let mut stmt = self.conn.prepare(&sql).map_err(|e| crate::reads::user_error(e.into(), q.lines_before + 1))?;
         sqlpolicy::bind(&mut stmt, params)?;
         stmt.raw_execute().map_err(|e| crate::reads::user_error(e.into(), q.lines_before + 1))?;
@@ -893,26 +889,37 @@ impl Workbook {
         Ok(rows)
     }
 
-    /// `*`, or `* RENAME (…)` for source columns that use an internal name.
+    /// ` RENAME (…)` after a `*`, for source columns that use an internal name; else nothing.
     fn renamed_internals(&self, cols: &[Column]) -> String {
         let renames: Vec<String> = cols
             .iter()
             .filter(|c| is_internal(&c.name))
             .map(|c| format!("{} AS {}", ident(&c.name), ident(&self.free_name(cols, c.name.trim_start_matches('_')))))
             .collect();
-        if renames.is_empty() { "*".to_string() } else { format!("* RENAME ({})", renames.join(", ")) }
+        if renames.is_empty() { String::new() } else { format!(" RENAME ({})", renames.join(", ")) }
+    }
+
+    /// The statement that makes the table `name` from `numbered`, a SELECT of the columns `cols`
+    /// and of `number`, the place of each row from 0. Id and order key both come from `number`,
+    /// which no column of `cols` is called: a column of the source that is called like an id
+    /// would be taken before the id itself.
+    fn create_numbered(&self, name: &str, cols: &[Column], numbered: &str, number: &str) -> String {
+        let (n, renamed) = (ident(number), self.renamed_internals(cols));
+        format!("CREATE TABLE {} AS SELECT {n}::BIGINT AS {ID}, {n}::BIGINT * {ORD_GAP} AS {ORD}, * EXCLUDE ({n}){renamed} FROM ({numbered});", ident(name))
+    }
+
+    /// [`Workbook::create_numbered`] for any SELECT: a streaming row_number() keeps its order.
+    /// There is one window only, which the engine can leave out over a stored table.
+    fn create_by_window(&self, name: &str, cols: &[Column], select: &str) -> String {
+        let number = self.free_name(cols, "_rf_n");
+        self.create_numbered(name, cols, &format!("SELECT (row_number() OVER () - 1)::BIGINT AS {}, * FROM ({select})", ident(&number)), &number)
     }
 
     /// New table from a SELECT, keeping its row order. Source columns that use an internal
     /// name are renamed rather than dropped.
     fn create_table_from_select(&mut self, name: &str, select: &str) -> Result<()> {
         let cols = self.db().describe(select)?;
-        let rest = self.renamed_internals(&cols);
-        // A streaming row_number() keeps the source order.
-        self.conn.execute_batch(&format!(
-            "CREATE TABLE {} AS SELECT (row_number() OVER () - 1)::BIGINT AS {ID}, {ID} * {ORD_GAP} AS {ORD}, {rest} FROM ({select});",
-            ident(name)
-        ))?;
+        self.conn.execute_batch(&self.create_by_window(name, &cols, select))?;
         let rows = self.db().count_rows(name)?;
         storage::register_table(&self.conn, name, rows as i64)
     }
