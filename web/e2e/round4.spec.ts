@@ -108,6 +108,8 @@ for (const [way, go] of WAYS) {
     await setUp(page, "Value and tab", twoTables);
     await hear(page);
     await goToCell(page, "A4");
+    // The person has seen what they replace: the page does not ask.
+    await expect(bar(page)).toHaveValue("3");
     await page.keyboard.type("abc");
     await go(page, "Calc");
     await saidAndKept(page, "orders", "Calc", "A4", "abc", VALUE);
@@ -118,6 +120,8 @@ for (const [way, go] of WAYS) {
     await hear(page);
     const csv = () => server.exportCsv(new URL(page.url()).pathname.split("/")[2], { table: "orders" });
     await goToCell(page, "A4");
+    // The person has seen what they replace: the page does not ask.
+    await expect(bar(page)).toHaveValue("3");
     await page.keyboard.type("77");
     await go(page, "Calc");
     await expect(grid(page, "Calc")).toBeVisible();
@@ -226,6 +230,8 @@ test("another sheet opens at once when the answer to an entry does not come", as
   await expect(at(page)).toHaveText(/^[A-Z]+\d+$/);
   await hear(page);
   await goToCell(page, "A4");
+  // The person has seen what they replace: the page does not ask.
+  await expect(bar(page)).toHaveValue("3");
   await page.keyboard.type("abc");
   hold = true;
   await tab(page, "Calc").click();

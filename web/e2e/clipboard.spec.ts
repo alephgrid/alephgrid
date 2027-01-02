@@ -83,7 +83,8 @@ async function cells(ws: WsClient, sheet: number, rows: number, columns: number)
 /** A cell that holds exactly this text. */
 const textCell = (text: string) => ({ shows: text, holds: text, text: true });
 
-/** Go to `cell` with Mod+G, leaving the grid focused there. */
+/** Go to `cell` with Mod+G, leaving the grid focused there, and wait until the page has read it: about what goes over a
+ *  cell that nobody saw it asks first (unseen.spec.ts). */
 async function go(page: Page, cell: string) {
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+g");
@@ -91,6 +92,7 @@ async function go(page: Page, cell: string) {
   await field.fill(cell);
   await field.press("Enter");
   await expect(page.locator(".cell-ref")).toHaveText(cell);
+  await expect(page.locator(".grid-host [aria-selected=true][aria-colindex]")).toHaveAttribute("aria-label", new RegExp(`^${cell.split(":")[0]}(, [^:]+)?: (?!loading)`));
 }
 
 test("a filtered range copies and pastes only the rows it shows (Mod+A, Mod+C)", async ({ page }) => {
