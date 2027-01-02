@@ -154,7 +154,8 @@ export async function reviewDrafts(workbook: string, t: LinkedTable, rpc: Rpc, d
         return;
       }
       if (status_ === "unknown") status.textContent = reason ?? `It is not known yet whether ${source} took the changes. Alephgrid checks again in a minute; do not send them again until then.`;
-      d = await rpc.call("source_drafts", { table });
+      // Lost with the connection, this says nothing about what was sent.
+      d = await rpc.call("source_drafts", { table }).catch(() => d);
       draw();
       if (status_ === "conflict") status.textContent = d.conflicts ? `Nothing was sent. ${some(d.conflicts, "row")} ${d.conflicts === 1 ? "needs" : "need"} your decision.` : `Nothing was sent. ${source} changed since you typed. ${reason ?? ""}`;
       void done();

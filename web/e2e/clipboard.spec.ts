@@ -83,7 +83,8 @@ async function cells(ws: WsClient, sheet: number, rows: number, columns: number)
 /** A cell that holds exactly this text. */
 const textCell = (text: string) => ({ shows: text, holds: text, text: true });
 
-/** Go to `cell` with Mod+G, leaving the grid focused there. */
+/** Go to `cell` with Mod+G, leaving the grid focused there, and wait until the page has read it: about what goes over a
+ *  cell that nobody saw it asks first (unseen.spec.ts). */
 async function go(page: Page, cell: string) {
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+g");
@@ -91,6 +92,7 @@ async function go(page: Page, cell: string) {
   await field.fill(cell);
   await field.press("Enter");
   await expect(page.locator(".cell-ref")).toHaveText(cell);
+  await expect(page.locator(".grid-host [aria-selected=true][aria-colindex]")).toHaveAttribute("aria-label", new RegExp(`^${cell.split(":")[0]}(, [^:]+)?: (?!loading)`));
 }
 
 test("a filtered range copies and pastes only the rows it shows (Mod+A, Mod+C)", async ({ page }) => {
@@ -459,6 +461,8 @@ test("HTML pasted into a table keeps its raw values", async ({ page }) => {
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.getByRole("grid", { name: "Sheet t" })).toBeVisible();
   await page.locator(".grid-host").focus();
+  // The person has seen what it goes over: the page does not ask.
+  await expect(page.locator(".formula-input")).toHaveValue("a");
   // The displayed "$1,234.50" would not fit a number column; its raw 1234.5 does.
   await paste(page, "b\t$1,234.50", `<table><tr><td>b</td><td class=xl65 x:num="1234.5" style="font-weight:700">$1,234.50</td></tr></table>`);
   await expect.poll(async () => (await ws.call("query", { sql: "SELECT label, amount FROM t" })).rows).toEqual([["b", 1234.5]]);
@@ -471,7 +475,8 @@ test("HTML pasted into a table keeps its raw values", async ({ page }) => {
 test("a paste while the table is still opening waits for it; a paste with nowhere to go says so", async ({ page }) => {
   await recordClipboard(page);
   const wb = await server.createWorkbook("Opening paste"), ws = await server.connect(wb);
-  await ws.call("create_table_from_query", { name: "t", sql: "SELECT 'a' AS label, 1.0::DOUBLE AS amount" });
+  // An empty record: over a full one that nobody saw the page asks first (unseen.spec.ts).
+  await ws.call("create_table_from_query", { name: "t", sql: "SELECT NULL::VARCHAR AS label, NULL::DOUBLE AS amount" });
   await ws.call("add_formula_column", { table: "t", name: "twice", formula: "amount * 2" });
   // Hold the records of the Table until the paste has been made.
   let release!: () => void;
@@ -846,6 +851,36 @@ test("refused pastes and cuts change nothing and say why at the cell", async ({ 
   await paste(page, await copied(page));
   await expect(page.locator(".grid-note")).toContainText("hidden rows or columns");
   await unchanged();
+  ws.close();
+});
+
+test("cells that were cut and that somebody else moved since are not moved to another place; cut again they are", async ({ page }) => {
+  await recordClipboard(page);
+  const wb = await server.createWorkbook("Moved after the cut"), ws = await server.connect(wb);
+  await ws.call("sheet_create", { name: "Data" });
+  await ws.call("sheet_set", { sheet: 0, inputs: ["Rent", "Food", "Gas", "Water"].map((value, row) => ({ row, column: 0, value })) });
+  const selected = page.locator("[role=gridcell][aria-selected=true]");
+  const cut = async () => { await page.keyboard.press("ControlOrMeta+x"); await expect(page.locator(".toast", { hasText: "Cut." })).toBeVisible(); };
+  /** What is in column A, and in D1. */
+  const now = async () => { const got = await cells(ws, 0, 5, 4); return [[0, 1, 2, 3, 4].map((r) => got.display(r, 0)), got.display(0, 3)]; };
+  await page.goto(`${server.url}/w/${wb}`);
+  await expect(page.locator(".cell-ref")).toHaveText("A1");
+  await go(page, "A3");
+  await expect(selected).toHaveAttribute("aria-label", "A3: Gas");
+  await cut();
+  await ws.call("sheet_insert_rows", { sheet: 0, at: 1, count: 1 });
+  // The page has read it: Food is where Gas was.
+  await expect(selected).toHaveAttribute("aria-label", "A3: Food");
+  await go(page, "D1");
+  await paste(page, await copied(page));
+  await expect(page.locator(".grid-note")).toContainText("Nothing was moved: rows, columns or cells of the sheet were");
+  expect(await now()).toEqual([["Rent", "", "Food", "Gas", "Water"], ""]);
+  await go(page, "A4");
+  await expect(selected).toHaveAttribute("aria-label", "A4: Gas");
+  await cut();
+  await go(page, "D1");
+  await paste(page, await copied(page));
+  await expect.poll(now).toEqual([["Rent", "", "Food", "", "Water"], "Gas"]);
   ws.close();
 });
 
