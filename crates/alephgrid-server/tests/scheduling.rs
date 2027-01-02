@@ -359,6 +359,7 @@ async fn a_sql_function_in_a_cell_is_worked_out_on_its_own_thread() {
     let server = TestServer::start(dir.path()).await;
     let wb = server.create_workbook("functions").await;
     let mut ws = server.ws(&wb).await;
+    ws.ok("sheet_create", json!({ "name": "S" })).await;
     let definition = json!({ "name": "TWICE", "kind": "sql", "arguments": ["v"], "source": "v * 2", "documentation": "", "tests": [] });
     ws.ok("publish_function", json!({ "definition": definition })).await;
     let id = ws.send("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 0, "value": "=TWICE(21)" }] })).await;
