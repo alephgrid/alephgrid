@@ -380,3 +380,63 @@ fn a_deleted_sheet_comes_back_after_the_other_one_is_renamed_by_hand() {
     // These went along with the sheet when it was renamed by hand, as the words say.
     assert_eq!(["A1", "A2"].map(|cell| now[&format!("Front!{cell}")].0.as_str()), ["=Other!A1*2", "=Other!A1*3"]);
 }
+
+/// Three columns of numbers, and a formula over the Table and two of them.
+fn tens(wb: &mut Workbook) -> anyhow::Result<()> {
+    let cells: Vec<(String, String)> = (1..=5).flat_map(|r| [("A", 1), ("B", 10), ("C", 100)].map(|(c, by)| (format!("{c}{r}"), (r * by).to_string()))).collect();
+    sheet(wb, "Plan", &cells.iter().map(|(cell, value)| (cell.as_str(), value.as_str())).collect::<Vec<_>>())?;
+    sheet(wb, "Front", &[("A1", "=SUM(goods[x],Plan!B2:B3)")])
+}
+
+const EDGES: &[Stored] = &[
+    stored!("edge_column", tens, None),
+    stored!("edge_rows", tens, None),
+    stored!("edge_first", tens, None),
+    stored!("edge_last", tens, None),
+    stored!("v060_edge_column", tens, None),
+    stored!("v060_edge_rows", tens, None),
+    stored!("v060_edge_first", tens, None),
+    stored!("v060_edge_last", tens, None),
+];
+
+/// The edge of a range was deleted with its row or column, and the formula kept its address. Undo would put that on
+/// other cells. It is refused, and the words lead back to the start. What is entered after the deletion is right.
+#[test]
+fn a_range_that_lost_its_edge_in_an_earlier_version() {
+    each(EDGES, |case| {
+        let before = sound(all(&mut made(&[case.before]).wb));
+        for opens in [false, true] {
+            let mut t = case.open();
+            let deletion = latest(&t.wb, "local");
+            let closed = all(&mut t.wb);
+            let was = fingerprint(&t.wb);
+            let why = flip(&mut t.wb, "local", None, false).map_or_else(|e| format!("{e:#}"), |done| format!("it is done, and Front!A1 is {done:?}"));
+            assert!(why.contains(" cannot be undone: the formula in Front!A1 may have read cells that it took away") && why.contains("Clear that cell"), "{why}");
+            assert!(fingerprint(&t.wb) == was, "something changed: {why}");
+            // A change beside it does not hide that.
+            put(&mut t.wb, index_of(&t.wb, "Front"), &[("F9", "1")]).unwrap();
+            assert!(flip(&mut t.wb, "local", Some(deletion), false).is_err(), "typed beside it: {:?}", closed.get("Front!A1"));
+            // As the words say.
+            let front = index_of(&t.wb, "Front");
+            put(&mut t.wb, front, &[("A1", ""), ("F9", "")]).unwrap();
+            if opens {
+                t.reopen();
+            }
+            flip(&mut t.wb, "local", Some(deletion), false).unwrap().unwrap();
+            put(&mut t.wb, front, &[("A1", "=SUM(goods[x],Plan!B2:B3)")]).unwrap();
+            let wrong = differ(&before, &all(&mut t.wb), &[""]);
+            assert!(wrong.is_empty(), "{} wrong\n    {}", wrong.len(), wrong.join("\n    "));
+        }
+    });
+}
+
+/// A formula that was entered after that, over the cells at the same place, goes along with them.
+#[test]
+fn a_range_entered_after_an_earlier_version_deleted_a_row() {
+    let mut t = EDGES[2].open();
+    let (deletion, front) = (latest(&t.wb, "local"), index_of(&t.wb, "Front"));
+    put(&mut t.wb, front, &[("A1", "=SUM(goods[x],Plan!B2:B3)")]).unwrap();
+    assert_eq!(all(&mut t.wb)["Front!A1"], ("=SUM(goods[x],Plan!B2:B3)".to_string(), "130".to_string()));
+    flip(&mut t.wb, "local", Some(deletion), false).unwrap().unwrap();
+    assert_eq!(all(&mut t.wb)["Front!A1"], ("=SUM(goods[x],Plan!B3:B4)".to_string(), "130".to_string()));
+}

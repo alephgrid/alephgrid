@@ -61,4 +61,11 @@ these three itself, `Front!A1` is `=Other!A1*2` (1000), `=Sheet1!A1*2` (`#REF!`)
 | name | the name `factor` of `Front` is `=Plan!$A$2` (2), `Front!A1 =factor*10`; `Front` deleted, `Plan` renamed to "Old" |
 | pasted | `Front!A1 =SUM(goods[x])*Plan!A1` (60), `Front!B1 =Plan!A3*1` (3), `Front!C1 =SUM(goods[x],Plan!A3:A4)` (67); `Plan!A1` cut and pasted over `Plan!A3` |
 | pasted_over | `Front!A1 =SUM(goods[x])*Plan!A1` (60), `Front!A2 =SUM(goods[x])*Plan!A3` (180); the same paste, then text typed over `Front!A1`. 0.7.0 brings `Front!A2` back as `=SUM(goods[x])*Plan!A1` (60) |
+| edge_column | `Plan!A1:C5` holds 1 to 5, 10 to 50 and 100 to 500, `Front!A1 =SUM(goods[x],Plan!B2:B3)` (110); column B of `Plan` deleted |
+| edge_rows | the same; rows 2 and 3 deleted |
+| edge_first | the same; row 2 deleted |
+| edge_last | the same; row 3 deleted |
 | replaced | `Report!A1` 7, `Other!A1` 500, `Front!A1 =Report!A1*2` (14), `Front!A2 =Other!A1*3`; `Report` deleted, `Other` renamed to "Report" |
+
+In the four `edge_` files the formula kept its address and shows an error. Undo in these releases puts it on other cells:
+`C2:C3` (560), `B4:B5` (150), `B3:B4` (130) and `B2:B4` (150).

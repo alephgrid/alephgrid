@@ -476,6 +476,62 @@ fn a_sheet_comes_back_after_another_one_had_its_name() {
     });
 }
 
+/// The deleted sheet is back, and another one is to get its name back that it had meanwhile. The words say to redo the
+/// deletion. Whoever does that can undo both names then, and the deletion.
+#[test]
+fn a_sheet_is_back_while_another_one_wants_its_name_again() {
+    for opens in [false, true] {
+        let mut t = book();
+        SPAN_OUT.run(&mut t.wb, "ana").unwrap();
+        let start = sound(here(&mut t.wb));
+        REPORT_OUT.run(&mut t.wb, "ana").unwrap();
+        let deletion = latest(&t.wb, "ana");
+        OTHER_TO_REPORT.run(&mut t.wb, "ana").unwrap();
+        let first = latest(&t.wb, "ana");
+        Change("sheet_rename", |wb| rename(wb, "Report", "Away")).run(&mut t.wb, "ana").unwrap();
+        let second = latest(&t.wb, "ana");
+        flip(&mut t.wb, "ana", Some(deletion), false).unwrap().unwrap();
+        let was = fingerprint(&t.wb);
+        let why = format!("{:#}", flip(&mut t.wb, "ana", Some(second), false).unwrap_err());
+        assert!(why.starts_with("“rename sheet” cannot be undone: there is a sheet called “Report” again. Redo “delete sheet” first."), "{why}");
+        assert!(fingerprint(&t.wb) == was, "something changed");
+        for (step, redo) in [(deletion, true), (second, false), (first, false), (deletion, false)] {
+            if opens {
+                t.reopen();
+            }
+            flip(&mut t.wb, "ana", Some(step), redo).unwrap().unwrap();
+        }
+        same_as(&start, &mut t, "all undone");
+    }
+}
+
+/// Ben adds a sheet with the name of the deleted one, a formula is entered that reads it, and he deletes it too. The
+/// formula would read the first sheet when that comes back.
+#[test]
+fn a_formula_entered_for_another_sheet_of_that_name() {
+    for (place, text) in [("E1", "=Report!A1*100"), ("E1", "=SUM(goods[n],Report!A1:A2)")] {
+        for opens in [false, true] {
+            let mut t = book();
+            TABLES_OUT.run(&mut t.wb, "ana").unwrap();
+            SPAN_OUT.run(&mut t.wb, "ana").unwrap();
+            let start = sound(here(&mut t.wb));
+            REPORT_OUT.run(&mut t.wb, "ana").unwrap();
+            NEW_REPORT.run(&mut t.wb, "ben").unwrap();
+            t.wb.acting_as("ben", |wb| wb.mutating("sheet_set", None, |wb| type_in(wb, "Front", &[(place, text)]))).unwrap();
+            REPORT_OUT.run(&mut t.wb, "ben").unwrap();
+            if opens {
+                t.reopen();
+            }
+            let why = turn(&mut t, "ana", false).unwrap_err();
+            assert!(why.contains("formulas that read “Report” were written since (“edit”), when another sheet was called that"), "{text}: {why}");
+            for who in ["ben", "ben", "ben", "ana"] {
+                turn(&mut t, who, false).unwrap_or_else(|why| panic!("{text}: {who}: {why}"));
+            }
+            same_as(&start, &mut t, "all undone");
+        }
+    }
+}
+
 /// An earlier version gave the sheet of a Table the name of a deleted one. What waited for that reads the Table since
 /// then, and its step says nothing about it.
 #[test]
