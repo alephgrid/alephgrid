@@ -1932,7 +1932,11 @@ async fn issue_393_one_data_table_does_not_make_a_large_workbook_inexact() {
     let plan = planned(&mut ws).await;
     // F1 to F300100, each its row and H1.
     ws.ok("sheet_set", json!({ "sheet": plan, "inputs": [{ "row": 0, "column": 7, "value": "1000" }, { "row": 0, "column": 5, "value": "=ROW()+$H$1" }] })).await;
-    ws.ok("sheet_fill", json!({ "sheet": plan, "area": { "row": 0, "column": 5, "rows": 300_100, "columns": 1 }, "direction": "down" })).await;
+    // In three parts: one fill of 300,100 rows can run past the 30 seconds of a request on a slow machine
+    // (seen twice on the Windows check). Each part starts at the last filled row.
+    for (row, rows) in [(0, 100_100), (100_099, 100_001), (200_099, 100_001)] {
+        ws.ok("sheet_fill", json!({ "sheet": plan, "area": { "row": row, "column": 5, "rows": rows, "columns": 1 }, "direction": "down" })).await;
+    }
     ws.ok("sheet_set", json!({ "sheet": plan, "inputs": [{ "row": 0, "column": 7, "value": "2000" }] })).await;
     let mut mcp = agent(&server, &wb).await;
     let args = json!({ "workbook": wb, "sheet": "Plan", "range": "F1:F3" });

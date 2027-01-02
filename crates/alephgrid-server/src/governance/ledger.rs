@@ -1147,7 +1147,8 @@ pub fn command(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         "export" => {
-            let data = PathBuf::from(flag("--data-dir").unwrap_or_else(|| "./alephgrid-data".into()));
+            let named = || std::env::var_os("ALEPHGRID_DATA_DIR").filter(|dir| !dir.is_empty());
+            let data = flag("--data-dir").map(Into::into).or_else(named).map_or_else(crate::data_folder::default, PathBuf::from);
             let format = flag("--format").unwrap_or_else(|| "jsonl".into());
             let control = data.join(".control");
             let store = Store::open(&control.join("control.duckdb")).context("open the control database (stop the server first, or use GET /api/admin/receipts)")?;

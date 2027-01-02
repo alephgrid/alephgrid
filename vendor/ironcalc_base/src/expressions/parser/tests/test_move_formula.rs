@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::expressions::parser::move_formula::{move_formula as mf, MoveContext};
+use crate::expressions::parser::stringify::to_localized_string;
 use crate::expressions::parser::tests::utils::new_parser;
 use crate::expressions::parser::Node;
 use crate::expressions::types::{Area, CellReferenceRC};
@@ -10,7 +11,15 @@ use crate::locale::get_default_locale;
 fn move_formula(node: &Node, context: &MoveContext) -> String {
     let locale = get_default_locale();
     let language = get_default_language();
-    mf(node, context, locale, language)
+    // A formula in which no reference changes is not printed
+    mf(node, context, locale, language).unwrap_or_else(|| {
+        let cell = CellReferenceRC {
+            sheet: context.source_sheet_name.to_string(),
+            row: context.row,
+            column: context.column,
+        };
+        to_localized_string(node, &cell, locale, language)
+    })
 }
 
 #[test]
@@ -558,7 +567,7 @@ fn test_move_formula_misc() {
             moved_to: None,
         },
     );
-    assert_eq!(t, "P15*(-N15)*SUM(A1,X9,$N$15)");
+    assert_eq!(t, "P15*-N15*SUM(A1,X9,$N$15)");
 
     let node = parser.parse("IF(F5 < -D5, X9 & F5, FALSE)", context);
     let t = move_formula(

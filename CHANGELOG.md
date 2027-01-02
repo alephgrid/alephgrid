@@ -6,6 +6,34 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Fixed
+
+- **What-if tools no longer show numbers that did not follow the value they stand for** (#443). Goal seek, data
+  tables, scenario reports and the solver try values on a copy of the sheets. There, what a formula takes from a
+  Table kept its present value. So a result that depends on the tried cell through a Table was wrong, with no mark.
+  Now goal seek, the solver and a new data table refuse such a result and name the cell. A scenario report says
+  `not worked out` and why. A data table that you already have keeps its numbers, marked as out of date, and the list of
+  data tables gives the reason. This version also marks such data tables of earlier versions when you open the workbook.
+  The same goes for results of another data table and for the cells of a pivot table. A formula over a Table and a
+  pivot table that go by a marked result of a data table are marked now too, and so is what reads them. The
+  advanced filter refuses a criteria formula that reads a Table: it compared with an error or with empty cells.
+- **Data tables and pivot tables that read each other follow in one change, however many there are** (#446). A pivot
+  table over the results of a data table showed the numbers from before the last change, with no mark, until
+  something else changed. So did the later ones in a row of more than four pivot tables.
+- **A data table follows every cell that its formula goes by.** It kept old numbers, with no mark, when the cell stood
+  beside a total over a Table, as `D2` in `=SUM(big[amount])*D2`, or was reached with `INDIRECT` or `OFFSET`. A data
+  table with one of these two functions on the way is now worked out again with every change.
+- **A pivot table over a Table follows when the Table changes twice in one step.** A calculated column can read a cell
+  that goes by another pivot table or a data table. Then the pivot table kept an old total, with no mark. This was
+  wrong in 0.7.0 and before as well.
+- **A data table or pivot table that reads its own numbers is marked as out of date.** Its numbers grew
+  with every change, with no mark. It follows again when the formulas allow it. This is found too when `INDIRECT` or
+  `OFFSET` hides it and random numbers are on the way.
+- **A SQL function or query that needs something Alephgrid does not have says so.** It told you to install an
+  extension of the database, which nobody can do here.
+
+## 0.7.1-rc.1 - 2027-01-02
+
 ### Read before upgrading
 
 - **Back up first.** The storage format of workbooks stays at 14, so no copy is made at the first open. To go
@@ -15,6 +43,52 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   formulas. Where this version shows `#REF!` because the cell cannot be told, an earlier version can show a
   wrong number again. A change made there can also cost a formula over a Table on a hidden sheet the address of
   a cell it reads. Back in this version it shows `#REF!`, and you have to enter that address again.
+- **If a package manager installed Alephgrid, look where your workbooks are.** If there is an `alephgrid-data` in
+  the folder that holds the program, stop Alephgrid and move it to your home folder before you upgrade. The
+  package manager can delete it with the program. If your home folder has an `alephgrid-data` already, leave that
+  one there. Move the one beside the program to another place, and start Alephgrid with `--data-dir`. Do not mix
+  the two.
+
+- **Some formulas on sheets may have lost brackets, and this version cannot bring them back.** See the first
+  entry under Fixed. A workbook from 0.7.0 or earlier opens with the numbers it showed. But if the brackets are
+  gone from the file, the next change works out the formula without them, and the number can change.
+  **Look for these formulas** on your sheets, also in workbooks that were made from an imported file:
+  - a percent sign after a reference or a function that follows an operator, such as `=A1+B1%`, if you
+    meant `=(A1+B1)%`. The same with `-`, `*`, `/`, `^`, `&` and comparisons.
+  - `&` and a comparison together, such as `=A1&B1=C1`, if you meant `=A1&(B1=C1)`.
+  - two comparisons, such as `=A1<B1=C1`, if you meant `=A1<(B1=C1)`.
+  - `&` together with `+`, `-`, `*` or `/`, such as `=A1+B1&C1`, if you meant `=A1+(B1&C1)`.
+  - **in a workbook where cells were cut and pasted before**, on any sheet: also brackets after a minus, beside
+    `^`, and around a sum that is joined with `+` or `-`. Examples are `=10-A1-B1`, if you meant `=10-(A1-B1)`,
+    and `=A1+B1^2`, if you meant `=(A1+B1)^2`. These already show the wrong number.
+
+  If brackets are missing, type the formula again. It then keeps them. If the cut is still among the steps, Undo
+  brings them back too. Then cut again. Do not use Redo: it brings back the formulas without brackets.
+- **After you undo a step that was made before the upgrade, check the formulas it brings back.** An earlier
+  version may have recorded them without their brackets, and Undo then brings them back that way. For example,
+  `=(A1+B1)%` can come back as `=A1+B1%` and show 2.03 in place of 0.05. Type such a formula again. Steps that
+  you make in this version are not concerned.
+- **Some formulas may read the wrong cell, if you cut a block and pasted it over a part of its old place**, for
+  example one row or one column further. See the third entry under Fixed. This version cannot tell which
+  formulas these are. Look at the formulas in such a block, and correct the addresses that went too far.
+
+### What behaves differently
+
+- **New workbooks are no longer kept in a folder that a package manager deletes.** On Windows, a double-click on
+  the program starts it in the program's own folder, and its workbooks were kept there. A package manager can
+  delete that folder with the program, and every workbook in it. Now Alephgrid notices when it is started in a
+  folder of Scoop, winget, Homebrew, npm or a Python package manager such as uv or pipx. New workbooks then go to
+  `alephgrid-data` in your home folder, and Alephgrid says so. An `alephgrid-data` beside the program stays in
+  use, with a warning. Everywhere else nothing changes, also for a zip that you unpacked yourself
+  ([more](docs/OPERATIONS.md#where-workbooks-are-kept)).
+- **`alephgrid receipts export` reads `ALEPHGRID_DATA_DIR`**, as the server does. `--data-dir` still wins.
+- **The terminal is quieter on your own computer.** It no longer prints lines such as `allocation ready` for
+  every workbook. Warnings stay. To see all lines again, set `RUST_LOG=alephgrid=info`. Nothing changes on a
+  server with accounts.
+- **`docker-compose.yml` in the repository now opens port 7878 to the same computer only.** Before, every
+  computer on the network could reach it, without HTTPS. If yours is used from other computers, put HTTPS in
+  front of it, as [deploy/team](deploy/team/compose.yaml) does. If you move to deploy/team, you start with new,
+  empty volumes, and must [restore a backup](docs/OPERATIONS.md#restore) there.
 
 ### Security
 
@@ -25,6 +99,24 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Fixed
 
+- **A formula on a sheet keeps its brackets** (#457). In 0.7.0 and earlier, some brackets were left out when a
+  sheet was saved, and the formula then meant something else. With 2 in A1 and 3 in B1, `=(A1+B1)%` showed 0.05.
+  After a sheet was added it showed 2.03. The same happened after a restart and a change, after a row or a
+  column was put in, and in an exported or imported file. Nothing marked the wrong number. Two formulas that
+  differed only by such brackets could also show the same result at once. Concerned were a percent sign after
+  brackets, a comparison in brackets beside `&` or another comparison, and `&` in brackets beside `+`, `-`, `*`
+  or `/`. Now what is saved is read as the same formula. Brackets that change no number, as in `=A1+(B1+C1)`,
+  stay too.
+- **Cutting and pasting a cell no longer changes formulas that do not read it** (#459). In 0.7.0 and earlier it
+  took brackets out of formulas on every sheet of the workbook. `=10-(A1-B1)` became `=10-A1-B1` and went from
+  11 to 5, and `=(A1+B1)^2` became `=A1+B1^2`. Nothing marked it. Now a cut changes only the addresses of the
+  cells that moved. Undo of such a cut, if it is still among the steps, brings the formulas back.
+- **A block that is cut and pasted over a part of its old place keeps its formulas right** (#460). In 0.7.0 and
+  earlier, an address in the block could move twice. With `=F1*100` in H1, F1:H1 cut and pasted one column to the
+  right gave `=H1*100` and not `=G1*100`. That showed a wrong number with no mark, or `#CIRC!`. Now each address
+  moves once.
+- **A formula over a Table that fills several cells stays as it is when a cell is cut and pasted** (#451). It
+  showed `#ERROR!`. So did formulas with a list in braces, such as `=SUM({1,2,3})`.
 - **Hiding works again for every sheet: formulas on a hidden sheet are calculated like all others** (#393).
   The refusals of 0.7.0 are gone, also those of Undo and Redo. In 0.7.0 and earlier, a formula over
   a Table was not worked out again while its sheet was hidden. A cell on another sheet that showed the
@@ -80,30 +172,6 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - While a cell waits for its new result, cells and rows of Tables that read it through a hidden sheet are
     marked too, and an agent is told so. (#395)
   - A column that a formula on a hidden sheet reads can no longer be deleted, as with a visible sheet.
-
-- **What-if tools no longer show numbers that did not follow the value they stand for** (#443). Goal seek, data
-  tables, scenario reports and the solver try values on a copy of the sheets. There, what a formula takes from a
-  Table kept its present value. So a result that depends on the tried cell through a Table was wrong, with no mark.
-  Now goal seek, the solver and a new data table refuse such a result and name the cell. A scenario report says
-  `not worked out` and why. A data table that you already have keeps its numbers, marked as out of date, and the list of
-  data tables gives the reason. This version also marks such data tables of earlier versions when you open the workbook.
-  The same goes for results of another data table and for the cells of a pivot table. A formula over a Table and a
-  pivot table that go by a marked result of a data table are marked now too, and so is what reads them. The
-  advanced filter refuses a criteria formula that reads a Table: it compared with an error or with empty cells.
-- **Data tables and pivot tables that read each other follow in one change, however many there are** (#446). A pivot
-  table over the results of a data table showed the numbers from before the last change, with no mark, until
-  something else changed. So did the later ones in a row of more than four pivot tables.
-- **A data table follows every cell that its formula goes by.** It kept old numbers, with no mark, when the cell stood
-  beside a total over a Table, as `D2` in `=SUM(big[amount])*D2`, or was reached with `INDIRECT` or `OFFSET`. A data
-  table with one of these two functions on the way is now worked out again with every change.
-- **A pivot table over a Table follows when the Table changes twice in one step.** A calculated column can read a cell
-  that goes by another pivot table or a data table. Then the pivot table kept an old total, with no mark. This was
-  wrong in 0.7.0 and before as well.
-- **A data table or pivot table that reads its own numbers is marked as out of date.** Its numbers grew
-  with every change, with no mark. It follows again when the formulas allow it. This is found too when `INDIRECT` or
-  `OFFSET` hides it and random numbers are on the way.
-- **A SQL function or query that needs something Alephgrid does not have says so.** It told you to install an
-  extension of the database, which nobody can do here.
 
 ### Known issues
 

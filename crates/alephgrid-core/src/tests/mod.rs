@@ -14,6 +14,7 @@ mod gridfeatures;
 mod hiddensheets;
 mod pagesetup;
 mod pivots;
+mod formulaprint;
 mod formulas;
 mod import;
 mod integrity;

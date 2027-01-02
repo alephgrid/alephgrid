@@ -1,9 +1,31 @@
 # Operating Alephgrid
 
 A single `alephgrid` process serves the UI and the API. All state lives in one data directory
-(`--data-dir`, default `./alephgrid-data`). No other service is required. The guarantees behind
+(`--data-dir`, usually `./alephgrid-data`). No other service is required. The guarantees behind
 these steps are in [DURABILITY.md](DURABILITY.md), the security model in [SECURITY.md](SECURITY.md)
 and roles in [TEAMS.md](TEAMS.md).
+
+## Where workbooks are kept
+
+Alephgrid prints the folder in use after "Data:" when it starts. You can name one with `--data-dir` or
+`ALEPHGRID_DATA_DIR`. If you name none, it is `alephgrid-data` in the folder where you start Alephgrid.
+
+There is one exception. Scoop, winget, Homebrew, npm and the Python package managers keep each program
+in a folder of their own. They can delete that folder, and everything in it, when they update or remove
+the program. On Windows, a double-click on the program starts Alephgrid in that folder. When it is started
+there:
+
+- **New workbooks** go to `alephgrid-data` in your home folder, and Alephgrid says so.
+- **An `alephgrid-data` in the package manager's folder** stays in use, and Alephgrid prints a warning. Do
+  what the warning says before you update or remove Alephgrid.
+- **If that `alephgrid-data` is a link to another place**, Alephgrid uses it as it is.
+
+Alephgrid never moves workbooks itself. To move them, stop Alephgrid and move the whole folder. If there is
+an `alephgrid-data` in the new place, do not replace it, and do not mix the two: choose another place, and
+start Alephgrid with `--data-dir`.
+
+Alephgrid knows the folders of package managers by their names and by what is beside them. If you told one to
+put the program into a folder with a name of your own, name a data folder too.
 
 ## What is in the data directory
 
@@ -53,6 +75,10 @@ JSON object per line for a log collector; the default `text` is for people. Leve
 `RUST_LOG` (default `alephgrid=info,tower_http=warn`; `tower_http=debug` adds one line per
 request with its status and latency).
 
+- On a person's own computer (`--auth local`, reached from that computer only and without a public URL)
+  the text log leaves out most information lines, such as `allocation ready`. Warnings stay, and so do
+  files opened at the start, backups and updates of stored files. The diagnostics bundle keeps every
+  line. To see them in the terminal, set `RUST_LOG=alephgrid=info`.
 - Every response carries an `x-request-id` header. A proxy's own id is kept when it is short
   and plain (letters, digits, `-`, `_`, `.`, at most 64); otherwise the server makes one.
 - Lines written while handling a request carry a `request` span with `request_id`, `method`
@@ -387,7 +413,7 @@ Ready-made Compose files:
 | --- | --- |
 | [deploy/localhost/compose.yaml](../deploy/localhost/compose.yaml) | one person: no sign-in, published on `127.0.0.1:7878` only, other host names refused, a daily backup into a volume |
 | [deploy/team/compose.yaml](../deploy/team/compose.yaml) | a team: accounts, HTTPS through Caddy with `ALEPHGRID_PUBLIC_URL`, health checks on `/readyz`, memory and CPU limits, settings from `.env` ([.env.example](../deploy/team/.env.example)), backups every 6 hours into a backups volume |
-| [docker-compose.yml](../docker-compose.yml) | building the image from a checkout, with backups every 6 hours |
+| [docker-compose.yml](../docker-compose.yml) | building the image from a checkout: accounts, published on `127.0.0.1:7878` only, backups every 6 hours |
 
 Both images set `HEALTHCHECK` to `alephgrid health`. In the team setup Caddy starts once
 Alephgrid is healthy; JSON logs go to `docker compose logs alephgrid`. The server's DuckDB
