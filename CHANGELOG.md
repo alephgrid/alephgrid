@@ -92,8 +92,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     value up. If you leave the workbook while the question is there, the page asks first.
   - The question goes when you enter something else in its cell. Before, it stayed, and *Overwrite* then put the
     older value over the newer one.
-  - *Undo* and *Redo* that you press while a change is still being saved are for that change. When it is refused,
-    they do nothing and say so. They do not take back something older.
+  - *Undo* and *Redo* that you press while a typed value, *Delete*, a paste or a fill is still being saved are for
+    that change. When it is refused, they do nothing and say so. They do not take back something older.
   - After *Overwrite* the keyboard is in the cells again. Before, what you typed next went nowhere.
 
 ### Known issues
@@ -114,6 +114,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - After you sort ordinary cells or press Undo, rows far down show their old values for a moment. What you type there
   is not saved at once. The page asks, and says that somebody else changed the cell, although you did. What you
   paste there replaces the value without a question. Undo brings it back. (#485)
+- *Undo* takes back an older change when you press it right after you entered a column name that is refused, or a
+  formula beside a Table, also one without a mistake. (#495)
+- When you enter a formula with a mistake, press Undo and type at once, what you type goes into the formula, which is
+  open again in its cell. (#496)
 
 ## 0.7.1-rc.1 - 2027-01-02
 
