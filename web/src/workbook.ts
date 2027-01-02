@@ -230,7 +230,7 @@ function without(e: GridEdit): GridEdit {
 }
 /** The person was told that somebody else changed the cells of these entries. So an entry made over one of them
  *  is not asked about that again. */
-const asked = (edits: GridEdit[]): void => { for (const { write } of edits) if (write) write.base = undefined; };
+const asked = (edits: GridEdit[]): void => { for (const { write } of edits) if (write) { write.base = undefined; write.asked = true; } };
 
 /** No workbook has this many sheets. */
 const NO_SHEET = 4_000_000_000;
@@ -4063,14 +4063,14 @@ export class WorkbookScreen {
         continue;
       }
       const clears = e.value === null;
-      // What was never sent left the cell as it was. So did what was refused.
-      while (w.over && (w.state === "unsent" || (clears && w.state === "refused"))) w = w.over;
+      // What was never sent left the cell as it was. So did what was refused with the one under it.
+      while (w.over && (w.state === "unsent" || (clears && w.state === "refused" && w.over.state === "refused"))) w = w.over;
       const base = w.state === "saved" ? told(w.text) : w.base, now: GridEdit = { ...e, over: undefined, base };
       if (w.state === "refused") {
         if (w.text === undefined) return "the paste or fill made over this cell just before was refused.";
-        if (!clears || base !== undefined) return "the entry made in this cell just before was refused.";
-        // It was refused for what the cell holds (see `asked`). Delete was pressed before the person saw that, so it is
-        // asked about in its turn.
+        if (!clears || !w.asked) return "the entry made in this cell just before was refused.";
+        // It was refused for what the cell holds. Delete was pressed before the person saw that, so it is asked about in
+        // its turn.
         out.push({ ...now, base: null, since: NEVER });
         continue;
       }

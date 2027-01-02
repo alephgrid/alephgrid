@@ -33,6 +33,8 @@ export interface Write {
   base?: CellValue;
   over?: Write;
   state?: "saved" | "refused" | "unsent";
+  /** It was refused for what the cell holds, and the person was told. */
+  asked?: boolean;
   /** The revision it was saved as. */
   at?: number;
 }
