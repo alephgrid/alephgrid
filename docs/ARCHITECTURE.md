@@ -189,9 +189,10 @@ A view is `(table, sort keys, filters)`.
 * Materializations and position indexes are caches stamped with the table's structure
   generation, read in the same snapshot as the data; a stale one is rebuilt on next use, so a read
   never mixes an old order with new rows. Readers that need the same position index at once share one
-  build. A change never waits for it: it builds its own if it needs one, and shares it after the
-  commit. Unused materializations expire (`--view-ttl`) and are
-  rebuilt transparently; scratch tables are dropped when nothing references them.
+  build. The writer's own connection never waits for it: a change builds its own if it needs one, and
+  shares it after the commit. Reads that a write job makes through a reader connection can wait for the
+  build of another reader. Unused materializations expire (`--view-ttl`) and are rebuilt transparently;
+  scratch tables are dropped when nothing references them.
 * Row inserts or deletes and schema changes make views on that table stale (rebuilt on next use).
   The server broadcasts `table_changed` so other clients refresh. A rename rewrites open
   views' column references; references to dropped columns are removed.

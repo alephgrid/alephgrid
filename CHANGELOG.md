@@ -33,14 +33,15 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Faster
 
-- **A large Table with deleted or inserted rows shows its first page sooner, and with much less memory.** To find a
-  row by its place, Alephgrid needs to know how many rows stand before it. It sorted the whole Table for that. Now it
-  counts. We timed the database statement alone, on a large machine with 16 processors, on a Table with its rows
-  in stored order: 100 million rows took 0.23 s and 333 MB instead of 0.98 s and 2.8 GB, and 1 billion rows took
-  2.2 s and 2.3 GB instead of 8.9 s and 26.7 GB. These are not times of the whole program, and a laptop has
-  not been measured yet. With a few million rows the gain is small. Windows and agents that ask for the same
-  Table at once now share one count. Editing a cell, adding rows at the end and deleting records by id no longer
-  need it.
+- **Alephgrid finds the place of a row in a large Table with deleted or inserted rows with less work.** For that it
+  needs to know how many rows stand before each part of the Table. It sorted the whole Table to find out. Now it
+  counts. The time of a page has not been measured yet, on a laptop or elsewhere. What we timed is an early form of
+  the database statement behind it, alone, on a machine with 16 processors. The Table had all its rows in
+  stored order; such a Table does not need the count itself. There 100 million rows took 0.23 s and 333 MB
+  instead of 0.98 s and 2.8 GB, and 1 billion rows took 2.2 s and 2.3 GB instead of 8.9 s and 26.7 GB. With a few
+  million rows the gain is small. Windows that ask for the same Table at once now share one count. Adding
+  rows at the end, and editing a cell or deleting rows that are named by their record, no longer need it. An edit that
+  names rows by their place, as an agent's does, still does.
 
 ### Known issues
 
