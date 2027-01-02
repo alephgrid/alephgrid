@@ -576,8 +576,9 @@ fn time_to_place_records_far_apart() {
         assert_eq!(read.len(), parts.len(), "one scan for each part");
         if n == 20 {
             println!("the plan of its first parts:\n{}", plan_of(&t.wb, "ANALYZE", &parts[..parts.len().min(3)].join(" UNION ALL ")));
-            // A chunk has at most about 131,000 rows, and a few more are read around it.
-            assert!(read.iter().all(|r| *r <= 200_000), "each part reads only its own range: {read:?}");
+            // A chunk has at most about 131,000 rows. Rows are read in groups of 122,880, so it can touch
+            // three of them.
+            assert!(read.iter().all(|r| *r <= 3 * 122_880), "each part reads only its own range: {read:?}");
         }
     }
 }
