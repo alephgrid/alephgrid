@@ -35,6 +35,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 - A data table or pivot table that reads its own results through `INDIRECT` or `OFFSET`, with a random number such
   as `RAND` on the way, is not marked, and its numbers change with every edit. (#476)
+- A data table or pivot table with `INDIRECT` or `OFFSET` on the way can keep older numbers, marked as out of date,
+  although it could follow: a data table beside a pivot table whose source also uses one of them, and a pivot table
+  over a random number that is read through `INDIRECT`. (#478)
 
 ## 0.7.1-rc.1 - 2027-01-02
 

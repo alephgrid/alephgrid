@@ -585,8 +585,8 @@ count in the same way: they are numbers that the copy does not work out again.
   stands in a cell of its own, as the message for a formula over too many cells advises.
 - Some formulas over small Tables, such as `=SUMPRODUCT((big[k]>A1)*big[amount])`, are worked out with the values of
   the Table, at most 100,000 cells for one formula. Those work. When the Table grows past that, they do not.
-- A formula on the way with `INDIRECT` or `OFFSET` is refused when a formula over a Table, or a data table, could be
-  behind it.
+- A formula on the way with `INDIRECT` or `OFFSET` is refused when a formula over a Table, a data table or a pivot
+  table could be behind it.
 - A calculated column counts only when the formula takes that column. Where a formula reads a Table by address, such
   as `big!B2:B100`, and the Table is sorted or filtered, every column counts, because each can decide which rows
   are there.
@@ -617,7 +617,10 @@ A formula with `INDIRECT` or `OFFSET` can read any cell, so its table is worked 
 table whose formula reads the table's own results, also through a pivot table, never comes to rest: it keeps its
 results, marked, until the formulas change. This is not found when the formula reaches them through `INDIRECT` or
 `OFFSET` and a random number such as `RAND` is on the way: then there is no mark, and the results change with
-every edit. An XLSX file gets the results as values.
+every edit. The other way round, a table can be held back although it could follow, because `INDIRECT` and `OFFSET`
+do not say which cell they read: a data table beside a pivot table whose source also uses one of them keeps its
+results, marked, and so does a pivot table over a random number that is read through `INDIRECT`. An XLSX file gets
+the results as values.
 
 ## Scenarios
 
