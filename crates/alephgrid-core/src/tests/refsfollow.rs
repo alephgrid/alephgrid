@@ -751,6 +751,103 @@ fn a_range_that_got_shorter_is_whole_again_after_undo() {
     none(&wrong);
 }
 
+/// The smallest case: one formula, and the cell that it reads is deleted with its row, its column, or alone. Undo brings
+/// back the text as well, and the formula follows what is typed into the cell then.
+#[test]
+fn a_single_cell_is_read_again_after_undo() {
+    let changes: [(&str, Does); 4] = [
+        ("its row deleted", |wb| lines(wb, DOWN, true, 1, -1)),
+        ("its row and two more deleted", |wb| lines(wb, DOWN, true, 1, -3)),
+        ("its column deleted", |wb| lines(wb, DOWN, false, 1, -1)),
+        ("the cell deleted, those below move up", |wb| wb.shift_sheet_cells(DOWN, area("A1:A1"), CellShift::Up)),
+    ];
+    let mut wrong = Vec::new();
+    for (what, does) in changes {
+        let mut t = TempWb::new();
+        t.wb.with_sheets(|s| ["Front", "Down"].iter().try_for_each(|name| s.create(name).map(|_| ()))).unwrap();
+        put(&mut t.wb, DOWN, &[("A1", "3"), ("A2", "5"), ("A3", "7"), ("B1", "11")]).unwrap();
+        put(&mut t.wb, FRONT, &[("A1", "=10*Down!A1")]).unwrap();
+        wrong.extend(one_after_the_other(&mut t, what, [does]));
+        put(&mut t.wb, DOWN, &[("A1", "4")]).unwrap();
+        let now = all(&mut t.wb)["Front!A1"].clone();
+        if now != ("=10*Down!A1".to_string(), "40".to_string()) {
+            wrong.push(format!("{what}, undone, and 4 typed into the cell: {now:?}"));
+        }
+    }
+    none(&wrong);
+}
+
+/// Ana puts a row in, and Ben writes formulas and a name that read it. When she undoes that, they lose it. Redo brings
+/// the row again, and they read it as Ben wrote it. What he types over one of them in between stays.
+#[test]
+fn what_was_written_since_reads_the_row_again_that_redo_puts_in() {
+    const BEN: &[(&str, &str)] = &[("A1", "=Down!B2+1"), ("A2", "=SUM(Down!B2:B4)"), ("A3", "=SUM(Down!B1:B2)"), ("A4", "=SUM(Down!B2:B2)"), ("A5", "=SUM(fresh)")];
+    let mut t = numbers();
+    t.wb.acting_as("ana", |wb| lines(wb, DOWN, true, 2, 1)).unwrap();
+    t.wb.acting_as("ben", |wb| {
+        wb.with_sheets(|s| s.define_name("fresh", None, "=Down!$B$2:$B$3"))?;
+        put(wb, FRONT, BEN)
+    }).unwrap();
+    let with = all(&mut t.wb);
+    flip(&mut t.wb, "ana", None, false).unwrap().unwrap();
+    let without = all(&mut t.wb);
+    let told = |place: &str| without[place].0.as_str();
+    assert_eq!(
+        ["Front!A1", "Front!A2", "Front!A3", "Front!A4", "the name fresh"].map(told),
+        ["=#REF!+1", "=SUM(Down!B2:B3)", "=SUM(Down!B1:B1)", "=SUM(#REF!)", "=Down!$B$2:$B$2"]
+    );
+    let mut wrong = Vec::new();
+    for (when, redo, right) in [("redone", true, &with), ("undone once more", false, &without), ("redone once more", true, &with)] {
+        if when.ends_with("more") {
+            t.reopen();
+        }
+        flip(&mut t.wb, "ana", None, redo).unwrap_or_else(|e| panic!("not {when}: {e:#}")).unwrap();
+        wrong.extend(differ(right, &all(&mut t.wb), exactly).iter().map(|d| format!("{when}: {d}")));
+    }
+    flip(&mut t.wb, "ana", None, false).unwrap().unwrap();
+    t.wb.acting_as("ben", |wb| put(wb, FRONT, &[("A1", "7")])).unwrap();
+    let between = all(&mut t.wb);
+    match flip(&mut t.wb, "ana", None, true) {
+        Ok(_) => wrong.push("redone over what Ben typed".to_string()),
+        Err(e) => {
+            assert!(format!("{e:#}").contains("cannot be redone"), "{e:#}");
+            wrong.extend(differ(&between, &all(&mut t.wb), exactly).iter().map(|d| format!("refused: {d}")));
+        }
+    }
+    none(&wrong);
+}
+
+/// The log as an earlier version leaves it: it says nothing of what that version did not know.
+fn as_an_earlier_version_left_it(t: &mut TempWb) {
+    let (step, sheets): (i64, String) = t.wb.conn.query_row("SELECT step, sheets FROM _rf_steps WHERE sheets IS NOT NULL ORDER BY step DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let all: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&sheets).unwrap();
+    const KNOWN: [&str; 8] = ["touched", "moved", "tabs", "settings", "lines", "reordered", "formulas", "names"];
+    let old: serde_json::Map<_, _> = all.into_iter().filter(|(key, _)| KNOWN.contains(&key.as_str())).collect();
+    t.wb.conn.execute("UPDATE _rf_steps SET sheets = ? WHERE step = ?", duckdb::params![serde_json::to_string(&old).unwrap(), step]).unwrap();
+    t.reopen();
+}
+
+/// In 0.7.0 names stood still when rows came or went, and an address in a Table moved with the rows beside it. Undo of
+/// such a step takes back what that version did, and no more.
+#[test]
+fn a_row_of_an_earlier_version_is_undone_by_its_rules() {
+    let mut t = beside_a_table();
+    t.wb.with_sheets(|s| s.delete_name("records", None)).unwrap();
+    put(&mut t.wb, FRONT, &[("A1", ""), ("B1", "")]).unwrap();
+    t.wb.acting_as("ana", |wb| lines(wb, 1, true, 1, 1)).unwrap();
+    as_an_earlier_version_left_it(&mut t);
+    // What that version would have made of `=SUM(goods!A2:A3)`, and of a name for the cell C2.
+    put(&mut t.wb, FRONT, &[("B1", "=SUM(goods!A3:A4)")]).unwrap();
+    t.wb.with_sheets(|s| s.define_name("still", None, "=goods!$C$2")).unwrap();
+    flip(&mut t.wb, "ana", None, false).unwrap().unwrap();
+    let now = all(&mut t.wb);
+    assert_eq!((now["Front!B1"].0.as_str(), now["the name still"].0.as_str()), ("=SUM(goods!A2:A3)", "=goods!$C$2"));
+    // From here on it goes by the rules of this version.
+    flip(&mut t.wb, "ana", None, true).unwrap().unwrap();
+    let now = all(&mut t.wb);
+    assert_eq!((now["Front!B1"].0.as_str(), now["the name still"].0.as_str()), ("=SUM(goods!A2:A3)", "=goods!$C$3"));
+}
+
 /// Every kind of formula that reads row 2 of `Down`: in that row, beside it, on two other sheets, one that reads
 /// another formula, one that fills several cells, two by name, two with words in it, one that held `#REF!` before,
 /// one that reads `Notes` as well, the formula of a data table, two over the Table `goods` and a calculated column.
