@@ -94,6 +94,13 @@ impl Sheets {
         }
     }
 
+    /// Every anchor on the link sheet by its row, also one that no formula is known to need.
+    pub(crate) fn anchors_there(&self) -> Vec<(u32, CellRef)> {
+        let Some(ws) = self.model.as_ref().zip(self.link_sheet()).and_then(|(m, sheet)| m.get_model().workbook.worksheet(sheet).ok()) else { return Vec::new() };
+        let rows: BTreeSet<u32> = ws.sheet_data.cells().filter(|(_, column, _)| *column == 1).map(|(row, ..)| row as u32).collect();
+        rows.into_iter().filter_map(|row| match self.anchor(row) { Anchor::At(c) => Some((row, c)), _ => None }).collect()
+    }
+
     /// Point anchors at cells (`None` clears one), creating the link sheet when needed. Not
     /// recorded in the undo history; evaluated once at the end.
     pub fn set_anchors(&mut self, changes: &[(u32, Option<CellRef>)]) -> Result<()> {

@@ -294,7 +294,7 @@ Regression: `user_model/area_format.rs` and alephgrid-core `tests::cellformat`.
   span outside a function (`model.rs`). Sheets that the host keeps for itself (`_rf_…`) are left out.
 - `expressions/lexer/mod.rs` (`consume_span_of_sheets`), `expressions/parser/mod.rs`,
   `expressions/utils/mod.rs` (`quote_name`): reading and writing one, `'Q 1:Q 4'!A1` with quotes.
-- `new_empty.rs`: a renamed sheet is renamed in spans. `user_model/common.rs` (`keep_spans`): when an
+- `waiting.rs`: a renamed sheet is renamed in spans. `user_model/common.rs` (`keep_spans`): when an
   end is deleted or moved past the other end, the span ends at the next sheet inside, in the same undo
   step. Formulas of array ranges (Ctrl+Shift+Enter) and defined names are not rewritten.
 - `expressions/parser/stringify.rs` (`rename_sheet_in_node`): a range on a sheet that does not exist is
@@ -505,9 +505,55 @@ with `\`.
 
 Regression: `test/user_model/test_formula_print.rs`; alephgrid-core `tests::formulaprint`.
 
+## What undo needs to bring a sheet back as it was (#433, #435, #450; 1 January 2027)
+
+- `user_model/undo_redo.rs`: undoing `DeleteSheet` brings back the comments, conditional formats and hyperlinks
+  of the sheet too. They were in the stored step already.
+- `user_model/steps.rs`: a sheet that comes back goes after the nearest of the sheets on its left that is still
+  there. It was refused when the one beside it was gone.
+- `user_model/steps.rs`: `StepDiffs::sheet_changes` tells which sheets a step added, removed and renamed, and
+  `UserModel::step_formulas` which formulas and names undoing or redoing it would write. Alephgrid looks with
+  both, before it replays a step, whether each formula would read the cells that it read before.
+- `user_model/steps.rs`: `UserModel::set_hidden_by_id` hides or shows a sheet by its stable id.
+- `user_model/common.rs`: `UserModel::new_sheet_called` adds a sheet that has its name from the start. With
+  `new_sheet` and a rename, a formula that named a deleted `Sheet1` went over to the new sheet, which was called
+  that for a moment. Undo then gave the new sheet that name back, and took formulas along that read a deleted
+  sheet with its later name.
+- `new_empty.rs`, `cut_paste.rs`: a name that belongs to a deleted sheet stays in the workbook for undo. Renaming
+  another sheet, and cut and paste, leave it as it was.
+- `waiting.rs` (new): what goes along when a sheet gets another name. A reference to a sheet that is not there keeps
+  the name, and reads the next sheet that gets it. Then nothing tells it from the references that read this sheet
+  before. So `Model::rename_sheet_with` tells what said the new name before (`NameGiven`: formulas with their cells,
+  and defined names). It also takes what goes along (`Along`): every reference to the sheet, all but those of a
+  `NameGiven`, or nothing. Cells that share a formula no longer do when only some of them go along.
+  `rename_sheet_by_index` does what it did.
+- `waiting.rs`, `model.rs`: the host puts a reference to a sheet of its own in the place of a formula that reads a
+  Table, outside the undo history. A formula that waits becomes one when the sheet of a Table gets the name. Before the
+  name goes back, its cell gets the formula again that it held, by its number (`set_cell_with_shared_formula`).
+- `user_model/steps.rs`: `UserModel::take_names_given` gives what the new names of a change told. `replay_step` takes an
+  `Along` for each new name of the step, and returns what each told this time. Alephgrid keeps that with the step, so
+  undoing a new name leaves a formula alone that waits for a deleted sheet.
+- `waiting.rs`, `user_model/steps.rs`: `UserModel::names_say` gives sheets other names in the defined names of a deleted
+  sheet that is about to come back.
+- `expressions/parser/mod.rs`: `parse_with_both_ends` keeps both ends of a span that are the same sheet, as each of them
+  can have said the name before. Only renaming uses it. `spans.rs`: `visit` takes the kind of node to look for, and
+  `rename_ends` went into `waiting.rs`. A span inside a defined name (a `LAMBDA`) follows a new sheet name too.
+- `new_empty.rs`: what a copy of a sheet is called is a function (`copy_name`), which the host uses as well. The names are
+  the same. `StepDiffs::sheet_changes` says which sheet a copy was made from.
+- `user_model/steps.rs`: undoing or redoing `MoveSheet` passes over sheets that the host added for itself since. It was
+  refused.
+- `user_model/steps.rs`: `StepDiffs::puts_back` and `renames` tell which formulas undo puts back into cells, and how many
+  new names a step gave. `StepFormula::follows` tells whether a text is kept with the formulas of its sheet, where it
+  gets the new names of sheets.
+
+Not changed: the shape of the stored steps.
+
+Regression: `test/user_model/test_waiting_names.rs`; alephgrid-core `tests::sheetcomesback`, `tests::hiddenundo`,
+`tests::keptformulas`, `tests::renamedback`, `tests::undo070`.
+
 ## The engine's own suite (25 December 2026)
 
-Last rerun on 2 January 2027, with every patch above: 2795 pass, none fails, 8 ignored (as upstream).
+Last rerun on 2 January 2027, with every patch above: 2807 pass, none fails, 8 ignored (as upstream).
 Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
 `fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
 sheet without meaning to; that case has its own test now).

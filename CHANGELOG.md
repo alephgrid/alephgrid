@@ -77,6 +77,53 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   with every change, with no mark. It follows again when the formulas allow it.
 - **A SQL function or query that needs something Alephgrid does not have says so.** It told you to install an
   extension of the database, which nobody can do here.
+- **A deleted sheet that you bring back with Undo has its formulas again** (#450). Formulas over Tables
+  that read a cell of their own sheet came back as `#REF!`, even when you pressed Undo at once, and the
+  address was lost. The same happened when you deleted rows, columns or cells that such a formula reads, or
+  pasted a cell over one, also in calculated columns. Now each formula comes back as it was, with its result.
+  This is so after Redo and another Undo, and when the workbook was closed in between. Web addresses on the
+  cells of a deleted sheet come back too.
+  - What an earlier version deleted comes back with the `#REF!` that the formulas have by then: those of a deleted
+    sheet, and those that read deleted rows, columns or cells.
+  - When an earlier version deleted the first or last row or column of a range that a formula over a Table reads,
+    the formula kept its address and showed an error, and Undo put it on other cells. Now Undo is refused, also
+    when the formula was moved since. The message names the cell and says how to get both back.
+  - When you delete the first or last row or column of a range that a formula over a Table reads, the formula
+    shows `#REF!` until you undo that or enter the range again. Before, it kept the old address and could
+    show a wrong number later, with no mark.
+  - Undo of the step that added a sheet is refused when formulas over Tables on other sheets read that sheet,
+    as deleting it is. The message names them.
+- **Undo no longer brings back a formula that reads other cells than before** (#433). This happened when rows,
+  columns or cells moved between a change and its Undo, or when a sheet was renamed or replaced: the formula
+  came back with its old address and showed a wrong number with no mark. It could happen with the formulas of
+  a deleted sheet, with a calculated column that was deleted, changed or made values, and with named ranges.
+  Now Undo is refused then and changes nothing. The message names the sheet and the later change, for example:
+  "rows, columns or cells of “Report” were moved since (“insert rows”), and formulas on “Calc” read them".
+  Undo that change first. This holds for steps that were made in earlier versions as well, with one exception
+  that is named below.
+  - The same wrong number appeared when you deleted a sheet, gave another one its name, and undid both. The
+    formulas that had read the deleted sheet read the other one from then on. Now they wait for the deleted
+    sheet again, and read it when it is back. If one of them was changed since, Undo of the new name is refused.
+  - When a deleted sheet cannot come back because another one has its name, the message names the step to undo
+    first. If you rename the other sheet by hand instead, formulas that say this name go on reading that sheet.
+    The sheet does not come back either when another one had its name since, was deleted too, and formulas may
+    have read that one or were entered for it.
+  - **Steps of earlier versions say less.** They do not say which formulas named a sheet before it got its name,
+    or which formulas over a Table read a cell before another one was pasted over it. This version looks for
+    that in the other undo steps, and refuses when they do not tell. The exception: a formula named a sheet that
+    was never there, or that was deleted more than 200 steps ago, and then an earlier version gave another sheet
+    that name. If you undo that here, the formula goes on reading the other sheet.
+  - A deleted sheet comes back also when the tab on its left was deleted since.
+- **Undo and Redo work on hidden sheets** (#435). A change of a Table on a hidden sheet could not be undone:
+  the answer was "unknown sheet 0". Now Undo and Redo do the same there as on a sheet that is shown, and refuse
+  the same with the same words. Hiding or showing a sheet stands in the way only of an earlier hide or show of
+  that sheet. A sheet that Redo brings back is hidden or shown as it was before.
+  - An editor could change what is kept beside the cells of a locked sheet, such as its notes, rules and
+    charts, while that sheet was hidden. Now the lock holds for hidden sheets as well.
+  - In a workbook with a lock on any sheet, typing into a cell that a Table on a hidden sheet reads was refused
+    with "unknown sheet". So were other changes of that Table. Now they go through.
+- **A sheet that you moved goes back with Undo.** Undo was refused when you had typed the first formula over a
+  Table in the workbook since, and then no earlier change could be undone either.
 - **A change made while the server closes an unused workbook is saved** (#439). The server closes a workbook
   that was not used for a while, or when it needs room for another one. A change made at that moment could be
   lost, after 30 seconds on a team server and after 60 minutes on your own computer, and the panel still said
@@ -176,6 +223,18 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   formula beside a Table, also one without a mistake. (#495)
 - When you enter a formula with a mistake, press Undo and type at once, what you type goes into the formula, which is
   open again in its cell. (#496)
+- In 0.7.0 or 0.6.0 you deleted a sheet with a formula that reads a range of another sheet and a Table, and then gave
+  that other sheet the name of the deleted one. Undo of both here brings back the name, and refuses to bring back the
+  deleted sheet, as nothing in the file tells which of the two sheets the formula read. (#504)
+- In 0.7.0 or 0.6.0 you deleted the first or last row or column of a range that a formula over a Table reads, and the
+  formula shows an error. It can show a number again without Undo, from the cells that stand at the old address now,
+  with no mark: for example when the Table changes, when the sheet gets another name, or when the formula or its sheet
+  is deleted and comes back with Undo. Enter the formula again. (#454)
+- In 0.7.0 or 0.6.0 you deleted a sheet with a formula over a Table that reads a cell of another sheet, and then deleted
+  rows of that other sheet or put some in. When another formula over a Table reads a cell of that sheet too, Undo here
+  does not bring the deleted sheet back: "cells that formulas over Tables read were moved since (“delete rows”); nothing
+  was changed". There is no way around that after the upgrade. Undo it in the earlier version before you upgrade, and
+  check the formulas there. (#507)
 
 ## 0.7.1-rc.1 - 2027-01-02
 

@@ -20,6 +20,7 @@ use crate::{
     model::{get_milliseconds_since_epoch, Model, ParsedDefinedName},
     types::{DefinedName, Metadata, SheetState, Workbook, WorkbookSettings, Worksheet},
     utils::ParsedReference,
+    waiting::{Along, NameGiven, Renaming},
 };
 
 use crate::tz::Tz;
@@ -32,8 +33,32 @@ pub const IRONCALC_USER: &str = "IronCalc User";
 /// You can use all alphanumeric characters but not the following special characters:
 /// \ , / , * , ? , : , [ , ].
 fn is_valid_sheet_name(name: &str) -> bool {
-    let invalid = ['\\', '/', '*', '?', ':', '[', ']'];
-    !name.is_empty() && name.chars().count() <= 31 && !name.contains(&invalid[..])
+    !name.is_empty()
+        && name.chars().count() <= MAX_SHEET_NAME_LEN
+        && !name.contains(&NOT_IN_SHEET_NAMES[..])
+}
+
+const MAX_SHEET_NAME_LEN: usize = 31;
+const NOT_IN_SHEET_NAMES: [char; 7] = ['\\', '/', '*', '?', ':', '[', ']'];
+
+/// The name of a copy of the sheet `source`: `Sheet1 (1)`, or the next number that is not `taken`.
+///
+/// Sheet names are capped at 31 characters, so when the base name plus the suffix would overflow we
+/// truncate the base to make room. It is a valid name in any case (see `is_valid_sheet_name`).
+/// Alephgrid patch: a function of its own, as the host works out from its log what a copy was called.
+pub fn copy_name(source: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut index = 1;
+    loop {
+        let suffix = format!(" ({index})");
+        // By characters, to avoid splitting a multi-byte one.
+        let room = MAX_SHEET_NAME_LEN.saturating_sub(suffix.chars().count());
+        let base = source.chars().filter(|c| !NOT_IN_SHEET_NAMES.contains(c));
+        let candidate = base.take(room).chain(suffix.chars()).collect::<String>();
+        if !taken(&candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
 }
 
 impl<'a> Model<'a> {
@@ -293,41 +318,15 @@ impl<'a> Model<'a> {
         let source_name = source.get_name();
         let source_sheet_id = source.sheet_id;
 
-        // Find a unique name of the form "{source_name} ({index})". Sheet names
-        // are capped at 31 characters (see `is_valid_sheet_name`), so when the
-        // base name plus the suffix would overflow we truncate the base to make
-        // room — and we still validate every candidate before accepting it,
-        // since we insert the worksheet directly without going through
-        // `insert_sheet`.
         let existing_names: Vec<String> = self
             .workbook
             .get_worksheet_names()
             .iter()
             .map(|s| s.to_uppercase())
             .collect();
-        const MAX_SHEET_NAME_LEN: usize = 31;
-        let mut index = 1;
-        let new_name = loop {
-            let suffix = format!(" ({index})");
-            let suffix_len = suffix.chars().count();
-            // Truncate the base name (by characters, to avoid splitting a
-            // multi-byte char) so that base + suffix fits within the limit.
-            let base: String = if source_name.chars().count() + suffix_len > MAX_SHEET_NAME_LEN {
-                source_name
-                    .chars()
-                    .take(MAX_SHEET_NAME_LEN.saturating_sub(suffix_len))
-                    .collect()
-            } else {
-                source_name.clone()
-            };
-            let candidate = format!("{base}{suffix}");
-            if is_valid_sheet_name(&candidate)
-                && !existing_names.contains(&candidate.to_uppercase())
-            {
-                break candidate;
-            }
-            index += 1;
-        };
+        let new_name = copy_name(&source_name, |name| {
+            existing_names.contains(&name.to_uppercase())
+        });
 
         let new_sheet_id = self.get_new_sheet_id();
 
@@ -453,6 +452,18 @@ impl<'a> Model<'a> {
         sheet_index: u32,
         new_name: &str,
     ) -> Result<(), String> {
+        self.rename_sheet_with(sheet_index, new_name, Along::References)
+            .map(|_| ())
+    }
+
+    /// Alephgrid patch: renames a sheet, with a choice of what goes along. Tells what said the new
+    /// name before, see `waiting`. When that was changed since, the error leaves the model half done.
+    pub(crate) fn rename_sheet_with(
+        &mut self,
+        sheet_index: u32,
+        new_name: &str,
+        along: Along,
+    ) -> Result<NameGiven, String> {
         if !is_valid_sheet_name(new_name) {
             return Err(format!("Invalid name for a sheet: '{new_name}'."));
         }
@@ -463,30 +474,41 @@ impl<'a> Model<'a> {
         }
         // Gets the new name and checks that a sheet with that index exists
         let old_name = self.workbook.worksheet(sheet_index)?.get_name();
+        let renaming = Renaming {
+            sheet: sheet_index,
+            old: &old_name,
+            new: new_name,
+            along,
+        };
+        renaming.expect_names(&self.workbook.defined_names)?;
+        if let Along::But(given) = along {
+            self.waiting_formulas_back(given)?;
+        }
 
         // Parse all formulas with the old name
         // All internal formulas are R1C1
         self.parser.set_lexer_mode(LexerMode::R1C1);
 
-        for worksheet in &mut self.workbook.worksheets {
+        let parser = &mut self.parser;
+        let waiting = self.workbook.worksheets.iter_mut().map(|worksheet| {
             // R1C1 formulas are not tied to a cell (but are tied to a cell)
-            let cell_reference = &CellReferenceRC {
+            let cell_reference = CellReferenceRC {
                 sheet: worksheet.get_name(),
                 row: 1,
                 column: 1,
             };
-            let mut formulas = Vec::new();
-            for formula in &worksheet.shared_formulas {
-                let mut t = self.parser.parse(formula, cell_reference);
-                rename_sheet_in_node(&mut t, sheet_index, new_name);
-                crate::spans::rename_ends(&mut t, &old_name, new_name);
-                formulas.push(to_rc_format(&t));
-            }
-            worksheet.shared_formulas = formulas;
-        }
+            renaming.in_formulas(worksheet, |formula| {
+                parser.parse_with_both_ends(formula, &cell_reference)
+            })
+        });
+        let waiting = waiting.collect::<Result<Vec<_>, String>>();
 
         // Set the mode back to A1
         self.parser.set_lexer_mode(LexerMode::A1);
+        let mut given = NameGiven {
+            formulas: waiting?.into_iter().flatten().collect(),
+            names: Vec::new(),
+        };
 
         // We reparse all the defined names formulas
         let mut defined_names = Vec::new();
@@ -496,9 +518,19 @@ impl<'a> Model<'a> {
             row: 1,
             column: 1,
         };
+        // Alephgrid patch: a name of a sheet that was deleted stays as it was, for undo: the sheet
+        // that it calls by `old_name` is not this one when this one came later. See `waiting`.
+        let there: Vec<u32> = self.workbook.worksheets.iter().map(|w| w.sheet_id).collect();
         for defined_name in &mut self.workbook.defined_names {
-            let mut t = self.parser.parse(&defined_name.formula, cell_reference);
-            rename_sheet_in_node(&mut t, sheet_index, new_name);
+            if defined_name.sheet_id.is_some_and(|id| !there.contains(&id)) {
+                defined_names.push(defined_name.clone());
+                continue;
+            }
+            let mut t = self
+                .parser
+                .parse_with_both_ends(&defined_name.formula, cell_reference);
+            let waits = renaming.in_name(defined_name, &mut t)?;
+            given.names.extend(waits);
             let formula = to_localized_string(&t, cell_reference, self.locale, self.language);
             defined_names.push(DefinedName {
                 name: defined_name.name.clone(),
@@ -511,7 +543,7 @@ impl<'a> Model<'a> {
         // Update the name of the worksheet
         self.workbook.worksheet_mut(sheet_index)?.set_name(new_name);
         self.reset_parsed_structures();
-        Ok(())
+        Ok(given)
     }
 
     /// Deletes a sheet by index. Fails if:

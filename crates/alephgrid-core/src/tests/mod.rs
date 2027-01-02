@@ -175,4 +175,14 @@ mod hiddendoubt;
 
 mod watch;
 
+mod hiddenundo;
+
+mod sheetcomesback;
+
+mod keptformulas;
+
+mod undo070;
+
+mod renamedback;
+
 mod whatiftables;

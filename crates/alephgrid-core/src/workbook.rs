@@ -20,6 +20,7 @@ use duckdb::Connection;
 use serde_json::Value;
 
 use crate::catalog::{Shared, SCRATCH};
+use crate::comesback::Renamed;
 use crate::faults;
 use crate::formula;
 use crate::import::{self, ColumnType, FilePreview, PreviewColumn};
@@ -81,6 +82,9 @@ pub struct Workbook {
     /// The views each address-reading table cell was last computed for, by slot; `None` after
     /// opening and after a change that was taken back.
     pub(crate) routed: Option<std::collections::HashMap<u32, u64>>,
+    /// The table cells that were on a sheet when the links were last brought up to date, or when the
+    /// change in progress began; `None` when that is not known.
+    pub(crate) standing: Option<std::collections::BTreeSet<u32>>,
     /// The sheet epoch and the Tables' places when formulas were last searched for ones that
     /// point into a Table.
     pub(crate) searched: Option<(u64, u64)>,
@@ -290,7 +294,7 @@ impl Workbook {
         conn.set_query_progress_tracking(true)?;
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
         let sheets = stored_sheets(&conn)?;
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], own_orders: Default::default(), linked: Default::default(), link_rounds: 0, linked_at: Default::default(), pivots_read_at: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, from_rows: None, slots_written: false, synced: None, typing: false, columns_judged: None, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, storing: false, asked: Default::default(), passes: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), unmended: None, report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None, file_name: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], own_orders: Default::default(), linked: Default::default(), link_rounds: 0, linked_at: Default::default(), pivots_read_at: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, standing: None, searched: None, from_rows: None, slots_written: false, synced: None, typing: false, columns_judged: None, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, storing: false, asked: Default::default(), passes: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), unmended: None, report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None, file_name: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -641,6 +645,7 @@ impl Workbook {
                 // The next change reaches the same generations.
                 *self.own_orders.get_mut() = Default::default();
                 self.routed = None;
+                self.standing = None;
                 self.searched = None;
                 self.synced = None;
                 self.pivots = Default::default();
@@ -1084,6 +1089,7 @@ impl Workbook {
                 wb.conn.execute("UPDATE _rf_columns SET formula = ? WHERE table_name = ? AND name = ?", duckdb::params![updated, t, name])?;
             }
             wb.rewrite_table_cells(|f| crate::table_formula::rename_table(f, table, &new_name).map_err(|e| anyhow!("formula error: {e}")))?;
+            wb.kept_texts_follow(&Renamed::Table { from: table, to: &new_name })?;
             storage::rename_table(&wb.conn, table, &new_name)?;
             crate::steps::rename_table(&wb.conn, table, &new_name, wb.is_flipping())?;
             wb.note_part(Part::RenameTable { table: new_name.clone(), from: table.to_string(), to: new_name.clone() });
@@ -1405,6 +1411,7 @@ impl Workbook {
                 wb.conn.execute("UPDATE _rf_columns SET formula = ? WHERE table_name = ? AND name = ?", duckdb::params![updated, t, fname])?;
             }
             wb.rewrite_table_cells(|f| crate::table_formula::rename_table_column(f, table, name, new_name).map_err(|e| anyhow!("formula error: {e}")))?;
+            wb.kept_texts_follow(&Renamed::Column { table, from: name, to: new_name })?;
             crate::labels::rename_column(&wb.conn, table, name, new_name)?;
             crate::sources::rename_column(&wb.conn, table, name, new_name)?;
             crate::sheetcharts::rename_column(&wb.conn, table, name, new_name)?;
@@ -2228,6 +2235,10 @@ impl Workbook {
             }
             for (slot, formula) in &copied {
                 storage::insert_table_cell(&wb.conn, *slot, formula)?;
+                // Its text is that of the cell it was copied from, which has not followed yet either.
+                if let Some(standing) = &mut wb.standing {
+                    standing.insert(*slot);
+                }
             }
             if changed {
                 wb.check_table_sheets(&wb.sheets())?;
@@ -2263,6 +2274,7 @@ impl Workbook {
         }
         self.sheet_epoch += 1;
         self.routed = None;
+        self.standing = None;
         self.searched = None;
         self.synced = None;
         self.pivots = Default::default();

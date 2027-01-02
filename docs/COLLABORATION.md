@@ -171,8 +171,9 @@ renamed or deleted column, a move of a table on its sheet. The log is stored in 
 
 * **What a step holds:** for records, copies of the rows as they were before and after; for
   ordinary cells, the sheet engine's own differences; for views, columns, table places and
-  comments, the value before and after. It also holds who made it, and the agent and run if an
-  agent made it for them.
+  comments, the value before and after. When it takes cells away that a formula over a table reads,
+  it holds the text of that formula as well. When it gives a sheet a name, it holds which formulas said
+  that name before. It also holds who made it, and the agent and run if an agent made it for them.
 * **Undo** (`step_undo`) takes back the caller's own latest step, in both engines, in one
   transaction. It is a new change in the history. **Redo** (`step_redo`) puts back the caller's
   own step that was undone last, until they make another change. Someone else's step is never
@@ -183,8 +184,28 @@ renamed or deleted column, a move of a table on its sheet. The log is stored in 
   (`conflict`) and nothing changes. Examples: a cell holds another value now; a row it added was
   edited or deleted; the sort is another one now; rows, columns or cells of the sheet moved since,
   so its addresses are out of date; a column it set was deleted. Undo the later change first.
+* **A formula that comes back reads the same cells as before,** or the undo is refused. It is refused
+  when rows, columns or cells moved since on a sheet that the formula reads, and when that sheet was
+  renamed, deleted or replaced by another one of its name. This is so for formulas on a deleted sheet,
+  for calculated columns and for named ranges. The message names the sheet and the later change.
+* **A deleted sheet whose name is taken** does not come back. The message names the step that gave the other
+  sheet this name: undo that one first. If you rename the other sheet by hand instead, formulas that say the
+  name go on reading that sheet. When the other sheet was deleted as well, the first one still does not come back
+  if formulas may have read the other one in between, or were entered for it. Undo the later changes first. If the
+  tab on its left is gone, the sheet comes back after the nearest one on its left that is still there.
+* **A name that a sheet got goes back alone.** A formula that names a deleted sheet reads the next sheet that
+  gets this name. Undo of that does not take the formula along: it waits for the deleted sheet again. It is
+  refused when somebody changed or moved such a formula since.
+* **Steps that an earlier version made or undid last** keep less. Undo looks in the other steps for what they do
+  not say. It is refused when nothing tells which cell or sheet a formula read. So it is when such a version
+  deleted a row or column at the edge of a range that a formula over a table reads. Clear the cell that the message
+  names, undo the deletion from Change history, and enter the formula again.
+* **Locks count as for any other change,** also on a hidden sheet: undo and redo change nothing that a
+  lock protects, and do not take a sheet with locked cells away.
 * **What does not block it:** a column added or renamed since, a table's sheet added or removed,
-  and changes elsewhere in the workbook. A new column that holds values in a row that undo would
+  and changes elsewhere in the workbook. Hiding or showing a sheet blocks only the undo of an earlier
+  hide or show of the same sheet. A sheet that redo brings back is hidden if it was hidden when undo took
+  it away. A new column that holds values in a row that undo would
   delete does block it: those values are someone's work.
 * **What cannot be undone:** making or deleting a table, refreshing a table from its source, a
   change of more than 1,000,000 rows, a sheet change of more than 64 MB, and deleting a column of

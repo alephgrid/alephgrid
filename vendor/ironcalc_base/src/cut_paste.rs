@@ -260,7 +260,13 @@ impl<'a> Model<'a> {
         let names_with_scope = self.workbook.get_defined_names_with_scope();
         let mut updates = Vec::new();
 
-        for (name, scope, formula) in names_with_scope {
+        for ((name, scope, formula), kept) in
+            names_with_scope.into_iter().zip(&self.workbook.defined_names)
+        {
+            // Alephgrid patch: a name of a sheet that was deleted is none of the workbook.
+            if scope.is_none() && kept.sheet_id.is_some() {
+                continue;
+            }
             let parsed = common::ParsedReference::parse_reference_formula(
                 None,
                 &formula,
