@@ -12,8 +12,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   ran out of time, another read of the same workbook could stop with it. Key figures then came back without a
   value, evidence for a change was shown as not checked, or an agent's tool call failed for no reason. Now only
   the read that was meant stops. The same could happen to a change that the server made itself, such as storing
-  results of functions, and is fixed too. All reads now wait in one line. When 256 requests for pages and tool
-  calls wait in the whole server, the next one is told to try again shortly.
+  results of functions, and is fixed too. All reads now wait in one line. So a query, an export or another bulk
+  job no longer starts while a workbook is being copied or its key figures are worked out. It waits for them,
+  and opening the workbook does not. When 192 requests of people, or 192 reads of agents, wait in the whole
+  server, the next one is told to try again shortly.
 
 ## 0.7.1-rc.1 - 2027-01-02
 
