@@ -74,8 +74,9 @@ cell that was never read counts as empty.
   known. Nor does the person's own sort or *Remove duplicates*, which bring there what stood in other cells. Nor
   does Undo, which brings back what was there before, unless it takes back a value that they typed over a cell
   that was read. They are asked about what came there that way.
-* The history cannot always tell. When there were 1,000 changes or more since the cell was read, when cells of its
-  sheet were moved since, or when somebody changed several cells at once, the person is asked.
+* The history cannot always tell. When somebody else changed several cells at once, the person is asked. So they are
+  when there were 1,000 changes or more since the cell was read, or when cells of its sheet were moved since. But
+  then a cell that is empty now is not asked about: there is nothing to lose.
 
 **Known issues.**
 
@@ -154,7 +155,8 @@ cell that was never read counts as empty.
   formula is saved unchecked because the connection was lost.
 * An entry can come back to the person: the server refused it, or could not check it in time. It keeps the
   base and the place it had when it was typed. So when it is entered again, a value of somebody else is a
-  conflict as always. When rows or columns were moved since, also by the same person, it is not saved, and a
+  conflict as always. An entry that was refused as a conflict goes on from the value that the person was told
+  about, and from what this page enters there after that, as with **Overwrite**. When rows or columns were moved since, also by the same person, it is not saved, and a
   note asks where it belongs. An edit of a table's record goes to that record, in whichever row it is now.
 
 ## Undo
