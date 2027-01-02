@@ -12,8 +12,8 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { Server, menuItem } from "./server";
 import {
-  bar, changeTrips, connected, editor, enter, enterLate, errors, goTo, goToTrips, neverCalledSaved, note, open, reason, selected, shown, status,
-  stopClock, stored, trips, tripsNow, type Call, type Line,
+  bar, changeTrips, connected, editor, enter, enterLate, errors, goOn, goTo, goToTrips, neverCalledSaved, noneIsLost, note, open, reason, selected, shown,
+  status, stopClock, stored, trips, tripsNow, type Call, type Line,
 } from "./line";
 
 const server = new Server();
@@ -289,6 +289,24 @@ test.describe("when the connection is back before anything is given up", () => {
     await outage(page, line, () => inRowMenu(page, /^Insert row above/), 10);
     await expect.poll(() => stored(server, wb, 4)).toEqual([null, "41", null, "5"]);
   });
+});
+
+test("three values typed without a connection over what somebody else changed meanwhile: one is asked about, the others are in the note, and none is lost", async ({ page }) => {
+  const { wb, line } = await open(page, server, "Three values", inColumnA(0, "40", "333", "7")), typed = ["41", "42", "43"], theirs = ["55", "334", "8"];
+  await goTo(page, 2);
+  await goTo(page, 0);
+  line.down = true;
+  line.cut();
+  await expect(connected(page)).toHaveCount(0);
+  await other(wb, ...inColumnA(0, ...theirs));
+  for (const value of typed) {
+    await page.keyboard.type(value);
+    await page.keyboard.press("Enter");
+  }
+  await expect(status(page)).toHaveText(/^Not saved yet/);
+  line.down = false;
+  await goOn(page);
+  await noneIsLost(page, { sheet: "Sheet1", cells: ["A1", "A2", "A3"], typed, why: (cell) => `someone else changed ${cell}`, now: () => stored(server, wb, 3), theirs });
 });
 
 test("a change is given up after 30 seconds too when the clock of the computer is set back meanwhile", async ({ page }) => {

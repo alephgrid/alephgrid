@@ -897,6 +897,19 @@ test("Clear contents in the menu of a record empties that one, also when somebod
   await expect.poll(now).toEqual(["Rent 10", "Tax 99", "Food 20", "Gas "]);
 });
 
+test("Insert row above in the menu of a record puts one in above that one, also when somebody else puts one in above while the menu is open", async ({ page }) => {
+  const { now, tax } = await costs(page);
+  await goToCell(page, "B4");
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 30");
+  await page.keyboard.press("Shift+F10");
+  const insert = await menuItem(page, /^Insert row above/);
+  await tax();
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 20");
+  await insert.first().press("Enter");
+  await expect.poll(now).toEqual(["Rent 10", "Tax 99", "Food 20", " ", "Gas 30"]);
+  await expect(errors(page)).toHaveCount(0);
+});
+
 test("Delete table rows in the Edit menu deletes the record that was selected when the menu was opened", async ({ page }) => {
   const { now, tax } = await costs(page);
   await goToCell(page, "B4");
@@ -943,6 +956,65 @@ test("Delete column in the menu of a column does not take another column when so
   const left = (await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 1, column_count: 6 })).rows[0].map((x) => x?.[0]).filter(Boolean);
   expect(left.slice(0, 2)).toEqual(["Rent", "Food"]);
   if (left.includes("Gas")) await expect(errors(page)).not.toHaveCount(0);
+});
+
+/** The rows of the first sheet that are hidden. */
+const hidden = async (ws: WsClient): Promise<number[]> =>
+  (await ws.call("sheet_layout", { sheet: 0 })).rows.filter((x: { hidden: boolean }) => x.hidden).map((x: { index: number }) => x.index);
+
+test("Hide row in the Format menu hides no other row when somebody else puts one in above while the menu is open", async ({ page }) => {
+  const { ws } = await start(page, "Calc");
+  for (const [r, name] of ["Rent", "Food", "Gas"].entries()) await put(ws, 0, r, 0, name);
+  await goToCell(page, "A3");
+  await expect(selected(page)).toHaveAttribute("aria-label", "A3: Gas");
+  await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "Format", exact: true }).click();
+  const hide = await menuItem(page, /^Hide row/);
+  await ws.call("sheet_insert_rows", { sheet: 0, at: 1, count: 1 });
+  await expect(selected(page)).toHaveAttribute("aria-label", "A3: Food");
+  await hide.first().press("Enter");
+  // The server is not told how the rows lay. So the page looks itself.
+  await expect(errors(page)).toContainText("Nothing was changed");
+  expect(await hidden(ws)).toEqual([]);
+});
+
+for (const [item, left, gone] of [
+  ["Clear contents", ["Rent", "Food", null, "Water", null, null], []],
+  ["Delete row", ["Rent", "Food", "Water", null, null, null], []],
+  ["Hide row", ["Rent", "Food", "Gas1", "Water", null, null], [2]],
+] as [string, (string | null)[], number[]][]) test(`${item} in a menu is done when somebody else changed only a value while the menu was open`, async ({ page }) => {
+  const { ws } = await start(page, "Calc");
+  for (const [r, text] of ["Rent", "Food", '="Gas"&D1', "Water"].entries()) await put(ws, 0, r, 0, text);
+  await goToCell(page, "A3");
+  await expect(selected(page)).toHaveAttribute("aria-label", /^A3: Gas\b/);
+  await page.keyboard.press("Shift+F10");
+  const act = await menuItem(page, new RegExp(`^${item}`));
+  await put(ws, 0, 0, 3, "1");
+  // The page has read it.
+  await expect(selected(page)).toHaveAttribute("aria-label", /^A3: Gas1\b/);
+  await act.first().press("Enter");
+  await expect.poll(async () => [await column(ws, "Calc"), await hidden(ws)]).toEqual([left, gone]);
+  await expect(errors(page)).toHaveCount(0);
+});
+
+test("commands of the menu, one after another, are not stopped by the person's own changes", async ({ page }) => {
+  const { ws } = await start(page, "Calc");
+  const choose = async (name: RegExp) => { await page.keyboard.press("Shift+F10"); await (await menuItem(page, name)).first().press("Enter"); };
+  for (let r = 0; r < 6; r++) await put(ws, 0, r, 0, `v${r + 1}`);
+  await goToCell(page, "A2");
+  await expect(selected(page)).toHaveAttribute("aria-label", "A2: v2");
+  for (let i = 0; i < 2; i++) await choose(/^Delete row/);
+  await expect.poll(() => column(ws, "Calc")).toEqual(["v1", "v4", "v5", "v6", null, null]);
+  for (let i = 0; i < 2; i++) await choose(/^Insert row above/);
+  await expect.poll(() => column(ws, "Calc")).toEqual(["v1", null, null, "v4", "v5", "v6"]);
+  await page.keyboard.type("new");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => column(ws, "Calc")).toEqual(["v1", "new", null, "v4", "v5", "v6"]);
+  await choose(/^Hide row/);
+  await expect.poll(() => hidden(ws)).toEqual([2]);
+  await menuCommand(page, "Edit", /^Undo/);
+  await expect.poll(() => hidden(ws)).toEqual([]);
+  await expect(errors(page)).toHaveCount(0);
+  await expect(page.locator(".grid-note")).toBeHidden();
 });
 
 for (const [what, press, after] of [

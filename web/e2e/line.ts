@@ -1,16 +1,22 @@
-// What the tests of a lost connection share (idleclose.spec.ts, outage.spec.ts): the page's connection in the
-// hands of the test, what the page shows meanwhile, and its clock.
+// What the tests of a lost connection (idleclose.spec.ts, outage.spec.ts) and of cells that come late
+// (unseen.spec.ts) share: the page's connection in the hands of the test, what the page shows meanwhile, and its
+// clock.
 
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
 import { goToCell, type Server } from "./server";
 
-export type Frame = { id: number; op: string; mutation_id?: string; inputs?: { value: string }[]; edits?: { value: string }[] };
+export type Frame = {
+  id: number; op: string; mutation_id?: string; row_count?: number; column_count?: number;
+  inputs?: { value: string }[]; edits?: { value: string; base?: unknown }[];
+};
 
 /** What the server tells the pages of a workbook that it closes for one of these reasons. */
 export const CLOSED = { event: "workbook_closed", reason: "idle" };
 
 /** The requests of these tests that change the workbook. */
 const CHANGES = ["sheet_set", "sheet_fill", "sheet_insert_rows", "sheet_delete_rows", "step_undo", "edit"];
+/** The requests that bring cells to the screen. */
+const READS = ["sheet_fetch", "sheet_table_fetch", "fetch"];
 
 /** A page's connection to the server, in the hands of the test. */
 export class Line {
@@ -24,8 +30,14 @@ export class Line {
   caught: Frame | undefined;
   /** What the server itself said when it closed the workbook. */
   told: unknown;
+  /** What is answered in the server's place, by `op`, */
+  answers: Record<string, () => unknown> = {};
+  /** and the server's own words as the page hears them. */
+  retell: (said: string) => string = (said) => said;
   private wanted = "";
   private lost = 0;
+  private holds = false;
+  private held: string[] = [];
   private page!: WebSocketRoute;
   private server!: WebSocketRoute;
 
@@ -33,17 +45,20 @@ export class Line {
     await page.routeWebSocket(/\/ws\//, (client) => {
       this.tries++;
       if (this.down) { void client.close(); return; }
-      const server = client.connectToServer();
-      [this.page, this.server] = [client, server];
+      const server = client.connectToServer(), reads = new Set<number | undefined>();
+      [this.page, this.server, this.held] = [client, server, []];
       client.onMessage((m) => {
-        const frame = JSON.parse(String(m)) as Frame;
+        const frame = JSON.parse(String(m)) as Frame, answer = this.answers[frame.op];
         if (CHANGES.includes(frame.op)) this.sent.push(frame);
-        if (frame.op === this.wanted) { this.wanted = ""; this.caught = frame; } else server.send(m);
+        if (READS.includes(frame.op) && !(frame.row_count === 1 && frame.column_count === 1)) reads.add(frame.id);
+        if (answer) this.say({ id: frame.id, ok: true, result: answer() });
+        else if (frame.op === this.wanted) { this.wanted = ""; this.caught = frame; } else server.send(m);
       });
       server.onMessage((m) => {
-        const said = JSON.parse(String(m)) as { id?: number; event?: string };
+        const said = JSON.parse(String(m)) as { id?: number; event?: string }, heard = this.retell(String(m));
         if (said.event === CLOSED.event) this.told = said;
-        if (said.id !== this.lost) client.send(m);
+        if (said.id === this.lost) return;
+        if (this.holds && reads.has(said.id)) this.held.push(heard); else client.send(heard);
       });
     });
   }
@@ -54,6 +69,15 @@ export class Line {
   pass(): void { this.server.send(JSON.stringify(this.caught)); }
   /** or it arrives and is carried out, but the answer is lost on its way back. */
   deliver(): void { this.lost = this.caught!.id; this.pass(); }
+
+  /** From now on no cells come to the page, as on a very slow line. A read of one cell is answered: the page checks an
+   *  entry with it, and shows nothing of that. */
+  hold(): void { this.holds = true; }
+  /** The cells come after all. */
+  release(): void {
+    this.holds = false;
+    for (const m of this.held.splice(0)) this.page.send(m);
+  }
 
   /** A closing workbook refuses what still comes in, */
   refuse(): void {
@@ -116,6 +140,29 @@ export const shown = (page: Page) => page.evaluate(() => (window as unknown as {
 /** The messages, in their order. */
 export const errors = (page: Page) => page.evaluate(() => (window as unknown as { errors: string[] }).errors);
 
+/** Three values were typed one after the other into `cells` of `sheet`, and each was refused, for the reason `why`: the
+ *  cells hold `theirs`. The page asks about the first one, and that question stays. The others are in the note, and from
+ *  there they are stored too: `mine` is there in the end. */
+export async function noneIsLost(page: Page, { sheet, cells, typed, why, now, theirs, mine = typed }: {
+  sheet: string; cells: string[]; typed: string[]; why: (cell: string) => string; now: () => Promise<unknown[]>; theirs: unknown[]; mine?: unknown[];
+}): Promise<void> {
+  const overwrite = page.getByRole("button", { name: "Overwrite" }), question = page.locator(".toast-error").filter({ has: overwrite, hasText: why(cells[0]) });
+  await expect(question).toBeVisible();
+  await expect(note(page)).toContainText(`${sheet}!${cells[1]}, “${typed[1]}”. Not saved: ${why(cells[1])}`);
+  await expect(note(page)).toContainText("And 1 more");
+  await expect(question).toBeVisible();
+  expect(await now()).toEqual(theirs);
+  await overwrite.click();
+  await expect.poll(now).toEqual([mine[0], ...theirs.slice(1)]);
+  for (const i of [1, 2]) {
+    await note(page).getByRole("button", { name: `Correct ${sheet}!${cells[i]}` }).click();
+    await expect(editor(page)).toHaveValue(typed[i]);
+    await page.keyboard.press("Enter");
+  }
+  await expect.poll(now).toEqual(mine);
+  await expect(note(page)).toBeHidden();
+}
+
 /** From then on the status never said "Saved", or only with the entry open again in its cell. */
 export async function neverCalledSaved(page: Page, since: number): Promise<void> {
   const said = (await shown(page)).slice(since);
@@ -143,9 +190,9 @@ export async function open(page: Page, server: Server, name: string, first?: Cal
   return { wb, line };
 }
 
-/** Go to a cell of column A, and wait until the page has read it: what is entered over a cell that was not
- *  read yet is not checked against what others did. Only for a page that is connected: a paused one reads
- *  nothing more. */
+/** Go to a cell of column A, and wait until the page has read it: about what is entered over a cell that was not
+ *  read yet it asks first (unseen.spec.ts). Only for a page that is connected: a paused one reads nothing
+ *  more. */
 export async function goTo(page: Page, row: number): Promise<void> {
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");
