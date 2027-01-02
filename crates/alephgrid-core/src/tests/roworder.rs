@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 const CHUNK: u64 = 1 << 16;
 /// The fault point just before a Table is read to build its index.
 const POINT: &str = "position_index";
+/// The fault point just after a change is committed, before what it took away is forgotten.
+const COMMITTED: &str = "committed";
 /// The longest wait for another thread. A test that waits this long has failed.
 const LONGEST: Duration = Duration::from_secs(60);
 
@@ -367,7 +369,21 @@ fn rows_at_the_edge_of_a_bucket_are_counted_once() {
     }
 }
 
-/// The statement for a real chunk runs, and reads the Table without sorting it.
+/// Whether a line of code, not of a comment, has a window of SQL in it.
+fn has_window(code: &str) -> bool {
+    let lines = code.lines().filter(|l| !l.trim_start().starts_with("//"));
+    lines.flat_map(|l| l.split(|c: char| !c.is_alphanumeric() && c != '_')).any(|w| w.eq_ignore_ascii_case("over") || w.eq_ignore_ascii_case("window"))
+}
+
+/// `code` without the item that begins at each `start` and ends at the first line that is `end`.
+fn without(code: &str, start: &str, end: &str) -> String {
+    let mut parts = code.split(start);
+    let first = parts.next().unwrap_or_default().to_string();
+    parts.fold(first, |kept, rest| kept + rest.split_once(end).expect("the item ends").1)
+}
+
+/// The statement for a real chunk runs, and reads the Table without sorting it. It is the only one
+/// for a Table with a hole.
 #[test]
 fn the_index_is_counted_not_sorted() {
     let (t, _) = holed(1_000, "n = 5");
@@ -376,9 +392,20 @@ fn the_index_is_counted_not_sorted() {
     let mut plan = t.wb.conn.prepare(&format!("EXPLAIN {sql}")).unwrap();
     let plan: Vec<String> = plan.query_map([], |r| r.get(1)).unwrap().map(Result::unwrap).collect();
     assert!(!plan.join("\n").to_uppercase().contains("WINDOW"), "{}", plan.join("\n"));
+    statements_run();
+    assert_eq!(PosIndex::build(&t.wb.conn, "t", 1, false).unwrap().rows(), 999);
+    assert_eq!(statements_run(), 1);
+
+    // No other statement sorts: only the keys of a crowded place are put in order.
+    let build = include_str!("../roworder/build.rs");
+    assert!(has_window(build), "the check finds the window there is");
+    assert!(!has_window(&without(build, "fn cut_in_order(", "\n}\n")), "build.rs has a window outside cut_in_order");
+    let position = include_str!("../roworder/position.rs");
+    assert!(!has_window(&without(position, "    #[cfg(test)]\n", "\n    }\n")), "position.rs has a window outside tests");
 }
 
-/// A place where many rows were put is cut with at most three more statements, however uneven its keys.
+/// A crowded bucket is cut with at most two more statements, however uneven its keys. A place across
+/// the border of two buckets crowds both.
 #[test]
 fn a_crowded_place_takes_few_statements() {
     let conn = Connection::open_in_memory().unwrap();
@@ -386,14 +413,17 @@ fn a_crowded_place_takes_few_statements() {
     let ten: Vec<i64> = appended(2_000).chain((0..10).flat_map(|c| (0..300).map(move |i| c * 170 * ORD_GAP + 1 + i))).collect();
     // Crowds at distances that double: cutting in equal widths takes one pass for each.
     let doubling: Vec<i64> = appended(100).chain((0..20).flat_map(|c| (0..20).map(move |i| 1 + (1i64 << c) * 32 + i))).collect();
-    for (what, places, mut keys) in [("ten crowds", 10, ten), ("crowds in a crowd", 1, doubling)] {
+    let border: Vec<i64> = appended(200).chain((-300..300).map(|i| 64 * ORD_GAP + 2 * i + 1)).collect();
+    for (what, buckets, mut keys) in [("ten crowds", 10, ten), ("crowds in a crowd", 1, doubling), ("a crowd across a border", 2, border)] {
         keys.sort_unstable();
+        let crowded = keys.chunk_by(|a, b| a / (64 * ORD_GAP) == b / (64 * ORD_GAP)).filter(|b| b.len() > 128).count();
+        assert_eq!(crowded, buckets, "{what}: the case this test is about");
         hold_keys(&conn, &keys).unwrap();
         statements_run();
         let index = PosIndex::build_in_chunks(&conn, "t", 1, 64).unwrap();
         let ran = statements_run();
         answers_as_sorted(&conn, &index, 128).unwrap_or_else(|e| panic!("{what}: {e:#}"));
-        assert!((1..=1 + 3 * places).contains(&ran), "{what}: {ran} statements");
+        assert!((1..=1 + 2 * buckets).contains(&ran), "{what}: {ran} statements");
     }
 }
 
@@ -439,13 +469,18 @@ fn a_plain_edit_builds_no_index() {
 
 /// The three ways to add `n` rows at the end.
 fn append(wb: &mut Workbook, view: u64, way: &str, n: u64) {
+    try_append(wb, view, way, n).unwrap_or_else(|e| panic!("{way}: {e:#}"));
+}
+
+fn try_append(wb: &mut Workbook, view: u64, way: &str, n: u64) -> anyhow::Result<()> {
     let rows = wb.view_info(view).unwrap().row_count;
     match way {
-        "typed" => { wb.edit(view, &(0..n).map(|i| edit(rows + i, "n", "-3")).collect::<Vec<_>>()).unwrap(); }
-        "inserted" => { wb.insert_rows(view, rows, n).unwrap(); }
-        "sql" => { wb.sql_change(&format!("INSERT INTO t (n) SELECT i FROM range({n}) r(i)"), &[]).unwrap(); }
+        "typed" => { wb.edit(view, &(0..n).map(|i| edit(rows + i, "n", "-3")).collect::<Vec<_>>())?; }
+        "inserted" => { wb.insert_rows(view, rows, n)?; }
+        "sql" => { wb.sql_change(&format!("INSERT INTO t (n) SELECT i FROM range({n}) r(i)"), &[])?; }
         other => panic!("{other}"),
     }
+    Ok(())
 }
 
 /// New rows get the same ids and keys whether the index was there or not, and no index is built.
@@ -512,6 +547,31 @@ fn an_append_taken_back_leaves_no_last_key() {
         append(&mut t.wb, view, way, 1);
         assert_eq!(keys(&t.wb).split_off(998), [(1_000, 1_000 * ORD_GAP), (1_001, 1_001 * ORD_GAP)], "{way}");
         pages_are_right(&t.wb, view, "t");
+    }
+}
+
+/// The largest key there is can be used. After it an append is refused, and nothing is stored.
+#[test]
+fn an_append_past_the_largest_key_is_refused() {
+    for way in ["typed", "inserted", "sql"] {
+        for warm in [false, true] {
+            let (mut t, view) = holed(1_000, "n = 5");
+            t.wb.conn.execute(&format!("UPDATE main.t SET _rf_ord = {} WHERE n = 999", i64::MAX - ORD_GAP), []).unwrap();
+            if warm {
+                t.wb.verify_index("t").unwrap();
+            }
+            append(&mut t.wb, view, way, 1);
+            assert_eq!(keys(&t.wb).last().unwrap().1, i64::MAX, "{way}, warm: {warm}");
+            pages_are_right(&t.wb, view, "t");
+            if !warm {
+                forget(&t.wb, "t");
+            }
+            let before = fingerprint(&t.wb);
+            let e = try_append(&mut t.wb, view, way, 1).unwrap_err();
+            assert!(format!("{e:#}").contains("order keys are exhausted"), "{way}, warm: {warm}: {e:#}");
+            assert_eq!(fingerprint(&t.wb), before, "{way}, warm: {warm}");
+            pages_are_right(&t.wb, view, "t");
+        }
     }
 }
 
@@ -796,7 +856,103 @@ fn an_older_index_never_replaces_a_newer_one() {
     pages_are_right(&t.wb, view, "t");
 }
 
+/// A snapshot that is older than the shared index, or than something that was forgotten, cannot leave
+/// its index to others. It still has it for its own next question, also through a handle inside it.
+#[test]
+fn an_older_snapshot_builds_once() {
+    for drops in [false, true] {
+        for inside_first in [false, true] {
+            let what = format!("another Table dropped: {drops}, asked inside first: {inside_first}");
+            let (mut t, view) = holed(200_000, "n = 5");
+            make(&mut t.wb, "other", 10);
+            let reader = t.wb.reader().unwrap();
+            let db = reader.db();
+            let built = db.snapshot(|| {
+                // The first statement opens the snapshot.
+                let gen = storage::table_meta(db.conn, "t")?.gen;
+                if drops {
+                    t.wb.drop_table("other")?;
+                } else {
+                    t.wb.insert_rows(view, 70_000, 3)?;
+                    t.wb.fetch(view, 0, 50)?;
+                }
+                let before = t.wb.shared().index_builds();
+                for inside in [inside_first, !inside_first] {
+                    let index = if inside { db.inside().index("t")? } else { db.index("t")? };
+                    anyhow::ensure!((index.gen(), index.rows()) == (gen, 199_999), "generation {}, {} rows", index.gen(), index.rows());
+                    index.verify(db.conn, "t")?;
+                }
+                Ok(t.wb.shared().index_builds() - before)
+            });
+            assert_eq!(built.unwrap_or_else(|e| panic!("{what}: {e:#}")), 1, "{what}");
+            pages_are_right(&t.wb, view, "t");
+        }
+    }
+}
+
 // ---------------------------------------------------------------- Tables that go and come
+
+/// Tables `t` and `u`. Once `u` is renamed to `t` it has the generation that `t` has now.
+fn two_tables() -> TempWb {
+    let mut t = TempWb::new();
+    make(&mut t.wb, "t", 150_000);
+    cut(&mut t.wb, "t", "n = 5");
+    cut(&mut t.wb, "t", "n = 6");
+    make(&mut t.wb, "u", 150_000);
+    cut(&mut t.wb, "u", "n = 140000");
+    t
+}
+
+/// What a handle remembers ends with its snapshot: in the next one the name can be another Table's.
+#[test]
+fn a_handle_remembers_no_index_after_its_snapshot() {
+    let mut t = two_tables();
+    let reader = t.wb.reader().unwrap();
+    let db = reader.db();
+    let ask = || db.snapshot(|| {
+        let index = db.index("t")?;
+        index.verify(db.conn, "t")?;
+        Ok(index.gen())
+    });
+    let gen = ask().unwrap();
+    t.wb.rename_table("t", "gone").unwrap();
+    t.wb.rename_table("u", "t").unwrap();
+    assert_eq!(ask().unwrap(), gen, "the right index; the same generation is the case this test is about");
+}
+
+/// A change is committed, and the index of the Table that had the name is not forgotten yet. Whoever
+/// reads just then sees the new Table, and must not go by that index.
+#[test]
+fn a_page_between_the_commit_and_the_forgetting_is_right() {
+    for drops in [true, false] {
+        let mut t = two_tables();
+        t.wb.verify_index("t").unwrap();
+        let gen = storage::table_meta(&t.wb.conn, "t").unwrap().gen;
+        let wanted = ids(&t.wb, "u", 145_000, 50);
+        assert_ne!(wanted, ids(&t.wb, "t", 145_000, 50));
+        let reader = t.wb.reader().unwrap();
+        let (tell, told) = channel::<anyhow::Result<Vec<i64>>>();
+        // What it reads is compared later: a panic here would leave the workbook half told of the change.
+        crate::faults::run_at(COMMITTED, move || {
+            let view = reader.open_view(spec("t"));
+            tell.send(view.and_then(|v| Ok(reader.fetch(v.view_id, 145_000, 50, 0, None)?.ids))).unwrap();
+        });
+        at_once(&mut t.wb, |wb| {
+            if drops {
+                wb.drop_table("t")?;
+            } else {
+                wb.rename_table("t", "gone")?;
+            }
+            wb.rename_table("u", "t").map(|_| ())
+        })
+        .unwrap();
+        let got = told.try_recv().expect("the change came to that point").unwrap_or_else(|e| panic!("dropped: {drops}: {e:#}"));
+        assert_eq!(got, wanted, "dropped: {drops}");
+        assert_eq!(storage::table_meta(&t.wb.conn, "t").unwrap().gen, gen, "the case this test is about");
+        let view = t.wb.open_view(spec("t")).unwrap().view_id;
+        pages_are_right(&t.wb, view, "t");
+    }
+}
 
 /// A new Table has the name and the generation of one that is gone. A reader from before neither
 /// leaves it the old index nor takes the new one.
