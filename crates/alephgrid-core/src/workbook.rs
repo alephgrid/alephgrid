@@ -912,7 +912,6 @@ impl Workbook {
     }
 
     /// [`Workbook::create_numbered`] for any SELECT: a streaming row_number() keeps its order.
-    /// There is one window only, which the engine can leave out over a stored table.
     fn create_by_window(&self, name: &str, cols: &[Column], select: &str) -> String {
         let number = self.free_name(cols, "_rf_n");
         self.create_numbered(name, cols, &format!("SELECT (row_number() OVER () - 1)::BIGINT AS {}, * FROM ({select})", ident(&number)), &number)
