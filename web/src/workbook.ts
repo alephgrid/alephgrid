@@ -3286,8 +3286,6 @@ export class WorkbookScreen {
 
   /** Where the person was in each sheet, by its id, while the workbook is open. */
   private sheetPlaces = new Map<number, GridPlace>();
-  /** When each sheet was opened first, by its id, and how far it was scrolled then (see `first`). */
-  private firstOpened = new Map<number, { since: Since; x: number; y: number }>();
 
   private showSheet(index: number, chosen = true): boolean {
     const info = this.sheets.find((s) => s.index === index);
@@ -3328,8 +3326,6 @@ export class WorkbookScreen {
       // Start on the first record, not on its header.
       const first = this.model.tables[0];
       this.grid.select(first ? { r: Math.min(1, first.lastRow), c: first.c0 } : { r: 0, c: 0 });
-      const { x, y } = this.grid.place();
-      this.firstOpened.set(info.id, { since: { at: this.rpc.revisions.last, layout: info.layout }, x, y });
     }
     this.look.enter();
     void this.loadComments();
@@ -3964,13 +3960,7 @@ export class WorkbookScreen {
     if ((area && !area.isRecord(r)) || model.base(r, c) !== undefined) return null;
     const was = model.was(r, c);
     if (was?.value === undefined && !seen) return null;
-    return { base: was?.value ?? (area ? null : ""), since: was?.since ?? this.first(r, c, model) ?? NEVER, ...(was?.record === undefined ? {} : { record: was.record }) };
-  }
-  /** Who opens a sheet and types at once knows it from before. So the cells of its first screen count as seen when the
-   *  sheet was opened, as long as nothing was scrolled: the person is asked only when somebody else changed them since. */
-  private first(r: number, c: number, { info }: SheetModel): Since | undefined {
-    const opened = info ? this.firstOpened.get(info.id) : undefined, { x, y } = this.grid.place();
-    return opened && opened.x === x && opened.y === y && this.grid.inView().some((v) => r >= v.r0 && r <= v.r1 && c >= v.c0 && c <= v.c1) ? opened.since : undefined;
+    return { base: was?.value ?? (area ? null : ""), since: was?.since ?? NEVER, ...(was?.record === undefined ? {} : { record: was.record }) };
   }
   /** Tells of each cell of `area` whether the person sees that it is not read yet: when it is the only one, when it is on
    *  the screen, or around the cell they are at, which is what the screen shows next. Of a selection that is larger than a

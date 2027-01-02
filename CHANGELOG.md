@@ -74,7 +74,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   whatever the cells held, also what somebody else had just entered, and *Delete* cleared it. Now the page knows
   what it read last in each cell. If somebody else changed the cell since, or if it is not empty and was never
   on your screen, nothing is changed. The page says so and offers *Overwrite*. It does not ask when nobody but
-  you changed the cell. The first screen of a sheet counts as seen from the moment you open the sheet.
+  you changed the cell.
 
 ### Known issues
 

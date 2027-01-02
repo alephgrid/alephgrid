@@ -63,9 +63,6 @@ cell that was never read counts as empty.
 * When the server refuses such a change, the browser reads the cells and the history once. If nobody else
   changed them since, it sends the change again with what they hold now. Otherwise the person is asked, as with
   any conflict. Of a cell that was never read, the question says that it was changed before it was on the screen.
-* The first screen of a sheet counts as read when the sheet is opened for the first time, until something is
-  scrolled: who opens a sheet and types at once knows it from before. They are asked about its cells only when
-  somebody else changed them after the sheet was opened.
 * A paste, a fill and a move of cells have no bases. So the browser first reads the cells on the screen that were
   not read yet, and asks when one is not empty. Cells further down are replaced, as in any area. Somebody else
   can still change a cell between that look and the change.
