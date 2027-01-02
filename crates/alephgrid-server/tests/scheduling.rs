@@ -635,8 +635,8 @@ async fn a_stopped_waiting_change_does_not_stop_a_change_outside_the_queue() {
 
 /// Guards the loop that reads a connection's messages. While a change of the sheets is open,
 /// whoever reads the sheets waits for its end, and the server's regular look at their size does so
-/// with the one connection that is kept for such work. Closing a view and cancelling a request
-/// must need neither: otherwise one long change stops a person from stopping anything.
+/// with the one connection that is kept for such work. Closing a view, asking for a recalculation
+/// and cancelling a request must need neither: otherwise one long change stops a person from stopping anything.
 ///
 /// The change is held just before its commit. Expected on the code before the fix: green.
 #[tokio::test(flavor = "multi_thread")]
@@ -682,11 +682,12 @@ async fn a_view_closes_and_a_stop_is_heard_while_a_long_change_is_open() {
     assert!(!look.is_finished(), "the look at the size does not wait for the change, so this run shows nothing");
     let at_once = async {
         assert_eq!(ws.ok("close_view", json!({ "view_id": other })).await, Value::Null);
+        assert_eq!(ws.ok("recalculate", json!({ "table": "t" })).await, json!(true));
         assert_eq!(ws.ok("cancel", json!({ "request": waiting })).await, json!(true));
         let reply = ws.reply(waiting).await.unwrap();
         assert_eq!(reply["code"], "cancelled", "{reply}");
     };
-    tokio::time::timeout(Duration::from_secs(2), at_once).await.expect("closing a view or cancelling waited for the open change");
+    tokio::time::timeout(Duration::from_secs(2), at_once).await.expect("closing a view, recalculating or cancelling waited for the open change");
     assert!(!change.is_finished() && !look.is_finished(), "the change was open all the time");
     go_on.send(()).expect("the change was held until now");
     change.await.unwrap().unwrap();
@@ -703,11 +704,15 @@ async fn a_view_closes_and_a_stop_is_heard_while_a_long_change_is_open() {
 /// them runs at any time. The query must get a reader after the time in which waiting work ages
 /// plus one long read, and not only when nobody asks for figures any more.
 ///
-/// So: the first two reads are asked for before the query has aged. The fourth is asked for when
-/// both have ended, while the third runs or waits. The query must be answered before the fourth
-/// read is. This compares two ends and no times, so a slow machine does not change it.
+/// So: the first two reads are asked for before the query has aged. The third is asked for when the
+/// first ends, the fourth when the second ends, the fifth when the third ends. The query must be
+/// answered before the fourth read is.
 ///
-/// Expected on the code before the fix: green. It takes about 8 seconds.
+/// This compares two ends and no times, so a slow machine does not change it. If the query had to
+/// wait until no figures are read, it would run after the fifth read too, and that one begins while
+/// the fourth runs: the two ends are then most of a read apart.
+///
+/// Expected on the code before the fix: green. It takes about 11 seconds.
 #[tokio::test(flavor = "multi_thread")]
 async fn overlapping_long_reads_do_not_starve_a_waiting_query() {
     let dir = tempfile::tempdir().unwrap();
@@ -734,12 +739,16 @@ async fn overlapping_long_reads_do_not_starve_a_waiting_query() {
     let (status, answer, _) = second.await.unwrap();
     expect_every_figure(status, &answer, value);
     let fourth = read_figures(&server, &wb);
-    let reply = ws.reply(query).await.unwrap();
-    let answered = Instant::now();
+    // At the same time: the answer is noted when it comes, and the fifth read asked for at once.
+    let ((reply, answered), fifth) = tokio::join!(async { (ws.reply(query).await.unwrap(), Instant::now()) }, async {
+        let (status, answer, _) = third.await.unwrap();
+        expect_every_figure(status, &answer, value);
+        read_figures(&server, &wb)
+    });
     assert_eq!(reply["result"]["rows"], json!([[42]]), "{reply}");
-    let (status, answer, _) = third.await.unwrap();
-    expect_every_figure(status, &answer, value);
     let (status, answer, ended) = fourth.await.unwrap();
+    expect_every_figure(status, &answer, value);
+    let (status, answer, _) = fifth.await.unwrap();
     expect_every_figure(status, &answer, value);
     assert!(answered < ended, "the query waited until nobody read figures any more: {:?}", answered - asked);
     ws.close().await;
@@ -749,11 +758,16 @@ async fn overlapping_long_reads_do_not_starve_a_waiting_query() {
 /// Guards opening a workbook's page while several people read slow key figures. The page asks
 /// once and shows an error when that fails, so the answer must be 200, however late.
 ///
-/// How late it may be: at worst all six reads run before it, one after the other. That is about
-/// 12 seconds here, so it gets 20. It may well be later than the time limit of a request, which is
-/// 2 seconds in this test (and 30 by default): that limit must not count for this read.
+/// The page must take turns with the figures, not stand behind all of them in one queue. Six reads
+/// are there before it: two run and four wait. In turns, the page has a reader when the first of
+/// them ends, and then at most the two that ran have ended. In one queue it would come after all
+/// that wait, when five have ended. So when the page is there, at least three must still be read.
+/// This is an order, not a time.
 ///
-/// Expected on the code before the fix: green.
+/// The time limit of a request is 2 seconds here, about as long as one of these reads takes. It
+/// must not count for the page.
+///
+/// On the code before the fix chance decides who is next, so there this can be red or green.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workbook_page_opens_behind_slow_key_figures() {
     let dir = tempfile::tempdir().unwrap();
@@ -771,8 +785,11 @@ async fn a_workbook_page_opens_behind_slow_key_figures() {
     let reads: Vec<_> = (0..6).map(|_| read_figures(&server, &wb)).collect();
     eventually("all six reads run or wait", || h.active().max(h.sched.load()) >= 6).await;
     let page = format!("/api/workbooks/{wb}");
-    let (status, about) = tokio::time::timeout(Duration::from_secs(20), server.get(&page)).await.expect("the page waited longer than all the reads before it take");
+    assert!(reads.iter().all(|read| !read.is_finished()), "a read ended before the page was asked for, so this run shows nothing");
+    let (status, about) = server.get(&page).await;
+    let ended = reads.iter().filter(|read| read.is_finished()).count();
     assert_eq!((status, &about["tables"][0]["name"]), (200, &json!("t")), "{about}");
+    assert!(ended <= 3, "the page stood behind the key figures: {ended} of 6 reads ended before it came");
     for read in reads {
         let (status, answer, _) = read.await.unwrap();
         expect_every_figure(status, &answer, value);
@@ -781,14 +798,27 @@ async fn a_workbook_page_opens_behind_slow_key_figures() {
     server.stop().await;
 }
 
+/// Whether the server itself changed what a sheet shows since the last look at `events`.
+fn server_changed_a_sheet(events: &mut tokio::sync::broadcast::Receiver<Event>) -> bool {
+    let mut changed = false;
+    while let Ok(event) = events.try_recv() {
+        // 0: the server did this, no connection.
+        changed |= matches!(event, Event::SheetChanged { origin: 0, .. });
+    }
+    changed
+}
+
 /// Guards the result of a function in a cell while both readers are taken. The thread that works
-/// it out takes the calls off their list and then reads the functions. If that read fails, nobody
-/// has the calls any more, and the cell keeps saying that it is being worked out.
+/// it out takes the calls off their list and then reads the functions, for which it has to wait.
 ///
-/// The readers are taken for about a second. What happens when they are taken for longer than that
-/// read may wait is not tested here.
+/// For the first cell the readers are free after about a second, and the result must come.
 ///
-/// Expected on the code before the fix: green.
+/// For the second cell that read fails: it is cancelled while it waits, as turning Python off does
+/// it. Nobody else has the calls by then, so they must be back on their list, or the cell says for
+/// good that it is being worked out. The thread is then started again, as after any change. Nothing
+/// is changed here, because a change could ask for the calls anew and hide that they were lost.
+///
+/// This needs the fix: before it, that read did not wait in the queue.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_function_result_is_not_lost_when_the_readers_are_busy() {
     let dir = tempfile::tempdir().unwrap();
@@ -799,29 +829,34 @@ async fn a_function_result_is_not_lost_when_the_readers_are_busy() {
     let definition = json!({ "name": "TWICE", "kind": "sql", "arguments": ["v"], "source": "v * 2", "documentation": "", "tests": [] });
     ws.ok("publish_function", json!({ "definition": definition })).await;
     let h = server.state.controller.handle(&wb).unwrap();
-    eventually("nothing else runs", || h.is_quiet()).await;
-    let mut readers = Vec::new();
-    for n in 0..2 {
-        let mut reader = h.sched.submit((u64::MAX, n), Lane::Read, Class::Interactive).unwrap();
-        reader.granted().await;
-        readers.push(reader);
-    }
-    let mut events = h.events.subscribe();
-    let mut stored = false;
-    ws.ok("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 0, "value": "=TWICE(21)" }] })).await;
-    eventually("the result waits for a reader, or needed none", || {
-        while let Ok(event) = events.try_recv() {
-            stored |= matches!(event, Event::SheetChanged { origin: 0, .. });
+    for (row, fails) in [(0, false), (1, true)] {
+        eventually("nothing else runs", || h.is_quiet()).await;
+        let mut events = h.events.subscribe();
+        let mut readers = Vec::new();
+        for n in 0..2 {
+            let mut reader = h.sched.submit((u64::MAX, n), Lane::Read, Class::Interactive).unwrap();
+            reader.granted().await;
+            readers.push(reader);
         }
-        stored || h.sched.waiting().0 > 0
-    })
-    .await;
-    // Let it wait: a read that gives up early would have lost the calls by now.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    drop(readers);
-    told_by_the_server(&mut ws).await;
-    let cell = ws.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 1, "column_count": 1 })).await;
-    assert_eq!(cell["rows"][0][0][0], "42", "{cell}");
+        ws.ok("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": row, "column": 0, "value": format!("=TWICE({})", 21 + row) }] })).await;
+        eventually("the read of the functions waits for a reader", || h.sched.waiting().0 > 0).await;
+        // Let it wait: a read that gives up early would have failed by now.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if fails {
+            assert!(h.functions.take_pending().is_empty(), "the calls were not taken yet, so this run shows nothing");
+            h.cancel_functions();
+            eventually("the read of the functions gives up", || h.sched.waiting().0 == 0).await;
+        }
+        drop(readers);
+        if fails {
+            eventually("the thread ends", || h.is_quiet()).await;
+            assert!(!server_changed_a_sheet(&mut events), "the read did not fail, so this run shows nothing");
+            h.compute_functions_later();
+        }
+        eventually("the cell has its result", || server_changed_a_sheet(&mut events)).await;
+        let cell = ws.ok("sheet_fetch", json!({ "sheet": 0, "row_start": row, "row_count": 1, "column_count": 1 })).await;
+        assert_eq!(cell["rows"][0][0][0], (2 * (21 + row)).to_string(), "{cell}");
+    }
     ws.close().await;
     server.stop().await;
 }
