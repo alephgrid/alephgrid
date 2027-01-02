@@ -80,7 +80,7 @@ import { groupAt, OutlineStrips, type LineAxis } from "./outline";
 import { areaContains, areaOf, rangeOf } from "./sheetarea";
 import { Mine, NEVER, type Since } from "./known";
 import { Grid, goesOn, sameRange, type AgentOutline, type Began, type Cell, type GridEdit, type GridPlace, type NewRow, type PressedOn, type Range } from "./grid";
-import type { AreaRead, HistoryEntry, HistoryStep, RowHeights, RuleAnswer, SheetRange, SheetShows } from "./protocol";
+import type { AreaRead, HistoryEntry, RowHeights, RuleAnswer, SheetRange, SheetShows } from "./protocol";
 import type {
   ColumnLabel, ServerEvent, SheetCopy, SheetInfo, ViewSpec, WorkbookMeta,
 } from "./types";
@@ -180,11 +180,16 @@ const sinceOf = (e: GridEdit): Since | undefined => e.since ?? e.began?.since;
 interface Replacing { edits: GridEdit[]; area?: TableArea; records?: (number | undefined)[] }
 /** The rectangle around the cells of edits. */
 const boxOf = (edits: GridEdit[]): CellArea => areaOf(edits.reduce((b, { r, c }) => ({ r0: Math.min(b.r0, r), r1: Math.max(b.r1, r), c0: Math.min(b.c0, c), c1: Math.max(b.c1, c) }), { r0: Infinity, r1: 0, c0: Infinity, c1: 0 }));
-/** Whether an Undo of ours, of `step`, can have brought into a cell what the person did not see there. They know the cell
- *  as it was at revision `at`, so the Undo of a later step only brings that back. And when they typed over a cell that was
- *  read (`read`), they saw what it held before. */
-const bringsBack = (step: HistoryStep | undefined, at: number, read: boolean): boolean =>
-  !step || (!step.done && step.step <= at && !LOOKS.includes(step.label) && !(read && step.label === "edit"));
+/** Whether an Undo or a Redo of ours can have brought into a cell what the person did not see there. They know the cell as it
+ *  was at revision `at`, so the Undo of a later step only brings that back. They know what a step of this page (`own`) put
+ *  there, and also what it went over if they typed it over a cell that was read (`read`). Any other step is one of their
+ *  agent, or of another window. */
+function bringsBack({ op, step }: HistoryEntry, at: number, own: boolean, read: boolean): boolean {
+  if (op !== "step_undo" && op !== "step_redo") return false;
+  if (!step) return true;
+  if (LOOKS.includes(step.label) || step.done !== (op === "step_redo")) return false;
+  return step.done ? !own : step.step <= at && !(own && read && step.label === "edit");
+}
 /** What is said of cells that hold something which the person did not see, or that could not be looked at (`there` false). */
 const unseen = (edits: GridEdit[], there = true): string => {
   const names = edits.slice(0, 3).map(({ r, c }) => `${columnLetter(c)}${r + 1}`).join(", "), more = edits.length - 3, [is, it, was] = edits.length > 1 ? ["are", "them", "they were"] : ["is", "it", "it was"];
@@ -4064,8 +4069,8 @@ export class WorkbookScreen {
       .map((h) => ({ at: h.revision, cell: h.op === "sheet_set" ? /^Changed cell ([A-Z]+\d+)$/.exec(h.summary)?.[1] : undefined }));
     const moved = ({ since }: T) => !records && layout !== undefined && since.layout !== layout && moves.some((h) => h.revision > since.at);
     // What this page itself put into a cell is known, but not what its sort or its Undo brought there.
-    const brought = ({ e, since }: T) => ours.some(({ revision, op, step }) => revision > since.at
-      && ((!records && SORTS.includes(step?.label ?? op)) || (op === "step_undo" && bringsBack(step, since.at, (sinceOf(e)?.at ?? 0) >= 0))));
+    const brought = ({ e, since }: T) => ours.some((h) => h.revision > since.at && ((!records && SORTS.includes(h.step?.label ?? h.op))
+      || bringsBack(h, since.at, !!h.step && this.rpc.ours.has(h.step.step), (sinceOf(e)?.at ?? 0) >= 0)));
     const unclear = (x: T) => moved(x) || brought(x);
     return [cells.filter((x) => !unclear(x) && theirs.some((h) => h.at > x.since.at && (!h.cell || h.cell === `${columnLetter(x.e.c)}${x.e.r + 1}`))), cells.filter(unclear)];
   }
