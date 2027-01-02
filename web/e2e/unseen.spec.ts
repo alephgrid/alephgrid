@@ -9,7 +9,7 @@
 
 import { expect, test, type Page } from "@playwright/test";
 import { Server, goToCell, menuCommand, menuItem, type WsClient } from "./server";
-import { Line, bar, editor, errors, goOn, listen, noneIsLost, note, selected, status } from "./line";
+import { Line, bar, editor, errors, goOn, listen, noneIsLost, note, reason, selected, status } from "./line";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -587,6 +587,110 @@ for (const [what, op, setUp] of [
   await expect(note(page)).toBeHidden();
   await expect(question(page)).toHaveCount(0);
   line.release();
+});
+
+/** These are entered in the selected cell one after the other, and `key` is pressed there, all before the server gets the
+ *  first of them. */
+async function atOnce(page: Page, line: Line, op: string, entries: string[], key = "Delete") {
+  line.intercept(op);
+  for (const text of entries) {
+    await type(page, text);
+    await expect.poll(() => line.caught?.op).toBe(op);
+    await page.keyboard.press("ArrowUp");
+  }
+  await page.keyboard.press(key);
+}
+/** A Table with whole numbers in its second column. B2 is selected, and holds 10. */
+async function costs(page: Page) {
+  const { ws, line } = await start(page, (ws) => ws.call("create_table_from_query", { name: "costs", sql: "SELECT * FROM (VALUES ('Rent', 10), ('Food', 20), ('Gas', 30)) t(item, cost)" }));
+  const { view_id, records } = await recordsOf(ws, "costs");
+  await tab(page, "costs").click();
+  await expect(bar(page)).toHaveValue("Rent");
+  await goToCell(page, "B2");
+  await expect(selected(page)).toHaveAttribute("aria-label", "B2, cost: 10");
+  return { ws, line, view_id, now: () => records(2, 3, 1), sent: () => line.sent.flatMap((x) => x.edits ?? []).map((e) => e.value) };
+}
+const NO_NUMBER = 'Not saved: "cost" holds whole numbers, and "abc" is not one';
+/** Delete did nothing, and says why at the cell, and these are the costs. */
+const givenUp = (page: Page, now: () => Promise<unknown[]>, costs: unknown[]) =>
+  expect.poll(async () => [await page.locator(".grid-note").allInnerTexts(), await now()]).toEqual([["Not saved: the entry made in this cell just before was refused."], costs]);
+
+for (const [what, cell, last, theirs, setUp] of [
+  ["an ordinary cell that nobody saw", "B901", "two", "theirs 901", async (page) => {
+    const { ws, line } = await far(page, "theirs 901");
+    await goToCell(page, "B901");
+    await unread(page, "B901");
+    await atOnce(page, line, "sheet_set", ["one", "two"]);
+    return { line, now: () => cells(ws, 901, 1) };
+  }],
+  ["a record that somebody else changes meanwhile", "B2", "6", 99, async (page) => {
+    const { ws, line, view_id, now } = await costs(page);
+    await atOnce(page, line, "edit", ["5", "6"]);
+    await ws.call("edit", { view_id, edits: [{ row: 0, column: "cost", value: "99" }] });
+    return { line, now: async () => (await now()).slice(0, 1) };
+  }],
+] as [string, string, string, unknown, (page: Page) => Promise<{ line: Line; now: () => Promise<unknown[]> }>][]) test(`two values typed into ${what}, and Delete there, all before the first answer: Delete asks in its turn, and Overwrite clears the cell`, async ({ page }) => {
+  const { line, now } = await setUp(page);
+  line.pass();
+  // The first value was refused for what the cell holds, and the second with it.
+  await expect(note(page)).toContainText(`${cell}, “${last}”. Not saved: the entry made in this cell just before was refused`);
+  await expect(question(page, why(cell))).toBeVisible();
+  expect(await now()).toEqual([theirs]);
+  await overwrite(page);
+  await expect.poll(now).toEqual([null]);
+  await expect(note(page)).toBeHidden();
+  await expect(question(page)).toHaveCount(0, { timeout: 5_000 });
+});
+
+// Delete asks only about what the cell holds. A text that its column refuses waits to be corrected, and the cell is not
+// cleared under it. The entries of a Table are sent one after the other, so what is sent last tells that Delete was not.
+for (const key of ["Delete", "Backspace"]) test(`a value, a text that its column refuses, and ${key}, all before the first answer: the value stays, and the corrected text is saved without a question`, async ({ page }) => {
+  const { line, now, sent } = await costs(page);
+  await atOnce(page, line, "edit", ["5", "abc"], key);
+  line.pass();
+  await expect(editor(page)).toHaveValue("abc");
+  await expect(reason(page)).toContainText(NO_NUMBER);
+  await givenUp(page, now, [5, 20, 30]);
+  await editor(page).fill("7");
+  await page.keyboard.press("Enter");
+  await expect.poll(now).toEqual([7, 20, 30]);
+  expect(sent()).toEqual(["5", "abc", "7"]);
+  expect(await errors(page)).toEqual([]);
+});
+
+test("a value, a text that its column refuses, and Delete, all before the first answer: the value is still there when the text is given up with Escape", async ({ page }) => {
+  const { line, now, sent } = await costs(page);
+  await atOnce(page, line, "edit", ["5", "abc"]);
+  line.pass();
+  await expect(editor(page)).toHaveValue("abc");
+  await givenUp(page, now, [5, 20, 30]);
+  await page.keyboard.press("Escape");
+  await expect(editor(page)).toBeHidden();
+  await goToCell(page, "B4");
+  await type(page, "44");
+  await expect.poll(now).toEqual([5, 20, 44]);
+  expect(sent()).toEqual(["5", "abc", "44"]);
+  expect(await errors(page)).toEqual([]);
+});
+
+test("a value, a text that its column refuses, and Delete, all before the first answer, and something typed in another cell by then: the text waits in the note, and is saved from there without a question", async ({ page }) => {
+  const { line, now, sent } = await costs(page);
+  await atOnce(page, line, "edit", ["5", "abc"]);
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.type("44");
+  line.pass();
+  await expect(note(page)).toContainText(`costs!B2, “abc”. ${NO_NUMBER}`);
+  await page.keyboard.press("Enter");
+  await expect.poll(now).toEqual([5, 20, 44]);
+  await note(page).getByRole("button", { name: "Correct costs!B2" }).click();
+  await expect(editor(page)).toHaveValue("abc");
+  await editor(page).fill("7");
+  await page.keyboard.press("Enter");
+  await expect.poll(now).toEqual([7, 20, 44]);
+  await expect(note(page)).toBeHidden();
+  expect(sent()).toEqual(["5", "abc", "44", "7"]);
+  expect(await errors(page)).toEqual([]);
 });
 
 for (const stays of [true, false]) test(`leaving the workbook while the question about a typed value waits asks first, and the value is ${stays ? "still there when the person stays" : "given up when they leave"}`, async ({ page }) => {
