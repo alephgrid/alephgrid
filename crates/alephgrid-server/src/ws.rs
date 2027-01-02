@@ -2552,16 +2552,8 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
     let outbox = Arc::new(Outbox::new(state.config.outbox_pause_bytes, state.config.outbox_max_bytes));
     state.sessions.lock().unwrap().insert(session, SessionInfo { workbook: handle.id.clone(), actor: principal.actor(), outbox: outbox.clone() });
     state.metrics.inc("alephgrid_websocket_connections_total", &[]);
-    let revision = {
-        let h = handle.clone();
-        tokio::task::spawn_blocking(move || {
-            // Keep home-screen counts accurate, including for workbooks made by older versions.
-            let _ = h.refresh_summary();
-            h.with_reader(|r| r.revision()).unwrap_or(0)
-        })
-        .await
-        .unwrap_or(0)
-    };
+    // Keep home-screen counts accurate, including for workbooks made by older versions.
+    let revision = handle.open_at().await.unwrap_or(0);
     let (mut sink, mut stream) = socket.split();
     outbox.latest.fetch_max(revision, Ordering::SeqCst);
     let hello = json!({ "event": "hello", "session": session, "workbook": handle.meta.lock().unwrap().clone(), "revision": revision, "role": role });
@@ -2814,13 +2806,7 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
                 Op::CloseView { view_id } => {
                     views.lock().unwrap().remove(&view_id);
                     let h = handle.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        h.with_reader(|r| {
-                            r.close_view(view_id);
-                            Ok(())
-                        })
-                    })
-                    .await;
+                    let _ = tokio::task::spawn_blocking(move || h.close_views([view_id])).await;
                     Value::Null
                 }
                 Op::Cancel { request } => {
@@ -2831,7 +2817,7 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
                 Op::Recalculate { table } => {
                     let h = handle.clone();
                     let t = table.clone();
-                    let ticket = tokio::task::spawn_blocking(move || h.with_reader(|r| Ok(r.shared().results_queued(&t)))).await;
+                    let ticket = tokio::task::spawn_blocking(move || h.results_queued(&t)).await;
                     match ticket {
                         Ok(Ok(k)) => {
                             handle.recalculate_later(vec![(table, k)], 0, state.config.job_timeout);
@@ -3098,15 +3084,7 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
     let leftover: Vec<u64> = views.lock().unwrap().drain().collect();
     if !leftover.is_empty() && !handle.is_closing() {
         let h = handle.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            h.with_reader(|r| {
-                for v in leftover {
-                    r.close_view(v);
-                }
-                Ok(())
-            })
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(move || h.close_views(leftover)).await;
     }
     // The home screen shows the workbook as it was left.
     if handle.sessions() == 0 && !handle.is_closing() {

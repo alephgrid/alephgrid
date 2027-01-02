@@ -749,7 +749,7 @@ async fn get_workbook(State(state): State<Shared>, Extension(p): Extension<Princ
     let (meta, tables, sheets) = blocking(move || {
         let h = state.get(&id)?;
         let meta = h.meta.lock().unwrap().clone();
-        let (tables, sheets) = h.with_reader(|r| Ok((r.list_tables()?, r.sheets().list())))?;
+        let (tables, sheets) = h.read_blocking(crate::state::ReadFor::person(&state), |r| Ok((r.list_tables()?, r.sheets().list())))?;
         Ok((meta, tables, sheets))
     })
     .await?;

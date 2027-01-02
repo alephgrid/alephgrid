@@ -33,7 +33,8 @@ use tokio::sync::broadcast;
 use ts_rs::TS;
 
 use crate::runtime::budget::HostBudget;
-use crate::sched::{Class, JobError, Key, Lane, Scheduler};
+use crate::overtime::{Overtime, AGAIN};
+use crate::sched::{Class, JobError, Key, Lane, Scheduler, Ticket, Who};
 use crate::runtime::controller::{operation_id, Controller, StageHook, StopReason};
 use crate::runtime::controller::Admission;
 use crate::runtime::{ComputePolicy, ComputeProfile, FailureKind, IsolationClass, OwnershipAssignment, ProviderKind, Reservation, RuntimeFailure, STANDARD};
@@ -426,7 +427,8 @@ impl WorkbookHandle {
         std::thread::spawn(move || {
             let done = h.compute_functions(&cancel);
             if let Err(e) = done {
-                if !h.is_closing() {
+                // A read that was cancelled is no failure.
+                if !h.is_closing() && !cancel.load(Ordering::SeqCst) {
                     tracing::warn!(workbook = h.id.as_str(), "computing custom functions: {e:#}");
                 }
             }
@@ -449,9 +451,12 @@ impl WorkbookHandle {
             if !sheet.is_empty() {
                 work.push((CallContext::Sheet, sheet));
             }
-            // One scan finds many batches' worth (bounded), not one batch per scan.
+            // One scan finds many batches' worth (bounded), not one batch per scan. It reads whole
+            // Tables, and people wait for the results: it has the time of a long job and does
+            // not wait for one.
             if runtime.is_some() {
-                for (_, calls) in self.with_reader(|r| r.missing_table_calls(BATCH_CALLS * 50))? {
+                let scan = ReadFor::server().within(self.long_job()).stopped_by(cancel);
+                for (_, calls) in self.read_blocking(scan, |r| r.missing_table_calls(BATCH_CALLS * 50))? {
                     work.push((CallContext::Table, calls));
                 }
             }
@@ -463,7 +468,7 @@ impl WorkbookHandle {
                 }
                 return Ok(());
             }
-            let registry = self.with_reader(|r| r.functions())?;
+            let registry = self.read_blocking(ReadFor::server().stopped_by(cancel), |r| r.functions())?;
             for (context, calls) in work {
                 // Group by version, then cut into batches by count and size.
                 let mut groups: std::collections::BTreeMap<(String, u32), Vec<PendingCall>> = Default::default();
@@ -516,7 +521,8 @@ impl WorkbookHandle {
                         let pairs: Vec<(String, CallResult)> = calls.into_iter().map(|c| c.key).zip(results).collect();
                         let stored = self.with_engine(|wb| wb.store_function_results(&name, version, &pairs))?;
                         if stored.applied {
-                            let revision = self.with_reader(|r| r.revision()).unwrap_or(0);
+                            // Not stopped by `cancel`: the results are stored, and the event needs it.
+                            let revision = self.read_blocking(ReadFor::server(), |r| r.revision()).unwrap_or(0);
                             if stored.sheets {
                                 let _ = self.events.send(Event::SheetChanged { sheet: None, origin: 0, revision });
                             }
@@ -589,6 +595,7 @@ impl WorkbookHandle {
     /// closing, including for operations that were waiting for the lock.
     pub fn with_engine<T>(&self, f: impl FnOnce(&mut Workbook) -> Result<T>) -> Result<T> {
         let _active = self.enter()?;
+        let _writing = Writing::begin();
         let mut guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_mut() {
             Some(wb) => {
@@ -614,33 +621,79 @@ impl WorkbookHandle {
         self.closed.lock().unwrap().unwrap_or(Closed::Stopped).message()
     }
 
-    /// Run `f` on a reader connection (a free one if there is one). Readers see committed
-    /// data and do not wait for the writer.
-    pub fn with_reader<T>(&self, f: impl FnOnce(&Reader) -> Result<T>) -> Result<T> {
+    /// Run `f` on the reader of `ticket`'s slot. The one place that gives a [`Reader`] of
+    /// `readers` away: whoever holds reader k holds slot k, so nothing waits here.
+    fn on_reader<T>(&self, ticket: &Ticket, f: impl FnOnce(&Reader) -> Result<T>) -> Result<T> {
         let _active = self.enter()?;
-        for slot in &self.readers {
-            if let Ok(guard) = slot.try_lock() {
-                return match guard.as_ref() {
-                    Some(r) => released(r, f),
-                    None => bail!(self.closed_message()),
-                };
-            }
-        }
-        let guard = self.readers[0].lock().unwrap_or_else(|e| e.into_inner());
+        let slot = ticket.slot().context("internal: a read without a slot")?;
+        let guard = self.readers[slot].lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
-            Some(r) => released(r, f),
+            Some(r) => released(r, |r| ticket.on_connection(|| f(r))?),
             None => bail!(self.closed_message()),
         }
     }
 
-    /// Run `f` on reader `slot` (granted by the scheduler).
-    pub fn with_reader_slot<T>(&self, slot: usize, f: impl FnOnce(&Reader) -> Result<T>) -> Result<T> {
-        let _active = self.enter()?;
-        let guard = self.readers[slot.min(self.readers.len() - 1)].lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_ref() {
-            Some(r) => released(r, f),
-            None => bail!(self.closed_message()),
+    /// Read on this thread and wait for it. For threads that may stand still, with or without an
+    /// async runtime; a task of the runtime uses [`WorkbookHandle::run`]. `of` says for whom, and
+    /// how long it may take, waiting included.
+    ///
+    /// A read that is stopped is an error, whatever `f` made of it: `f` may have taken the
+    /// interrupt for an answer (a key figure without a value, evidence that no longer runs).
+    ///
+    /// Never call this inside a change: a reader can wait for the writer, so the writer must not
+    /// wait for a reader. A change reads on its own connection. Inside another read, only go from
+    /// a saved copy to the workbook it was made from (see `kept.rs`).
+    pub fn read_blocking<T>(&self, of: ReadFor, f: impl FnOnce(&Reader) -> Result<T>) -> Result<T> {
+        debug_assert!(!Writing::now(), "a change waits for a reader");
+        let job = of.job();
+        let mut ticket = self.enqueue(&job, Lane::Read)?;
+        if let Err(why) = ticket.wait(job.deadline, of.cancel.as_deref()) {
+            self.count_job(job.class, if matches!(why, JobError::Overloaded(_)) { "rejected" } else { why.code() });
+            bail!(why);
         }
+        let labels = [("class", crate::metrics::class_label(job.class)), ("lane", crate::metrics::lane_label(Lane::Read))];
+        if let Some(m) = self.metrics.get() {
+            m.observe("alephgrid_job_wait_seconds", &labels, ticket.queued_at().elapsed());
+        }
+        let ran = Instant::now();
+        let time = Overtime::watch(&self.sched, ticket.id(), job.deadline, of.cancel);
+        let out = self.on_reader(&ticket, f);
+        let stopped = time.end();
+        // Only now: the connection is free again.
+        drop(ticket);
+        if let Some(m) = self.metrics.get() {
+            m.observe("alephgrid_job_duration_seconds", &labels, ran.elapsed());
+        }
+        self.count_job(job.class, match (&stopped, &out) {
+            (Some(why), _) => why.code(),
+            (None, Ok(_)) => "ok",
+            (None, Err(_)) => "failed",
+        });
+        match stopped {
+            Some(why) => Err(why.into()),
+            None => out,
+        }
+    }
+
+    /// Forget views of a connection. Needs no reader and waits for none: it only changes what the
+    /// connections share, and drops the rows kept for the views.
+    pub fn close_views(&self, views: impl IntoIterator<Item = u64>) {
+        let _ = self.with_control(|r| {
+            views.into_iter().for_each(|v| r.close_view(v));
+            Ok(())
+        });
+    }
+
+    /// Note that the stored results of `table` are to be worked out again; gives the ticket for
+    /// [`WorkbookHandle::recalculate_later`]. Needs no reader and waits for none.
+    pub fn results_queued(&self, table: &str) -> Result<u64> {
+        self.check_open()?;
+        self.with_control(|r| Ok(r.shared().results_queued(table)))
+    }
+
+    /// How long a job may take that no request asked for.
+    fn long_job(&self) -> Duration {
+        self.job_timeout.get().copied().unwrap_or(DEFAULT_JOB_TIMEOUT)
     }
 
     /// Progress of the statement running on a slot.
@@ -698,7 +751,7 @@ impl WorkbookHandle {
 
     /// Join the queue now (so requests of one connection keep their order); run later with
     /// [`WorkbookHandle::run_queued`].
-    pub fn enqueue(&self, job: &Job, lane: Lane) -> Result<crate::sched::Ticket> {
+    pub fn enqueue(&self, job: &Job, lane: Lane) -> Result<Ticket> {
         self.check_open()?;
         let ticket = self.sched.submit(job.key, lane, job.class);
         if ticket.is_err() {
@@ -715,7 +768,7 @@ impl WorkbookHandle {
 
     pub async fn run_queued<T: Send + 'static>(
         self: &Arc<Self>,
-        mut ticket: crate::sched::Ticket,
+        mut ticket: Ticket,
         job: Job,
         mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
         progress: Option<Box<dyn Fn(f64) + Send>>,
@@ -738,6 +791,7 @@ impl WorkbookHandle {
         };
         let lane = work.lane();
         let labels = [("class", crate::metrics::class_label(job.class)), ("lane", crate::metrics::lane_label(lane))];
+        let id = ticket.id();
         let slot = tokio::select! {
             slot = ticket.granted() => slot,
             _ = tokio::time::sleep_until(job.deadline.into()) => {
@@ -759,13 +813,12 @@ impl WorkbookHandle {
         let job_span = span.clone();
         let mut task = tokio::task::spawn_blocking(move || {
             let _span = span.entered();
-            // Holding the ticket here frees the slot only after the work is done.
-            let _ticket = ticket;
+            // This closure owns the ticket, so the slot is free only after the work is done.
             match work {
-                Work::Write(f) => h.with_engine(f),
+                Work::Write(f) => h.with_engine(|wb| ticket.on_connection(|| f(wb))?),
                 Work::Read(f) => {
                     let (mut overtaken, mut outdated) = (Vec::new(), false);
-                    let out = h.with_reader_slot(slot, |r| {
+                    let out = h.on_reader(&ticket, |r| {
                         let out = f(r);
                         overtaken = r.shared().take_overtaken();
                         outdated = r.shared().grids_are_outdated();
@@ -774,7 +827,7 @@ impl WorkbookHandle {
                     // Results this read built that a change overtook meanwhile: that change
                     // did not see them, so nobody else recalculates them.
                     if !overtaken.is_empty() {
-                        h.recalculate_later(overtaken, 0, h.job_timeout.get().copied().unwrap_or(DEFAULT_JOB_TIMEOUT));
+                        h.recalculate_later(overtaken, 0, h.long_job());
                     }
                     if outdated {
                         h.replace_grids_later();
@@ -784,24 +837,24 @@ impl WorkbookHandle {
             }
         });
         let mut stopped: Option<JobError> = None;
-        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let mut tick = tokio::time::interval(AGAIN);
         tick.tick().await;
         let result = loop {
             tokio::select! {
                 r = &mut task => break r,
                 _ = tokio::time::sleep_until(job.deadline.into()), if stopped.is_none() => {
                     stopped = Some(JobError::DeadlineExceeded);
-                    self.sched.interrupt(job.key);
+                    self.sched.interrupt(id);
                 }
                 _ = cancelled(&mut cancel), if stopped.is_none() => {
                     stopped = Some(JobError::Cancelled);
-                    self.sched.interrupt(job.key);
+                    self.sched.interrupt(id);
                 }
                 _ = tick.tick(), if progress.is_some() || stopped.is_some() => {
                     if stopped.is_some() {
                         // An interrupt that lands between two statements of a job is lost
                         // (the next statement starts afresh), so repeat it until the job ends.
-                        self.sched.interrupt(job.key);
+                        self.sched.interrupt(id);
                     } else if let Some(p) = self.progress_of(lane, slot).percentage() {
                         (progress.as_ref().unwrap())(p);
                     }
@@ -997,11 +1050,21 @@ impl WorkbookHandle {
 
     /// Recompute counts shown on the home screen and bump `updated_at`.
     pub fn refresh_summary(&self) -> Result<()> {
-        let summary = self.with_reader(|r| {
-            let tables = r.list_tables()?;
-            let sheets = r.sheets().list().len();
-            Ok(Summary { tables: tables.len(), sheets, rows: tables.iter().map(|t| t.row_count).sum() })
-        })?;
+        self.keep_summary(self.read_blocking(ReadFor::server(), summary_of)?)
+    }
+
+    /// [`WorkbookHandle::refresh_summary`] for a connection that opens, and the revision it opens
+    /// at. Keeps no thread while it waits: many can open at once.
+    pub async fn open_at(self: &Arc<Self>) -> Result<u64> {
+        let (summary, revision) = self.run(ReadFor::server().job(), None, None, Work::Read(Box::new(|r: &Reader| Ok((summary_of(r), r.revision()?))))).await?;
+        if let Ok(summary) = summary {
+            let h = self.clone();
+            let _ = tokio::task::spawn_blocking(move || h.keep_summary(summary)).await;
+        }
+        Ok(revision)
+    }
+
+    fn keep_summary(&self, summary: Summary) -> Result<()> {
         let mut meta = self.meta.lock().unwrap();
         meta.summary = summary;
         meta.updated_at = now();
@@ -1022,12 +1085,105 @@ impl WorkbookHandle {
     }
 }
 
+fn summary_of(r: &Reader) -> Result<Summary> {
+    let tables = r.list_tables()?;
+    let sheets = r.sheets().list().len();
+    Ok(Summary { tables: tables.len(), sheets, rows: tables.iter().map(|t| t.row_count).sum() })
+}
+
 /// Which scheduler queue a job joins and when it must be done.
 #[derive(Debug, Clone, Copy)]
 pub struct Job {
     pub key: Key,
     pub class: Class,
     pub deadline: std::time::Instant,
+}
+
+/// For whom a thread reads, and how long that may take: see [`WorkbookHandle::read_blocking`].
+/// It goes before bulk jobs unless it is [`ReadFor::bulk`].
+#[derive(Debug, Clone)]
+pub struct ReadFor {
+    who: Who,
+    class: Class,
+    limit: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+/// For small reads of the server itself. Nobody sends them again when they fail (an event then
+/// says revision 0), so this is longer than the reads they may wait for (`--request-timeout`).
+const SERVER_READ: Duration = Duration::from_secs(300);
+
+impl ReadFor {
+    fn new(who: Who, limit: Duration) -> ReadFor {
+        ReadFor { who, class: Class::Interactive, limit, cancel: None }
+    }
+
+    /// A small read that nobody asked for.
+    pub fn server() -> ReadFor {
+        ReadFor::new(Who::Server, SERVER_READ)
+    }
+
+    /// A person's request, with the time that requests have.
+    pub fn person(state: &AppState) -> ReadFor {
+        ReadFor::new(Who::Person, state.config.request_timeout)
+    }
+
+    /// An agent's request, with the time that requests have.
+    pub fn agent(state: &AppState) -> ReadFor {
+        ReadFor::new(Who::Agent, state.config.request_timeout)
+    }
+
+    /// It may take so much longer: what it does has limits of its own that add up to this.
+    pub fn and(mut self, more: Duration) -> ReadFor {
+        self.limit = self.limit.saturating_add(more);
+        self
+    }
+
+    pub fn within(mut self, limit: Duration) -> ReadFor {
+        self.limit = limit;
+        self
+    }
+
+    /// Nobody waits for it: it waits its turn among bulk jobs and never takes the last reader.
+    pub fn bulk(mut self) -> ReadFor {
+        self.class = Class::Bulk;
+        self
+    }
+
+    /// Stop it, waiting or running, soon after `cancel` is set.
+    pub fn stopped_by(mut self, cancel: &Arc<AtomicBool>) -> ReadFor {
+        self.cancel = Some(cancel.clone());
+        self
+    }
+
+    /// The same for [`WorkbookHandle::run`], which takes a cancel of its own.
+    pub(crate) fn job(&self) -> Job {
+        static N: AtomicU64 = AtomicU64::new(1);
+        Job { key: (self.who.session(), N.fetch_add(1, Ordering::Relaxed)), class: self.class, deadline: Instant::now() + self.limit }
+    }
+}
+
+thread_local! {
+    static WRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread makes a change ([`WorkbookHandle::with_engine`]), or waits to.
+struct Writing(bool);
+
+impl Writing {
+    fn begin() -> Writing {
+        Writing(WRITING.replace(true))
+    }
+
+    fn now() -> bool {
+        WRITING.get()
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.set(self.0);
+    }
 }
 
 pub type WriteFn<T> = Box<dyn FnOnce(&mut Workbook) -> Result<T> + Send>;
@@ -1049,6 +1205,12 @@ impl<T> Work<T> {
 }
 
 pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// How long copying a whole workbook may take (a duplicate, a version, a template, a backup),
+/// after the longest job it may wait for. It goes by the size of the file and the speed of the
+/// disk, and no setting speaks of it, so this is not a limit to meet: it only ends a copy that
+/// hangs. A server that stops does not wait for it (`--shutdown-grace`).
+const COPY_TIME: Duration = Duration::from_secs(24 * 3600);
 
 pub struct Config {
     pub data_dir: PathBuf,
@@ -2090,11 +2252,12 @@ impl AppState {
     /// Copy workbook `id`'s database (open as `handle`) to `target` from one snapshot and
     /// return its revision. The database may only write its own scratch directories (4.07):
     /// copy there, then move the file to `target` (copied when `target` is on another file
-    /// system, such as a `--backup-dir` volume).
-    pub fn snapshot_to(&self, handle: &WorkbookHandle, id: &str, target: &Path) -> Result<u64> {
+    /// system, such as a `--backup-dir` volume). `of` says for whom; see [`COPY_TIME`].
+    pub(crate) fn snapshot_to(&self, handle: &WorkbookHandle, id: &str, target: &Path, of: ReadFor) -> Result<u64> {
         let scratch = self.scratch_dir(EXPORTS, id)?;
         let staged = scratch.join(DB_FILE);
-        let copied = handle.with_reader(|r| r.backup_to(&staged)).and_then(|rev| {
+        let of = of.within(COPY_TIME.saturating_add(self.config.job_timeout));
+        let copied = handle.read_blocking(of, |r| r.backup_to(&staged)).and_then(|rev| {
             if std::fs::rename(&staged, target).is_err() {
                 alephgrid_core::storage::copy_durably(&staged, target)?;
             }
@@ -2122,7 +2285,7 @@ impl AppState {
         std::fs::create_dir_all(&dir)?;
         let copied = (|| -> Result<u64> {
             let target = dir.join(DB_FILE);
-            let revision = self.snapshot_to(&src, id, &target)?;
+            let revision = self.snapshot_to(&src, id, &target, ReadFor::person(self))?;
             // The copy is a new workbook: bind it to its own id.
             Workbook::open_locked(&target, &alephgrid_core::storage::Lockdown::default())?.rebind_identity(&new)?;
             Ok(revision)

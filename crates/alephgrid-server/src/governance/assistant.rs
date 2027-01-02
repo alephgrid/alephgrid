@@ -381,7 +381,7 @@ fn off(state: &Shared, workbook: &str) -> Result<Option<AssistantOff>> {
     if !state.config.assistant {
         return Ok(Some(AssistantOff::Server));
     }
-    let notes = state.get(workbook)?.with_reader(|r| r.agent_notes("assistant"))?;
+    let notes = state.get(workbook)?.read_blocking(crate::state::ReadFor::person(state), |r| r.agent_notes("assistant"))?;
     Ok(off_by(state, workbook, notes.iter().find(|(k, _)| k.is_empty()).map(|(_, v)| v)))
 }
 
@@ -1188,7 +1188,7 @@ pub async fn sql(state: &Shared, principal: &Principal, workbook: &str, question
         messages.push(reply.message);
         let Some(sql) = sql else { return Ok(AssistantSql { sql: None, note: note.or(Some("There is no query for this question. Ask in other words.".into())), problem: None }) };
         let (s, q, label) = (seat.clone(), sql.clone(), conn.max_label);
-        let checked = tokio::task::spawn_blocking(move || s.state.get(&s.workbook)?.with_reader(|r| r.explain_query_as(label, &q))).await?;
+        let checked = tokio::task::spawn_blocking(move || s.state.get(&s.workbook)?.read_blocking(crate::state::ReadFor::person(&s.state), |r| r.explain_query_as(label, &q))).await?;
         // Run would offer to apply a statement that changes data, so one written here is not
         // handed over at all.
         if checked.as_ref().err().is_some_and(|e| e.chain().any(|c| c.is::<alephgrid_core::IsChange>())) {

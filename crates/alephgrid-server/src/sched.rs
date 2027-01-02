@@ -1,24 +1,35 @@
 //! Per-workbook job scheduling (3.01).
 //!
-//! Every request is a job in one of two lanes:
+//! Every job belongs to one of two lanes:
 //! * **write**: one slot (the writer connection); changes run one at a time.
 //! * **read**: one slot per reader connection. Bulk reads (sorts, queries, exports) may
-//!   use all slots but one, so an interactive read (a fetch) always finds a free reader
-//!   even while long reads run, and no read ever waits for a write.
+//!   use all slots but one, so bulk reads alone never take the last reader from an
+//!   interactive read (a fetch), and no read ever waits for a write.
 //!
 //! Within a lane, interactive jobs go first; bulk jobs that waited longer than [`AGING`]
 //! go before them, so neither class starves. Within a class, sessions take turns
 //! (round-robin), so one session flooding the queue cannot hold back another.
 //!
+//! **Every read on a reader connection has a slot here**: a request's
+//! (`WorkbookHandle::run`), and a read that a thread of the server makes and waits for
+//! (`WorkbookHandle::read_blocking`, [`Who`]). Who holds reader k holds slot k. The second kind
+//! differs in two ways. The queue of its workbook is never full for it; but one that waits keeps
+//! a thread, so only [`STANDING_ROOM`] of them wait in the whole process. And it counts as bulk
+//! work while it runs, so no bulk job starts beside it and takes the last reader; it can itself
+//! start beside one. So two long reads can still take both readers: one of these beside a bulk
+//! job, or two of these.
+//!
 //! The scheduler only grants slots; the caller runs the job and releases its slot.
 //! Queues are bounded per workbook and per session. A job can be withdrawn while it waits
-//! (cancel, deadline, disconnect) and interrupted while it runs; interrupting is done
-//! under the scheduler lock and only while the slot still runs that job, so it can never
-//! hit another job.
+//! (cancel, deadline, disconnect) and interrupted while it runs. An interrupt names one job by
+//! its [`JobId`], which no other job ever has. It is sent under the scheduler lock, and only while
+//! that job says that it is on its connection ([`Ticket::on_connection`]), so it can never hit
+//! another job. A job that is stopped before that does not begin.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -57,6 +68,61 @@ impl Default for Limits {
 /// `(session, request id)`; sessions number their own requests.
 pub type Key = (u64, u64);
 
+/// One job of this process. Requests choose their [`Key`], and two can choose the same.
+pub type JobId = u64;
+
+/// For whom a thread of the server reads and waits (`WorkbookHandle::read_blocking`). Each has
+/// turns of its own, and none of them counts for the limits of a workbook's queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    /// Nobody asked: opening, summaries, functions, backups.
+    Server,
+    /// A person's request over HTTP.
+    Person,
+    /// An agent's tool call, and the checks before its change.
+    Agent,
+}
+
+impl Who {
+    pub(crate) fn session(self) -> u64 {
+        WAITED_FOR.start + self as u64
+    }
+}
+
+/// The sessions of [`Who`]. Connections count up from 1 and never get here.
+const WAITED_FOR: std::ops::Range<u64> = u64::MAX - 3..u64::MAX;
+
+/// Threads that may stand in [`Ticket::wait`] at once, in all workbooks. Jobs that were given a
+/// slot need a thread of the same pool (512) to run and to give it back: if waiting threads took
+/// all of them, everyone would wait until the first gives up. Reads of the server itself count,
+/// but are not refused.
+pub const STANDING_ROOM: usize = 256;
+
+/// A thread that waits for a slot.
+struct Standing;
+
+impl Standing {
+    fn begin(who: u64) -> Result<Standing, JobError> {
+        let before = STANDING.fetch_add(1, Ordering::SeqCst);
+        let standing = Standing;
+        if before >= STANDING_ROOM && who != Who::Server.session() {
+            return Err(JobError::Overloaded(format!("this server is busy ({before} reads waiting); try again shortly")));
+        }
+        Ok(standing)
+    }
+}
+
+impl Drop for Standing {
+    fn drop(&mut self) {
+        STANDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+static STANDING: AtomicUsize = AtomicUsize::new(0);
+
+/// How often a thread that waits for a slot looks whether it was cancelled.
+pub(crate) const LOOK: Duration = Duration::from_millis(100);
+
 /// Why a job did not run (or stopped).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum JobError {
@@ -79,10 +145,21 @@ impl JobError {
 }
 
 struct Waiting {
+    id: JobId,
     key: Key,
     class: Class,
     since: Instant,
     grant: oneshot::Sender<usize>,
+}
+
+struct Running {
+    id: JobId,
+    /// No bulk job may take the last slot beside it.
+    bulk: bool,
+    /// It uses the connection of its slot now.
+    on_connection: bool,
+    /// Stopped before it used the connection: it does not begin.
+    stopped: bool,
 }
 
 struct LaneState {
@@ -91,7 +168,7 @@ struct LaneState {
     /// Session served last per class (round-robin cursor).
     last: [u64; 2],
     /// What each slot runs now.
-    slots: Vec<Option<(Key, Class)>>,
+    slots: Vec<Option<Running>>,
     interrupts: Vec<Arc<InterruptHandle>>,
     /// Slots bulk jobs may hold at once.
     bulk_slots: usize,
@@ -103,7 +180,7 @@ impl LaneState {
         LaneState {
             queues: [BTreeMap::new(), BTreeMap::new()],
             last: [0, 0],
-            slots: vec![None; n],
+            slots: (0..n).map(|_| None).collect(),
             interrupts,
             bulk_slots: if n > 1 { n - 1 } else { n },
         }
@@ -114,7 +191,15 @@ impl LaneState {
     }
 
     fn running_bulk(&self) -> usize {
-        self.slots.iter().filter(|s| matches!(s, Some((_, Class::Bulk)))).count()
+        self.slots.iter().flatten().filter(|r| r.bulk).count()
+    }
+
+    fn slot_of(&self, id: JobId) -> Option<usize> {
+        self.slots.iter().position(|s| s.as_ref().is_some_and(|r| r.id == id))
+    }
+
+    fn running(&mut self, id: JobId) -> Option<&mut Running> {
+        self.slots.iter_mut().flatten().find(|r| r.id == id)
     }
 
     /// Next job by the rules above, removed from its queue.
@@ -150,6 +235,8 @@ struct Inner {
     write: LaneState,
     per_session: BTreeMap<u64, usize>,
     total: usize,
+    /// How many of `total` no limit counts ([`Who`]).
+    unlimited: usize,
 }
 
 impl Inner {
@@ -163,15 +250,18 @@ impl Inner {
 
 pub struct Scheduler {
     inner: Mutex<Inner>,
+    /// A job got a slot; threads in [`Ticket::wait`] look whether it is theirs.
+    granted: Condvar,
     limits: Limits,
     /// Stops a sheet evaluation running on the writer lane (SEC.07); DuckDB's interrupt
     /// does not reach it.
-    sheet_cancel: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    sheet_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 /// A job's place in the scheduler. Dropping it withdraws the job or frees its slot.
 pub struct Ticket {
     sched: Arc<Scheduler>,
+    id: JobId,
     key: Key,
     lane: Lane,
     grant: Option<oneshot::Receiver<usize>>,
@@ -188,14 +278,16 @@ impl Scheduler {
                 write: LaneState::new(vec![writer]),
                 per_session: BTreeMap::new(),
                 total: 0,
+                unlimited: 0,
             }),
+            granted: Condvar::new(),
             limits,
             sheet_cancel: Mutex::new(None),
         })
     }
 
     /// Interrupting the writer also sets `flag` (see [`Scheduler::interrupt`]).
-    pub fn set_sheet_cancel(&self, flag: Arc<std::sync::atomic::AtomicBool>) {
+    pub fn set_sheet_cancel(&self, flag: Arc<AtomicBool>) {
         *self.sheet_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(flag);
     }
 
@@ -203,91 +295,98 @@ impl Scheduler {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Queue a job. Fails at once when the workbook's or the session's queue is full.
+    /// Queue a job. Fails at once when the workbook's or the session's queue is full, except for
+    /// a session of [`Who`].
     pub fn submit(self: &Arc<Self>, key: Key, lane: Lane, class: Class) -> Result<Ticket, JobError> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let limited = !WAITED_FOR.contains(&key.0);
         let (tx, rx) = oneshot::channel();
         {
             let mut inner = self.lock();
-            if inner.total >= self.limits.per_workbook {
+            let requests = inner.total - inner.unlimited;
+            if limited && requests >= self.limits.per_workbook {
                 return Err(JobError::Overloaded(format!(
-                    "this workbook is busy ({} requests waiting or running); try again shortly",
-                    inner.total
+                    "this workbook is busy ({requests} requests waiting or running); try again shortly"
                 )));
             }
             let mine = inner.per_session.get(&key.0).copied().unwrap_or(0);
-            if mine >= self.limits.per_session {
+            if limited && mine >= self.limits.per_session {
                 return Err(JobError::Overloaded(format!(
                     "too many requests in flight from this connection ({mine}); wait for replies before sending more"
                 )));
             }
             inner.total += 1;
+            inner.unlimited += usize::from(!limited);
             *inner.per_session.entry(key.0).or_default() += 1;
             let ci = class as usize;
-            inner.lane(lane).queues[ci].entry(key.0).or_default().push_back(Waiting { key, class, since: Instant::now(), grant: tx });
-            Self::pump(&mut inner, lane);
+            inner.lane(lane).queues[ci].entry(key.0).or_default().push_back(Waiting { id, key, class, since: Instant::now(), grant: tx });
+            self.pump(&mut inner, lane);
         }
-        Ok(Ticket { sched: self.clone(), key, lane, grant: Some(rx), slot: None, done: false, queued_at: Instant::now() })
+        Ok(Ticket { sched: self.clone(), id, key, lane, grant: Some(rx), slot: None, done: false, queued_at: Instant::now() })
     }
 
-    fn pump(inner: &mut Inner, lane: Lane) {
+    fn pump(&self, inner: &mut Inner, lane: Lane) {
         let l = inner.lane(lane);
         while let Some(free) = l.slots.iter().position(|s| s.is_none()) {
             let Some(w) = l.next() else { break };
-            l.slots[free] = Some((w.key, w.class));
+            let bulk = w.class == Class::Bulk || WAITED_FOR.contains(&w.key.0);
+            l.slots[free] = Some(Running { id: w.id, bulk, on_connection: false, stopped: false });
             if w.grant.send(free).is_err() {
                 // Withdrawn just now: give the slot to the next job.
                 l.slots[free] = None;
+            } else {
+                self.granted.notify_all();
             }
         }
     }
 
-    fn finish(&self, key: Key, lane: Lane, slot: Option<usize>) {
+    fn finish(&self, id: JobId, key: Key, lane: Lane) {
         let mut inner = self.lock();
         let l = inner.lane(lane);
-        let mut found = false;
-        if let Some(s) = slot {
-            if l.slots[s].is_some_and(|(k, _)| k == key) {
-                l.slots[s] = None;
-                found = true;
-            }
-        }
-        if !found {
-            // Still waiting (withdrawn), or granted a slot nobody claimed.
+        if let Some(s) = l.slot_of(id) {
+            l.slots[s] = None;
+        } else {
+            // Still waiting: withdrawn.
             for q in l.queues.iter_mut() {
                 if let Some(d) = q.get_mut(&key.0) {
-                    d.retain(|w| w.key != key);
+                    d.retain(|w| w.id != id);
                 }
                 q.retain(|_, d| !d.is_empty());
             }
-            for s in l.slots.iter_mut() {
-                if s.is_some_and(|(k, _)| k == key) {
-                    *s = None;
-                }
-            }
         }
         inner.total = inner.total.saturating_sub(1);
+        if WAITED_FOR.contains(&key.0) {
+            inner.unlimited = inner.unlimited.saturating_sub(1);
+        }
         if let Some(n) = inner.per_session.get_mut(&key.0) {
             *n -= 1;
             if *n == 0 {
                 inner.per_session.remove(&key.0);
             }
         }
-        Self::pump(&mut inner, lane);
+        self.pump(&mut inner, lane);
     }
 
-    /// Interrupt `key` if, and only if, a slot is running it right now.
-    pub fn interrupt(&self, key: Key) -> bool {
-        let inner = self.lock();
-        for l in [&inner.read, &inner.write] {
-            if let Some(s) = l.slots.iter().position(|s| s.is_some_and(|(k, _)| k == key)) {
-                l.interrupts[s].interrupt();
-                if std::ptr::eq(l, &inner.write) {
-                    if let Some(f) = self.sheet_cancel.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                        f.store(true, std::sync::atomic::Ordering::SeqCst);
+    /// Stop job `id` if it has a slot: interrupt its statement if it is on its connection now,
+    /// and keep it from beginning if it is not there yet. False: it waits for a slot, or ended.
+    pub fn interrupt(&self, id: JobId) -> bool {
+        let mut inner = self.lock();
+        for lane in [Lane::Read, Lane::Write] {
+            let l = inner.lane(lane);
+            let Some(s) = l.slot_of(id) else { continue };
+            match l.slots[s].as_mut() {
+                Some(r) if !r.on_connection => r.stopped = true,
+                _ => {
+                    l.interrupts[s].interrupt();
+                    if lane == Lane::Write {
+                        if let Some(f) = self.sheet_cancel.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                            f.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
-                return true;
             }
+            return true;
         }
         false
     }
@@ -316,6 +415,62 @@ impl Ticket {
         slot
     }
 
+    /// [`Ticket::granted`] for a thread that may stand still. It needs no async runtime. Gives up
+    /// at `until`, soon after `cancel` is set, and at once when [`STANDING_ROOM`] is used up.
+    pub fn wait(&mut self, until: Instant, cancel: Option<&AtomicBool>) -> Result<usize, JobError> {
+        let sched = self.sched.clone();
+        let mut standing = None;
+        let mut inner = sched.lock();
+        loop {
+            if let Some(s) = inner.lane(self.lane).slot_of(self.id) {
+                self.slot = Some(s);
+                return Ok(s);
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(JobError::Cancelled);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(JobError::DeadlineExceeded);
+            }
+            if standing.is_none() {
+                standing = Some(Standing::begin(self.key.0)?);
+            }
+            let pause = if cancel.is_some() { left.min(LOOK) } else { left };
+            inner = sched.granted.wait_timeout(inner, pause).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Run `f`, which uses the connection of this job's slot. Only meanwhile does
+    /// [`Scheduler::interrupt`] reach the connection, so call this with the connection in hand
+    /// and nothing else to wait for. An error: the job was stopped before, and `f` did not run.
+    pub fn on_connection<T>(&self, f: impl FnOnce() -> T) -> Result<T, JobError> {
+        struct Off<'a>(&'a Ticket);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) {
+                if let Some(r) = self.0.sched.lock().lane(self.0.lane).running(self.0.id) {
+                    r.on_connection = false;
+                }
+            }
+        }
+        match self.sched.lock().lane(self.lane).running(self.id) {
+            Some(r) if !r.stopped => r.on_connection = true,
+            // Without a slot it has no connection to use.
+            _ => return Err(JobError::Cancelled),
+        }
+        let _off = Off(self);
+        Ok(f())
+    }
+
+    /// The slot it was given, once it was.
+    pub fn slot(&self) -> Option<usize> {
+        self.slot
+    }
+
+    pub fn id(&self) -> JobId {
+        self.id
+    }
+
     pub fn key(&self) -> Key {
         self.key
     }
@@ -334,15 +489,7 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         if !self.done {
             self.done = true;
-            // A grant may have been sent but not received; claim it so the slot is freed.
-            if self.slot.is_none() {
-                if let Some(mut rx) = self.grant.take() {
-                    if let Ok(s) = rx.try_recv() {
-                        self.slot = Some(s);
-                    }
-                }
-            }
-            self.sched.finish(self.key, self.lane, self.slot);
+            self.sched.finish(self.id, self.key, self.lane);
         }
     }
 }
@@ -448,13 +595,120 @@ mod tests {
         let b = s.submit((1, 2), Lane::Write, Class::Interactive).unwrap();
         let mut c = s.submit((1, 3), Lane::Write, Class::Interactive).unwrap();
         assert!(try_granted(&mut a).is_some());
-        assert!(!s.interrupt((1, 2)), "a waiting job is not interrupted");
+        assert!(!s.interrupt(b.id()), "a waiting job is not interrupted");
         drop(b); // withdrawn while waiting
-        assert!(s.interrupt((1, 1)));
+        let id = a.id();
+        assert!(s.interrupt(id));
         drop(a);
-        assert!(!s.interrupt((1, 1)), "finished: no longer interruptible");
+        assert!(!s.interrupt(id), "finished: no longer interruptible");
         assert!(try_granted(&mut c).is_some(), "the withdrawn job's turn passed to the next");
         drop(c);
         assert_eq!(s.load(), 0);
+    }
+
+    /// A statement that runs long enough to be interrupted many times over.
+    const SLOW: &str = "SELECT count(*) FROM range(200000) a(i), range(200000) b(j) WHERE (i * j) % 7 = 3";
+
+    #[test]
+    fn an_interrupt_reaches_the_connection_only_while_its_job_is_there() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let s = Scheduler::new(handles(1).pop().unwrap(), vec![conn.interrupt_handle()], Limits::default());
+        let mut a = s.submit((1, 1), Lane::Read, Class::Interactive).unwrap();
+        assert_eq!(try_granted(&mut a), Some(0));
+        // Someone else's statement is on the connection: job `a` is stopped, the statement is not.
+        let (began, has_begun) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            began.send(()).unwrap();
+            let n = conn.query_row("SELECT count(*) FROM range(30000000) r(i) WHERE i % 7 = 3", [], |r| r.get::<_, i64>(0));
+            (n, conn)
+        });
+        has_begun.recv().unwrap();
+        loop {
+            assert!(s.interrupt(a.id()));
+            if other.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (n, conn) = other.join().unwrap();
+        assert!(n.is_ok(), "{n:?}");
+        let mut ran = false;
+        assert_eq!(a.on_connection(|| ran = true), Err(JobError::Cancelled));
+        assert!(!ran, "it was stopped before it began");
+        drop(a);
+        // While a job is there, it is interrupted.
+        let mut b = s.submit((1, 1), Lane::Read, Class::Interactive).unwrap();
+        assert_eq!(try_granted(&mut b), Some(0));
+        let id = b.id();
+        let (there, over) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let stopper = {
+            let (s, there, over) = (s.clone(), there.clone(), over.clone());
+            std::thread::spawn(move || {
+                while !over.load(Ordering::SeqCst) {
+                    if there.load(Ordering::SeqCst) {
+                        s.interrupt(id);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        let out = b.on_connection(|| {
+            there.store(true, Ordering::SeqCst);
+            conn.query_row(SLOW, [], |r| r.get::<_, i64>(0))
+        });
+        over.store(true, Ordering::SeqCst);
+        stopper.join().unwrap();
+        assert!(matches!(out, Ok(Err(_))), "{out:?}");
+    }
+
+    #[test]
+    fn jobs_with_the_same_key_are_stopped_and_withdrawn_one_by_one() {
+        let s = sched(1, Limits::default());
+        let mut a = s.submit((0, 1), Lane::Read, Class::Interactive).unwrap();
+        let b = s.submit((0, 1), Lane::Read, Class::Interactive).unwrap();
+        let mut c = s.submit((0, 1), Lane::Read, Class::Interactive).unwrap();
+        assert!(try_granted(&mut a).is_some());
+        assert!(!s.interrupt(b.id()) && !s.interrupt(c.id()), "they wait; the one that runs is another job");
+        drop(b);
+        assert!(a.on_connection(|| ()).is_ok(), "nobody stopped it");
+        assert_eq!(try_granted(&mut c), None, "the slot is still taken");
+        drop(a);
+        assert!(try_granted(&mut c).is_some());
+    }
+
+    #[test]
+    fn a_thread_waits_for_its_turn_and_gives_up_in_time() {
+        let s = sched(1, Limits { per_workbook: 1, per_session: 1 });
+        let mut held = s.submit((1, 1), Lane::Read, Class::Interactive).unwrap();
+        assert!(try_granted(&mut held).is_some());
+        let ask = |n| s.submit((Who::Server.session(), n), Lane::Read, Class::Interactive).expect("never refused because the queue is full");
+        let soon = || Instant::now() + Duration::from_millis(50);
+        assert_eq!(ask(1).wait(soon(), None), Err(JobError::DeadlineExceeded));
+        assert_eq!(ask(2).wait(soon() + Duration::from_secs(60), Some(&AtomicBool::new(true))), Err(JobError::Cancelled));
+        assert_eq!(s.load(), 1, "both left the queue");
+        let mut waits = ask(3);
+        let waiter = std::thread::spawn(move || waits.wait(Instant::now() + Duration::from_secs(60), None));
+        while s.waiting().0 == 0 {
+            std::thread::yield_now();
+        }
+        drop(held);
+        assert_eq!(waiter.join().unwrap(), Ok(0));
+        assert_eq!(s.load(), 0);
+    }
+
+    #[test]
+    fn no_bulk_job_takes_the_last_reader_beside_a_read_that_a_thread_waits_for() {
+        let s = sched(2, Limits::default());
+        let mut copy = s.submit((Who::Person.session(), 1), Lane::Read, Class::Interactive).unwrap();
+        let mut query = s.submit((1, 1), Lane::Read, Class::Bulk).unwrap();
+        let mut page = s.submit((2, 1), Lane::Read, Class::Interactive).unwrap();
+        assert!(try_granted(&mut copy).is_some());
+        assert_eq!(try_granted(&mut query), None);
+        assert!(try_granted(&mut page).is_some());
+        drop((copy, page));
+        assert!(try_granted(&mut query).is_some());
+        // The other way round it does not wait.
+        let mut copy = s.submit((Who::Person.session(), 2), Lane::Read, Class::Interactive).unwrap();
+        assert!(try_granted(&mut copy).is_some());
     }
 }

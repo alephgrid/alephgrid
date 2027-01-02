@@ -55,7 +55,7 @@ pub struct Proposal {
 pub(crate) fn facts_now(state: &Shared, space: &str, workbook: &str, cs: &Changeset, rules: &[policy::PolicyRule]) -> Result<Facts> {
     let mut f = policy::facts_for(&state.auth.store, space, workbook, cs, rules)?;
     if cs.state == "pending" && !cs.effect.premises.is_empty() && rules.iter().any(|r| r.when.premise_moved.is_some()) {
-        let checks = state.get(workbook)?.with_reader(|r| Ok(super::premises::evaluate(state, workbook, r, &cs.effect.premises)))?;
+        let checks = state.get(workbook)?.read_blocking(super::premises::read_for(state), |r| Ok(super::premises::evaluate(state, workbook, r, &cs.effect.premises)))?;
         f = f.with_premise_checks(&checks);
     }
     Ok(f)
@@ -1470,7 +1470,7 @@ pub mod routes {
             let premises = if c.effect.premises.is_empty() || c.state != "pending" {
                 None
             } else {
-                let checks = s.get(&w)?.with_reader(|r| Ok(super::super::premises::evaluate(&s, &w, r, &c.effect.premises)))?;
+                let checks = s.get(&w)?.read_blocking(super::super::premises::read_for(&s), |r| Ok(super::super::premises::evaluate(&s, &w, r, &c.effect.premises)))?;
                 let mut list = c.effect.premises.clone();
                 for (p, ch) in list.iter_mut().zip(checks) {
                     p.check = Some(ch);
