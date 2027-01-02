@@ -25,11 +25,15 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   same order as before. This is for downloads of a Table without a sort or filter, and for publishing a Table to a
   lake. Each export checks the order first. It still sorts if rows were inserted between others, if a delete between
   others was undone, or if the Table has a lookup or a formula that reads other rows.
-  Measured on a laptop with 2 million rows, the middle of three runs: Parquet 0.14 s in place of 0.21 s, CSV 0.32 s in place of 0.39 s. The check took 0.02 s. With little memory the gain is larger: a Table of
-  800,000 rows, with 192 MiB for the database and two threads, took 1.9 s in place of 7.9 s as Parquet.
-  With 1 billion rows only the database alone was timed, from its own command line, in a slightly newer version with its
-  own default settings, on a large machine (16 processors, 100 GB of memory for it): Parquet took 100 s in place of
-  342 s, and CSV took 174 s where it failed each time with the sort.
+  Measured on a laptop with 8 cores and 8 GB, in a development build. With 2 million rows, the middle of six runs,
+  Parquet took 0.10 s both ways, and CSV 0.26 s in place of 0.41 s. The check took 0.02 s. With little memory the gain
+  is larger. A Table of 800,000 rows of long text, with 256 MiB for the database and two threads, took 0.90 s in place
+  of 1.41 s as Parquet and 0.35 s in place of 0.59 s as CSV. With 192 MiB the export with the sort failed in 4 of
+  10 runs, and the one without it in none.
+  With 1 billion rows only the database alone was timed, not Alephgrid: from its own command line, in a slightly newer
+  version with its own default settings, on a large machine (16 processors, 100 GB of memory for it). Parquet took
+  100 s and about 53 GB of memory, in place of 342 s and more than 90 GB. CSV took 174 s, and failed each time with the
+  sort. The check took 4 s and 2 GB.
 
 ### Fixed
 
