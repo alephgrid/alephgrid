@@ -885,7 +885,7 @@ fn a_row_put_in_by_an_earlier_version() -> TempWb {
 #[test]
 fn a_row_of_an_earlier_version_is_undone_by_its_rules() {
     let mut t = a_row_put_in_by_an_earlier_version();
-    let step: i64 = t.wb.raw_query("SELECT max(step) FROM _rf_steps").unwrap()[0][0].clone().unwrap().parse().unwrap();
+    let step: i64 = t.wb.conn.query_row("SELECT max(step) FROM _rf_steps", [], |r| r.get(0)).unwrap();
     // What that version made of `=SUM(goods!A2:A3)`, and of a name for the cell C2. Nobody wrote it since.
     put(&mut t.wb, FRONT, &[("B1", "=SUM(goods!A3:A4)")]).unwrap();
     t.wb.with_sheets(|s| s.define_name("still", None, "=goods!$C$2")).unwrap();
@@ -904,7 +904,7 @@ fn a_row_of_an_earlier_version_is_undone_by_its_rules() {
 #[test]
 fn what_was_corrected_since_a_row_of_an_earlier_version_stays_right() {
     let since: [(&str, Does); 2] = [
-        ("a name", |wb| wb.with_sheets(|s| s.define_name("right", None, "=goods!$C$3"))),
+        ("a name", |wb| wb.with_sheets(|s| s.define_name("corrected", None, "=goods!$C$3"))),
         ("an address in the Table", |wb| put(wb, FRONT, &[("B1", "=SUM(goods!A2:A3)")])),
     ];
     for (what, does) in since {
@@ -936,21 +936,24 @@ fn the_first_row_put_in_after_a_file_of_0_6_0_was_opened() {
 /// changed a cell.
 #[test]
 fn undo_says_what_stands_in_the_way_of_a_formula_that_comes_back() {
-    let since: [(&str, Does, &str); 3] = [
-        ("Down gets another name", |wb| wb.with_sheets(|s| s.rename(DOWN, "P2")), "another name"),
+    let since: [(&str, Does, &str); 4] = [
+        ("Down gets another name", |wb| wb.with_sheets(|s| s.rename(DOWN, "P2")), "cells of the sheet were changed since (“"),
+        ("the other sheet that it reads gets another name", |wb| wb.with_sheets(|s| s.rename(2, "P2")), "got another name since (“"),
         ("the sheet with the formula is deleted", |wb| wb.with_sheets(|s| s.delete(FRONT)), "added or removed"),
         ("the formula is typed over", |wb| put(wb, FRONT, &[("A1", "7")]), "Front!A1 changed since"),
     ];
     for (what, does, words) in since {
         let mut t = numbers();
-        put(&mut t.wb, FRONT, &[("A1", "=SUM(Down!B2:B4)")]).unwrap();
+        let other = t.wb.sheets().list()[2].name.clone();
+        let formula = format!("=SUM(Down!B2:B4)+{}!B9", if other.contains(' ') { format!("'{other}'") } else { other });
+        put(&mut t.wb, FRONT, &[("A1", formula.as_str())]).unwrap();
         t.wb.acting_as("ana", |wb| lines(wb, DOWN, true, 2, -1)).unwrap();
         t.wb.acting_as("ben", does).unwrap();
         let said = format!("{:#}", flip(&mut t.wb, "ana", None, false).unwrap_err());
         assert!(said.contains(words), "{what}: {said}");
         flip(&mut t.wb, "ben", None, false).unwrap().unwrap();
         flip(&mut t.wb, "ana", None, false).unwrap().unwrap();
-        assert_eq!(all(&mut t.wb)["Front!A1"].0, "=SUM(Down!B2:B4)", "{what}");
+        assert_eq!(all(&mut t.wb)["Front!A1"].0, formula, "{what}");
     }
 }
 
