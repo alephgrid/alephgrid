@@ -469,8 +469,19 @@ impl WorkbookHandle {
                 }
                 return Ok(());
             }
-            // A small read, but it may have to wait long, and the calls would be lost with it.
-            let registry = self.read_blocking(ReadFor::server().within(self.long_job()).stopped_by(cancel), |r| r.functions())?;
+            // A small read, but it can have to wait for copies and long queries, and the cells wait
+            // with it: it gives up only when they would.
+            let patient = ReadFor::server().within(COPY_TIME.saturating_add(self.long_job())).stopped_by(cancel);
+            let registry = match self.read_blocking(patient, |r| r.functions()) {
+                Ok(r) => r,
+                Err(e) => {
+                    // Only the sheets' calls are kept in memory; a scan finds those of Tables again.
+                    for (_, calls) in work.into_iter().filter(|(context, _)| matches!(context, CallContext::Sheet)) {
+                        self.functions.put_back(calls);
+                    }
+                    return Err(e);
+                }
+            };
             for (context, calls) in work {
                 // Group by version, then cut into batches by count and size.
                 let mut groups: std::collections::BTreeMap<(String, u32), Vec<PendingCall>> = Default::default();

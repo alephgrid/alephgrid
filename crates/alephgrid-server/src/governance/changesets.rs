@@ -53,9 +53,27 @@ pub struct Proposal {
 /// The facts the space's rules read for `cs` now (blocking): the proposer's records, and its
 /// evidence checked again against the data when a rule asks whether it moved.
 pub(crate) fn facts_now(state: &Shared, space: &str, workbook: &str, cs: &Changeset, rules: &[policy::PolicyRule]) -> Result<Facts> {
+    facts_or(state, space, workbook, cs, rules, Err)
+}
+
+/// [`facts_now`] to show, not to decide by: evidence that cannot be read now is unchecked, which
+/// the rules take as moved.
+fn facts_to_show(state: &Shared, space: &str, workbook: &str, cs: &Changeset, rules: &[policy::PolicyRule]) -> Result<Facts> {
+    facts_or(state, space, workbook, cs, rules, |e| Ok(super::premises::unchecked(&cs.effect.premises, 0, &e)))
+}
+
+fn facts_or(
+    state: &Shared,
+    space: &str,
+    workbook: &str,
+    cs: &Changeset,
+    rules: &[policy::PolicyRule],
+    unread: impl FnOnce(anyhow::Error) -> Result<Vec<alephgrid_core::PremiseCheck>>,
+) -> Result<Facts> {
     let mut f = policy::facts_for(&state.auth.store, space, workbook, cs, rules)?;
     if cs.state == "pending" && !cs.effect.premises.is_empty() && rules.iter().any(|r| r.when.premise_moved.is_some()) {
-        let checks = state.get(workbook)?.read_blocking(super::premises::read_for(state), |r| Ok(super::premises::evaluate(state, workbook, r, &cs.effect.premises)))?;
+        let read = state.get(workbook).and_then(|h| h.read_blocking(super::premises::read_for(state), |r| Ok(super::premises::evaluate(state, workbook, r, &cs.effect.premises))));
+        let checks = read.or_else(unread)?;
         f = f.with_premise_checks(&checks);
     }
     Ok(f)
@@ -1511,7 +1529,7 @@ pub mod routes {
     /// The rule that applies to `c` now, the approvals so far, with approvers' names.
     pub(crate) fn policy_view(state: &Shared, space: &str, workbook: &str, c: &alephgrid_core::Changeset) -> anyhow::Result<Value> {
         let rules = super::policy::rules(&state.auth.store, space)?.rules;
-        let route = super::policy::route(&rules, &super::facts_now(state, space, workbook, c, &rules)?);
+        let route = super::policy::route(&rules, &super::facts_to_show(state, space, workbook, c, &rules)?);
         let approvals = super::policy::approvals(&state.auth.store, workbook, &c.id, &c.effect.digest)?;
         let mut v = route.view(&approvals);
         if let Some(list) = v["approvals"].as_array_mut() {
