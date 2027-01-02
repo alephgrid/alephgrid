@@ -80,7 +80,7 @@ import { groupAt, OutlineStrips, type LineAxis } from "./outline";
 import { areaContains, areaOf, rangeOf } from "./sheetarea";
 import { Mine, NEVER, type Since } from "./known";
 import { Grid, goesOn, sameRange, type AgentOutline, type Began, type Cell, type GridEdit, type GridPlace, type NewRow, type PressedOn, type Range } from "./grid";
-import type { AreaRead, HistoryEntry, RowHeights, RuleAnswer, SheetRange, SheetShows } from "./protocol";
+import type { AreaRead, HistoryEntry, HistoryStep, RowHeights, RuleAnswer, SheetRange, SheetShows } from "./protocol";
 import type {
   ColumnLabel, ServerEvent, SheetCopy, SheetInfo, ViewSpec, WorkbookMeta,
 } from "./types";
@@ -147,6 +147,11 @@ const HARMLESS = ["calculate", "calculate_sheets", "sheet_style", "sheet_format_
   "set_sheet_charts", "sheet_create", "sheet_reorder", "sheet_duplicate", "sheet_hide", "sheet_unhide"];
 /** Changes that leave every cell of such a sheet at its address. */
 const STILL = [...HARMLESS, "edit", "insert_rows", "delete_rows", "table_fill", "sheet_set", "sheet_fill", "sheet_drag_fill", "sheet_paste", "sheet_paste_cells", "sheet_rename", "sheet_delete"];
+/** Steps that put into cells what other cells held, though the layout of the sheet stays, and the changes that make them: a
+ *  step is not kept for ever. */
+const SORTS = ["sort", "removal of repeated rows", "sheet_sort", "remove_repeats"];
+/** Steps after which every cell holds the same, though a number can be written in another way. */
+const LOOKS = ["format", "clear format", "cell style"];
 const GO_ON = " Click a cell or press Escape to go on.";
 const KEEPING = "What you type is entered when the rows are there", WAITING = "Waiting for the rows";
 const SHIFTED = "rows or columns were added, deleted or moved while you were typing.";
@@ -175,6 +180,11 @@ const sinceOf = (e: GridEdit): Since | undefined => e.since ?? e.began?.since;
 interface Replacing { edits: GridEdit[]; area?: TableArea; records?: (number | undefined)[] }
 /** The rectangle around the cells of edits. */
 const boxOf = (edits: GridEdit[]): CellArea => areaOf(edits.reduce((b, { r, c }) => ({ r0: Math.min(b.r0, r), r1: Math.max(b.r1, r), c0: Math.min(b.c0, c), c1: Math.max(b.c1, c) }), { r0: Infinity, r1: 0, c0: Infinity, c1: 0 }));
+/** Whether an Undo of ours, of `step`, can have brought into a cell what the person did not see there. They know the cell
+ *  as it was at revision `at`, so the Undo of a later step only brings that back. And when they typed over a cell that was
+ *  read (`read`), they saw what it held before. */
+const bringsBack = (step: HistoryStep | undefined, at: number, read: boolean): boolean =>
+  !step || (!step.done && step.step <= at && !LOOKS.includes(step.label) && !(read && step.label === "edit"));
 /** What is said of cells that hold something which the person did not see, or that could not be looked at (`there` false). */
 const unseen = (edits: GridEdit[], there = true): string => {
   const names = edits.slice(0, 3).map(({ r, c }) => `${columnLetter(c)}${r + 1}`).join(", "), more = edits.length - 3, [is, it, was] = edits.length > 1 ? ["are", "them", "they were"] : ["is", "it", "it was"];
@@ -183,6 +193,9 @@ const unseen = (edits: GridEdit[], there = true): string => {
 /** How the person is asked before a paste, a fill or a move goes over what they did not see. `did` and `name` say what it
  *  is, `again` does the same without asking. */
 interface Asking { aim: Aim; did: string; name: string; again: () => void }
+/** Each such change says which it is: it asks, the person was asked, or it is formats alone. Those replace nothing that a
+ *  cell holds, and nobody knows a cell by them. */
+type Ask = Asking | "asked" | "formats";
 /** The stamp of a sheet's rows and columns, and the revision known to be in it. */
 type Lay = NonNullable<Began["lay"]>;
 /** What is typed in the formula bar, what the cell had when that began, and what the bar said. */
@@ -2402,11 +2415,11 @@ export class WorkbookScreen {
     this.showAgentMarks();
   }
 
-  /** A person changed cells of the open sheet. */
-  private personEdited(cells: { r: number; c: number }[] | CellArea, sheet = this.active?.name): void {
-    // What was refused there is out of date once something else is saved in its cell.
+  /** A person changed cells of the open sheet. `answered`: with Overwrite, so it is from before the question. */
+  private personEdited(cells: { r: number; c: number }[] | CellArea, sheet = this.active?.name, answered = false): void {
+    // What was refused there is out of date once something is saved in its cell that was entered later.
     if (this.refusedEntries.length && Array.isArray(cells)) {
-      const id = this.sheets.find((s) => s.name === sheet)?.id, left = this.refusedEntries.filter((x) => x.moved || x.sheet !== id || !cells.some((e) => e.r === x.r && e.c === x.c));
+      const id = this.sheets.find((s) => s.name === sheet)?.id, left = this.refusedEntries.filter((x) => x.moved || (answered && x.asking) || x.sheet !== id || !cells.some((e) => e.r === x.r && e.c === x.c));
       if (left.length < this.refusedEntries.length) { this.refusedEntries = left; this.showRefused(); }
     }
     if (!sheet || !this.agents.marks.length) return;
@@ -3987,11 +4000,13 @@ export class WorkbookScreen {
     const seen = this.sees(boxOf(edits), model);
     return edits.map((e) => (e.base !== undefined || e.began ? e : { ...e, ...this.guess(e.r, e.c, model, seen(e.r, e.c)) }));
   }
-  /** The latest change of ours in the cell that is still on its way. */
+  /** The latest change of ours in the cell that is still on its way. Formats alone are none for a cell that is not read:
+   *  what it holds is as unknown after them. */
   private overWhat(r: number, c: number, model = this.model): GridEdit["over"] {
-    const last = [model.last(r, c), ...[...this.filling].filter((p) => p.id === this.active?.id && p.area && areaContains(p.area, r, c)).map((p) => p.write)]
+    const read = model.base(r, c) !== undefined;
+    const last = [model.last(r, c), ...[...this.filling].filter((p) => p.id === this.active?.id && p.area && areaContains(p.area, r, c) && (read || !p.formats)).map((p) => p.write)]
       .reduce((a, b) => (b && (!a || b.turn > a.turn) ? b : a), undefined);
-    return this.flipped && !model.at(c) && model.base(r, c) !== undefined && !(last && last.turn > this.flippedAt) ? "undo" : last ?? this.untold(r, c, model);
+    return this.flipped && !model.at(c) && read && !(last && last.turn > this.flippedAt) ? "undo" : last ?? this.untold(r, c, model);
   }
   /** An entry of ours in an ordinary cell that is saved, but the server wrote it in another way and that
    *  was not read yet. What a record is checked against is read as its column's kind. */
@@ -4034,7 +4049,8 @@ export class WorkbookScreen {
     if (unsure.length > 50) return lost;
     try {
       for (const { e } of unsure) if ((e.base = await read(e)) === undefined) return lost;
-      return (await this.byOthers(unsure, records)).some((x) => x.length) ? lost : out;
+      const [changed, unclear] = await this.byOthers(unsure, records);
+      return changed.length || unclear.some(({ e }) => String(e.base ?? "") !== "") ? lost : out;
     } catch { return lost; }
   }
   /** Those of these cells that somebody else can have changed since (but not after `upTo`), as far as the history tells,
@@ -4043,11 +4059,15 @@ export class WorkbookScreen {
   private async byOthers<T extends { e: GridEdit; since: Since }>(cells: T[], records: boolean, layout?: number, upTo = Infinity, opts: CallOptions = {}): Promise<[T[], T[]]> {
     const done = await this.rpc.request("history", { after: cells.reduce((n, x) => Math.min(n, x.since.at), Infinity), limit: 1000 }, opts);
     if (done.length >= 1000) return [[], cells];
-    const now = done.filter((h) => h.revision <= upTo), moves = now.filter((h) => !STILL.includes(h.op));
+    const now = done.filter((h) => h.revision <= upTo), moves = now.filter((h) => !STILL.includes(h.op)), ours = now.filter((h) => this.rpc.ours.has(h.revision));
     const theirs = now.filter((h) => !this.rpc.ours.has(h.revision) && !HARMLESS.includes(h.op) && h.op !== (records ? "sheet_set" : "edit"))
       .map((h) => ({ at: h.revision, cell: h.op === "sheet_set" ? /^Changed cell ([A-Z]+\d+)$/.exec(h.summary)?.[1] : undefined }));
     const moved = ({ since }: T) => !records && layout !== undefined && since.layout !== layout && moves.some((h) => h.revision > since.at);
-    return [cells.filter((x) => !moved(x) && theirs.some((h) => h.at > x.since.at && (!h.cell || h.cell === `${columnLetter(x.e.c)}${x.e.r + 1}`))), cells.filter(moved)];
+    // What this page itself put into a cell is known, but not what its sort or its Undo brought there.
+    const brought = ({ e, since }: T) => ours.some(({ revision, op, step }) => revision > since.at
+      && ((!records && SORTS.includes(step?.label ?? op)) || (op === "step_undo" && bringsBack(step, since.at, (sinceOf(e)?.at ?? 0) >= 0))));
+    const unclear = (x: T) => moved(x) || brought(x);
+    return [cells.filter((x) => !unclear(x) && theirs.some((h) => h.at > x.since.at && (!h.cell || h.cell === `${columnLetter(x.e.c)}${x.e.r + 1}`))), cells.filter(unclear)];
   }
   /** What the server has now in the cells that edits replace, and those of them that hold something else than the person
    *  knew: somebody else changed it since, or the person never saw it (`NEVER`). What this page changed itself is known. */
@@ -4072,7 +4092,8 @@ export class WorkbookScreen {
         return has;
       });
       const [changed, unclear] = other.length ? await this.byOthers(other, !!area, cells.layout, revision, opts) : [[], []];
-      asks.push(...changed, ...unclear.map(({ e, has }) => ({ e: { ...e, since: NEVER }, has })));
+      // One that is empty now has nothing to lose.
+      asks.push(...changed, ...unclear.filter(({ has }) => String(has ?? "") !== "").map(({ e, has }) => ({ e: { ...e, since: NEVER }, has })));
       return { now, asks: asks.sort((a, b) => a.e.r - b.e.r || a.e.c - b.e.c) };
     } catch (e) { if ((e as RpcError).code === "unavailable") throw e; return unknown; }
   }
@@ -4281,11 +4302,12 @@ export class WorkbookScreen {
   }
 
   /** An entry that was refused because somebody else had changed its cell. The person is told that, so it goes
-   *  on from what the cell has now: the same question is not asked twice. A value that comes after this one is a
-   *  conflict again. */
-  private async fromNow(e: GridEdit, read: Promise<CellValue | undefined>): Promise<GridEdit> {
-    const base = await read.catch(() => undefined);
-    return base === undefined ? e : afresh(e, base);
+   *  on from what the cell has now: the same question is not asked twice. A value of somebody else that comes after
+   *  this one is a conflict again. One of this page is not: Overwrite enters there what was typed before this. */
+  private async fromNow(id: number, e: GridEdit, read: Promise<CellValue | undefined>): Promise<GridEdit> {
+    const since: Since = { at: this.rpc.revisions.last, layout: this.sheets.find((s) => s.id === id)?.layout };
+    const base = await read.catch(() => undefined), now = afresh(e, base);
+    return base === undefined ? e : { ...now, began: { ...now.began, since } };
   }
 
   /** What an entry is called when it is lost with the connection. */
@@ -4395,7 +4417,7 @@ export class WorkbookScreen {
       await this.recordsSaved(area, last, out.edit);
       this.rowsSettled(area, rows, true);
       this.sheetReplied(out.sheet);
-      this.personEdited([...edits, ...cells]);
+      this.personEdited([...edits, ...cells], undefined, force);
       this.cellsSettled(id, shown, true);
       return true;
     } catch (e) {
@@ -4438,7 +4460,7 @@ export class WorkbookScreen {
       this.rowsSettled(area, edits, true);
       const shown = this.model.named(area.name);
       if (shown && shown !== area && area.lastRow > last) await this.refreshSheet(true);
-      this.personEdited(edits, home?.name);
+      this.personEdited(edits, home?.name, force);
       this.grid.invalidate();
       this.selectionStats();
       return true;
@@ -4458,7 +4480,7 @@ export class WorkbookScreen {
       // Lost with the connection, or changed by somebody else: said as before.
       const note = err.code === "conflict" && this.asking();
       if ((note || away() || (err.code !== "conflict" && err.code !== "unavailable")) && !whole && sheet !== undefined) {
-        if (err.code === "conflict" && edits.length === 1) edits = [await this.fromNow(edits[0], this.recordNow(area, edits[0]))];
+        if (err.code === "conflict" && edits.length === 1) edits = [await this.fromNow(sheet, edits[0], this.recordNow(area, edits[0]))];
         if (this.keepTyped(sheet, edits, err.message, note)) return false;
       }
       this.reportConflict(e, () => void this.overwrite(area.name, edits, whole), whole);
@@ -4532,7 +4554,7 @@ export class WorkbookScreen {
             mend: force ? undefined : this.mender(id, [{ edits: now }], (has) => ({ inputs: inputs.map((x, i) => (has[i] === undefined ? x : { ...x, base: String(has[i] ?? "") })) })) });
         this.sheetReplied(info);
         settle(true);
-        this.personEdited(edits, this.sheetNames.get(id));
+        this.personEdited(edits, this.sheetNames.get(id), force);
         return true;
       } catch (e) {
         const { code, moved } = e as RpcError;
@@ -4551,7 +4573,7 @@ export class WorkbookScreen {
         if (elsewhere && this.lost(id, edits, MOVED)) return false;
         const note = code === "conflict" && this.asking();
         if (note || this.active?.id !== id || (code !== "conflict" && code !== "unavailable")) {
-          if (code === "conflict" && edits.length === 1) edits = [await this.fromNow(edits[0], this.cellNow(id, edits[0]))];
+          if (code === "conflict" && edits.length === 1) edits = [await this.fromNow(id, edits[0], this.cellNow(id, edits[0]))];
           if (this.keepTyped(id, edits, (e as Error).message, note)) return false;
         }
         this.reportConflict(e, () => {
@@ -4600,7 +4622,7 @@ export class WorkbookScreen {
         // A formula that was refused stays where it was typed, as in any cell.
         const conflict = (err as RpcError).code === "conflict", note = conflict && this.asking();
         if (note || !conflict || this.active?.id !== id) {
-          if (beside && conflict) e = await this.fromNow(e, this.cellNow(id, e));
+          if (beside && conflict) e = await this.fromNow(id, e, this.cellNow(id, e));
           this.keepDraft(placeOf(id, e), typed, typed.length, `Formula not saved: ${(err as Error).message.replace(/\.$/, "")}. Correct it, or press Escape to discard it.`, false, note);
         } else this.reportConflict(err, beside ? () => void this.commitCalculated(id, e, true) : undefined);
         return false;
@@ -4888,7 +4910,7 @@ export class WorkbookScreen {
     if (note || away || busy || this.typing() || (this.gap && !this.gap.page) || document.querySelector("[aria-modal=true]")) {
       const { sheet } = origin;
       this.refusedEntries = [...this.refusedEntries.filter((x) => x.sheet !== sheet || x.r !== origin.r || x.c !== origin.c || x.shown !== shown),
-        { ...origin, shown, at, why, inBar: fromBar, moved: note === "moved" }];
+        { ...origin, shown, at, why, inBar: fromBar, moved: note === "moved", asking: note === true }];
       this.showRefused();
       return;
     }
@@ -4897,8 +4919,9 @@ export class WorkbookScreen {
 
   /** Entries that were refused once the person was elsewhere. Each is said, with its place and its
    *  text, until it is corrected or given up. `moved`: another cell can have its address by now, so
-   *  that one is shown first (`seen`), and the person says into which cell the text goes. */
-  private refusedEntries: (Place & { shown: string; at: number; why: string; inBar: boolean; moved: boolean; seen?: boolean })[] = [];
+   *  that one is shown first (`seen`), and the person says into which cell the text goes. `asking`: a question
+   *  about an earlier change was waiting. */
+  private refusedEntries: (Place & { shown: string; at: number; why: string; inBar: boolean; moved: boolean; asking: boolean; seen?: boolean })[] = [];
   private refusedNote = el("div", { class: "over-note entry-refused", role: "alert", hidden: true });
 
   private addressOf(e: Place): string {
@@ -5407,7 +5430,7 @@ export class WorkbookScreen {
     if (layout === null) return;
     const params = { sheet, row: at.r, column: at.c, cells, mode, layout, ...(reads.length ? { reads } : {}), ...(shape.merged?.length || shape.borders?.length || shape.widths?.some((w) => w) ? { shape } : {}) };
     if (!this.fitsMessage(rows * columns, { op: "sheet_paste_cells", ...params })) return;
-    const send = async (ask?: Asking): Promise<void> => {
+    const send = async (ask: Ask): Promise<void> => {
       try {
         const area = await this.filled(sheet, { row: at.r, column: at.c, rows, columns }, (made) => this.rpc.request("sheet_paste_cells", params, { made }), { ask });
         if (!area) return;
@@ -5421,29 +5444,28 @@ export class WorkbookScreen {
         else this.refusedPaste(e);
       }
     };
-    // Formats replace nothing that a cell holds.
-    await send(mode === "formats" ? undefined : { aim, did: "pasted", name: "paste cells", again: () => void send() });
+    await send(mode === "formats" ? "formats" : { aim, did: "pasted", name: "paste cells", again: () => void send("asked") });
   }
 
   /** Cells that a paste or a fill of ours is about to change: what is typed there meanwhile goes over
    *  it. Without an area it is not known yet which cells those are. `work` sends it, and the server does not
-   *  check what those cells hold: so it says when it was made, and `ask` comes first (null: nothing was sent). Without
-   *  `ask` go a change that the person was asked about, and one that replaces nothing, as formats alone. */
-  private filling = new Set<{ id: number; area?: CellArea; write: Write }>();
-  private async filled<T>(sheet: number, area: CellArea, work: (made: number) => Promise<T>, { ask, from }: { ask: Asking | undefined; from?: CellArea }): Promise<T | null> {
-    const id = this.idOf(sheet), on = { id, area, write: { turn: nextTurn() } as Write }, edits = ask ? this.blind(ask.aim, area, from) : [];
+   *  check what those cells hold: so it says when it was made, and `ask` comes first (null: nothing was sent). */
+  private filling = new Set<{ id: number; area?: CellArea; write: Write; formats?: boolean }>();
+  private async filled<T>(sheet: number, area: CellArea, work: (made: number) => Promise<T>, { ask, from }: { ask: Ask; from?: CellArea }): Promise<T | null> {
+    const first = typeof ask === "string" ? null : ask, formats = ask === "formats";
+    const id = this.idOf(sheet), on = { id, area, write: { turn: nextTurn() } as Write, formats }, edits = first ? this.blind(first.aim, area, from) : [];
     this.filling.add(on);
     let read = Promise.resolve();
     try {
       const out = await this.inSheetOrder(async (made) => {
-        if (ask && await this.covers(id, { edits }, ask, made)) return null;
+        if (first && await this.covers(id, { edits }, first, made)) return null;
         const out = await work(made);
         this.wrote([on.write], "saved");
         return out;
       });
       if (out === null) return null;
       await this.refreshSheet();
-      if (on.write.at !== undefined) this.mine.cells(id, area, { at: on.write.at, layout: this.sheets.find((s) => s.id === id)?.layout }, from);
+      if (!formats && on.write.at !== undefined) this.mine.cells(id, area, { at: on.write.at, layout: this.sheets.find((s) => s.id === id)?.layout }, from);
       read = this.cellsRead();
       return out;
     } finally { this.wrote([on.write], "refused"); void read.then(() => this.filling.delete(on)); }
@@ -5670,7 +5692,7 @@ export class WorkbookScreen {
     if (layout === null) return;
     // Within a sheet the server hears only how the cells lie now.
     if (cut && !other && clip.layout !== layout) { await refused(Object.assign(new RpcError("rows, columns or cells of the sheet were inserted, deleted or moved since you cut these; cut them again", "conflict"), { moved: true })); return; }
-    const send = async (ask?: Asking): Promise<void> => {
+    const send = async (ask: Ask): Promise<void> => {
       try {
         const area = await this.filled(sheet, target, (made) => (cut
           ? this.rpc.request("sheet_move", { sheet, source, row: at.r, column: at.c, layout, ...(other ? { from_sheet: clip.sheet } : {}), source_layout: other ? clip.layout : undefined }, { made })
@@ -5684,7 +5706,7 @@ export class WorkbookScreen {
         toast(`${cut ? "Moved" : "Pasted"} ${formatCount(area.rows * area.columns)} cells`, "success");
       } catch (e) { await refused(e); }
     };
-    await send(mode === "formats" ? undefined : { aim, did, name: cut ? "move cells" : "paste cells", again: () => void send() });
+    await send(mode === "formats" ? "formats" : { aim, did, name: cut ? "move cells" : "paste cells", again: () => void send("asked") });
   }
 
   private cut(): Promise<void> {
@@ -5777,7 +5799,7 @@ export class WorkbookScreen {
     const sheet = this.active.index, { cells } = this.model, from = direction === "down" ? { ...area, rows: 1 } : { ...area, columns: 1 };
     const layout = this.shownLayout(sheet, area.row, area.row + area.rows - 1);
     if (layout === null) return;
-    const send = async (ask?: Asking): Promise<void> => {
+    const send = async (ask: Ask): Promise<void> => {
       // Until the results are here the cells say that something is coming.
       cells.expect({ r0: area.row, r1: area.row + area.rows - 1, c0: area.column, c1: area.column + area.columns - 1,
         from: (r, c) => !!(direction === "down" ? cells.cell(area.row, c) : cells.cell(r, area.column)) });
@@ -5788,7 +5810,7 @@ export class WorkbookScreen {
       this.personEdited(area);
       cells.filled();
     };
-    await send({ aim: this.aim, did: "filled", name: "fill", again: () => void send() });
+    await send({ aim: this.aim, did: "filled", name: "fill", again: () => void send("asked") });
   }
 
   /** Why the cells of a Table in `s` cannot be filled, or null. */
@@ -5848,7 +5870,7 @@ export class WorkbookScreen {
     const sheet = this.active.index, from = areaOf(source);
     const layout = this.shownLayout(sheet, target.r0, target.r1);
     if (layout === null) { back(); return; }
-    const send = async (ask?: Asking): Promise<void> => {
+    const send = async (ask: Ask): Promise<void> => {
       try {
         const info = await this.filled(sheet, t, (made) => this.rpc.request("sheet_drag_fill", { sheet, source: from, target: t, layout }, { made }), { ask, from });
         if (info) this.sheetReplied(info); else back();
@@ -5857,7 +5879,7 @@ export class WorkbookScreen {
         await this.sheetConflict(e);
       }
     };
-    await send({ aim: this.aim, did: "filled", name: "fill", again: () => void send() });
+    await send({ aim: this.aim, did: "filled", name: "fill", again: () => void send("asked") });
   }
 
   /** Ctrl/Cmd+A: the records of the Table, or the block of filled cells, around `at`. */
@@ -6618,7 +6640,7 @@ export class WorkbookScreen {
       aim: () => this.aim,
       commit: (edits, aim) => this.commitEdits(this.claimed(edits, aim), false, "", aim),
       layout: (sheet, r0, r1) => this.shownLayout(sheet, r0, r1),
-      enter: async (sheet, area, work, again) => { await this.filled(sheet, area, work, { ask: again && { aim: this.aim, did: "entered", name: "time", again } }); },
+      enter: async (sheet, area, work, again) => { await this.filled(sheet, area, work, { ask: again ? { aim: this.aim, did: "entered", name: "time", again } : "asked" }); },
       over: (c0, c1) => this.model.over(c0, c1), table: () => this.table(),
       setView: (area, view) => this.setView(area, view),
       lines: (what, axis, at, count) => this.sheetOp(`sheet_${what}_${axis}`, { at, count }),
