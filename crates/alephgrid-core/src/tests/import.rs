@@ -959,7 +959,7 @@ fn row_numbers_with_holes_are_not_taken_as_ids() {
     let mut t = on_disk(8, "2GB");
     let select = format!("SELECT i::BIGINT AS place, 'v' || i AS v FROM range({ROWS}) r(i)");
     let numbers = [
-        ("right", "i", 1),
+        ("good", "i", 1),
         ("two_files", "i % 150000", 2),
         ("holes", "i * 2", 2),
         ("from_one", "i + 1", 2),
