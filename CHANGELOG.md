@@ -50,7 +50,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   pasted a cell over one, also in calculated columns. Now each formula comes back as it was, with its result.
   This is so after Redo and another Undo, and when the workbook was closed in between. Web addresses on the
   cells of a deleted sheet come back too.
-  - A sheet that was deleted in an earlier version comes back with the `#REF!` that its formulas have by then.
+  - What an earlier version deleted comes back with the `#REF!` that the formulas have by then: those of a deleted
+    sheet, and those that read deleted rows, columns or cells.
   - When you delete the first or last row or column of a range that a formula over a Table reads, the formula
     shows `#REF!` until you undo that or enter the range again. Before, it kept the old address and could
     show a wrong number later, with no mark.
