@@ -6,8 +6,26 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Changed
+
+- **The import of a Parquet or Arrow file can use every thread.** The rows take their ids from the file's own row
+  numbers, and the Table is the same as before. This also holds for the first read of a linked Table. One thread does
+  the work, as before, when the file has one row group, when the row groups are large for the memory limit, or when a
+  column of the file is named `file_row_number`. The step that reads an Arrow file first still uses one thread.
+  An import that runs out of memory with every thread is tried once more with one. The first read of a linked Table
+  and an agent's import from a data lake are not tried again: they are refused.
+  Measured is the step that makes the Table, the middle of three runs. On a laptop with 8 cores and 8 GB, in a
+  development build: 2 million rows of 7 columns took 0.43 s before and 0.10 s now with 8 threads, and 0.50 s and
+  0.16 s with 4. On a large machine, in the database's own command line and not in Alephgrid: 100 million rows took
+  129 s before, 38 s with 4 threads and 22 s with 8. A file with very many columns gains less, or nothing when the
+  memory limit is small. With very small row groups as well, it can take a little longer than before: about 2 s more
+  in an import of 17 to 18 s, for 1,000 columns in 200 row groups of 2,048 rows.
+
 ### Fixed
 
+- **A file or query with a column named `_rf_id` keeps its row order.** The Table was ordered by the values of that
+  column, or the import was refused when they were text. A Table that was made this way before keeps its order;
+  import the file again to get the right one.
 - **Stopping one read could stop another person's read.** When somebody cancelled a query, closed the page or
   ran out of time, another read of the same workbook could stop with it. Key figures then came back without a
   value, evidence for a change was shown as not checked, or an agent's tool call failed for no reason. Now
