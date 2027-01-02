@@ -244,9 +244,10 @@ budget. Requests hold a **lease** on the handle while they use it; sessions only
 and during each operation. Workbooks without meaningful activity for `--idle-timeout` are closed,
 open connections or not. Memory, not threads, bounds how many are open. To make room, unused ones
 are closed, then ones nobody has used for `--make-room-after`; their pages show "paused" and open
-again when used. A space cannot close a workbook of a space that has fewer open. Otherwise a start
-waits in a first-come queue (`--start-queue-timeout`) and then fails with 503. A controlled restart (a new
-profile) hands the ownership lock to the replacement allocation. See COMPUTE.md.
+again when used, or by themselves for a change that still has to be saved. A space cannot close a
+workbook of a space that has fewer open. Otherwise a start waits in a first-come queue
+(`--start-queue-timeout`) and then fails with 503. A controlled restart (a new profile) hands the
+ownership lock to the replacement allocation. See COMPUTE.md.
 
 Deleting a workbook blocks new allocations, stops the live one (draining its work) and renames the
 directory into the trash. Shutdown stops admitting work, drains every allocation within

@@ -61,6 +61,8 @@ test("a table formula reads a sheet cell and follows its edits", async ({ page }
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");
   await page.keyboard.press("ArrowRight");
+  // The person has seen what they replace: the page does not ask.
+  await expect(page.locator(".formula-input")).toHaveValue("0.5");
   await page.keyboard.type("1");
   await page.keyboard.press("Enter");
   await page.getByRole("tab", { name: /orders/ }).click();
