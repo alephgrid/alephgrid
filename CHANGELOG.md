@@ -193,7 +193,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - In 0.7.0 or 0.6.0 you deleted the first or last row or column of a range that a formula over a Table reads, and the
   formula shows an error. It can show a number again without Undo, from the cells that stand at the old address now,
   with no mark: when the Table changes, when the sheet gets another name, or when you type over the formula and undo
-  that. Enter the formula again.
+  that. Enter the formula again. (#454)
 
 ## 0.7.1-rc.1 - 2027-01-02
 
