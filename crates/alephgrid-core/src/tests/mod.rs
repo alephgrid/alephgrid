@@ -23,6 +23,7 @@ mod links;
 mod tablecells;
 mod tablelook;
 mod recalc;
+mod roworder;
 mod results;
 mod reports;
 mod scoreboard;
