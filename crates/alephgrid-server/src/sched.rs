@@ -15,12 +15,16 @@
 //! (`WorkbookHandle::read_blocking`, [`Who`]). Who holds reader k holds slot k. The queue of its
 //! workbook is never full for the second kind.
 //!
-//! Some of those reads are **long** ([`Class::Long`]: key figures, the evidence of a change,
-//! copies of a workbook). Somebody waits for them, so they take turns with interactive reads and
-//! can start beside a bulk job. But no bulk job starts beside one, which would take the last
-//! reader. So that they do not keep bulk jobs out one after the other, none starts while an aged
-//! bulk job waits only because of long reads: it waits for those that run already, and for no
-//! later one. Two long reads, or one beside a bulk job, can still take both readers.
+//! Some of those reads are longer. They take minutes ([`Class::Long`]: copies of a workbook, the
+//! search for missing function results) or seconds ([`Class::Medium`]: key figures, the evidence
+//! of a change). Somebody waits for them, so they take turns with interactive reads and can start
+//! beside a bulk job. But no bulk job starts beside one, which would take the last reader.
+//!
+//! They must not keep bulk jobs out one after the other. So while an aged bulk job waits, one
+//! starts only if it is not what keeps that job out: a read of minutes beside running bulk jobs,
+//! a read of seconds beside those or a read of minutes. When what ran beside it ends, the aged job
+//! waits for that read and for no later one. Two such reads, or one beside a bulk job, can still
+//! take both readers.
 //!
 //! The scheduler only grants slots; the caller runs the job and releases its slot.
 //! Queues are bounded per workbook and per session. A job can be withdrawn while it waits
@@ -50,8 +54,12 @@ pub enum Lane {
 pub enum Class {
     Interactive,
     Bulk,
-    /// A read that can take long and that somebody waits for. No request of a connection has it.
+    /// A read that can take minutes or more and that somebody waits for. No request of a
+    /// connection has it, nor [`Class::Medium`].
     Long,
+    /// The same, but it takes seconds: it may also start beside a [`Class::Long`] one that keeps
+    /// bulk jobs out anyway.
+    Medium,
 }
 
 /// A bulk job waiting this long goes before interactive ones.
@@ -77,9 +85,9 @@ pub type Key = (u64, u64);
 /// One job of this process. Requests choose their [`Key`], and two can choose the same.
 pub type JobId = u64;
 
-/// For whom the server reads (`ReadFor`). Each has turns of its own, and others for its long
-/// reads, so that those do not stand before its short ones. None of them counts for the limits
-/// of a workbook's queue.
+/// For whom the server reads (`ReadFor`). Each has turns of its own, and others for its reads of
+/// minutes and of seconds, so that none of those stands before a shorter one. None of them counts
+/// for the limits of a workbook's queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Who {
     /// Nobody asked: opening, summaries, functions, backups.
@@ -92,12 +100,17 @@ pub enum Who {
 
 impl Who {
     pub(crate) fn session(self, class: Class) -> u64 {
-        OWN_READS.start + self as u64 + if class == Class::Long { 3 } else { 0 }
+        let turns = match class {
+            Class::Interactive | Class::Bulk => 0,
+            Class::Medium => 3,
+            Class::Long => 6,
+        };
+        OWN_READS.start + self as u64 + turns
     }
 }
 
 /// The sessions of [`Who`]. Connections count up from 1 and never get here.
-const OWN_READS: std::ops::Range<u64> = u64::MAX - 6..u64::MAX;
+const OWN_READS: std::ops::Range<u64> = u64::MAX - 9..u64::MAX;
 
 /// Threads of the blocking pool (512) that may wait for a slot for people, and as many for
 /// agents, in all workbooks. A job that was given a slot needs a thread of that pool to run and
@@ -224,32 +237,39 @@ impl LaneState {
 
     /// Next job by the rules above, removed from its queue.
     fn next(&mut self) -> Option<Waiting> {
-        // Long reads count: a bulk job beside one would take the last slot.
+        // Reads of minutes and of seconds count: a bulk job beside one would take the last slot.
         let bulk_ok = self.running_class(|c| c != Class::Interactive) < self.bulk_slots;
         let oldest_bulk = self.queues[1].values().filter_map(|d| d.front()).map(|w| w.since).min();
         let aged = oldest_bulk.is_some_and(|t| t.elapsed() >= AGING);
-        let long_ok = self.long_may_start(aged);
+        let (long, medium) = (self.may_start(Class::Long, aged), self.may_start(Class::Medium, aged));
+        let may = |class: Class| match class {
+            Class::Interactive | Class::Bulk => true,
+            Class::Long => long,
+            Class::Medium => medium,
+        };
         let order: &[usize] = if aged && bulk_ok { &[1, 0] } else if bulk_ok { &[0, 1] } else { &[0] };
         for &c in order {
-            if let Some(w) = self.pop_round_robin(c, long_ok) {
+            if let Some(w) = self.pop_round_robin(c, may) {
                 return Some(w);
             }
         }
         None
     }
 
-    /// Whether a long read may start, when an `aged` bulk job waits or not. While bulk jobs
-    /// themselves hold all slots they may have, a long read takes nothing from the one that
-    /// waits. Otherwise only long reads keep it out, and another would prolong that.
-    fn long_may_start(&self, aged: bool) -> bool {
-        !aged || self.running_class(|c| c == Class::Bulk) >= self.bulk_slots
+    /// Whether a read of minutes or of seconds may start, when an `aged` bulk job waits or not.
+    /// While jobs that take longer than it hold all slots that bulk jobs may have, it takes
+    /// nothing from the one that waits. Otherwise reads like it keep that job out, and another
+    /// would prolong that.
+    fn may_start(&self, class: Class, aged: bool) -> bool {
+        !aged || self.running_class(|c| c == Class::Bulk || (class == Class::Medium && c == Class::Long)) >= self.bulk_slots
     }
 
-    fn pop_round_robin(&mut self, class: usize, long_ok: bool) -> Option<Waiting> {
+    /// The next job of a queue that `may` start.
+    fn pop_round_robin(&mut self, class: usize, may: impl Fn(Class) -> bool) -> Option<Waiting> {
         let q = &mut self.queues[class];
         let after = self.last[class];
-        // Long reads have sessions of their own, so nothing else waits behind one.
-        let ready = |d: &VecDeque<Waiting>| d.front().is_some_and(|w| long_ok || w.class != Class::Long);
+        // Reads that may not start have sessions of their own, so nothing else waits behind one.
+        let ready = |d: &VecDeque<Waiting>| d.front().is_some_and(|w| may(w.class));
         let session = q.range((Bound::Excluded(after), Bound::Unbounded)).find(|(_, d)| ready(d)).or_else(|| q.iter().find(|(_, d)| ready(d))).map(|(s, _)| *s)?;
         let d = q.get_mut(&session)?;
         let w = d.pop_front();
@@ -783,6 +803,44 @@ mod tests {
         drop(first);
         assert!(try_granted(&mut query).is_some());
         assert!(try_granted(&mut second).is_some(), "beside a bulk job that runs it may start");
+    }
+
+    #[test]
+    fn reads_of_seconds_start_beside_a_copy_while_an_aged_bulk_job_waits() {
+        let s = sched(2, Limits::default());
+        let mut copy = own(&s, Who::Person, Class::Long);
+        assert!(try_granted(&mut copy).is_some());
+        let mut query = s.submit((1, 1), Lane::Read, Class::Bulk).unwrap();
+        age_bulk(&s);
+        // The same people ask for both: the copy that may not start does not stand in the way.
+        let mut second = own(&s, Who::Person, Class::Long);
+        let mut figures = own(&s, Who::Person, Class::Medium);
+        assert_eq!(try_granted(&mut second), None, "it would keep the query out for longer");
+        assert!(try_granted(&mut figures).is_some(), "the copy keeps the query out anyway");
+        drop(copy);
+        let mut more = own(&s, Who::Agent, Class::Medium);
+        assert_eq!(try_granted(&mut more), None, "now only the figures keep the query out");
+        assert_eq!(try_granted(&mut second), None);
+        assert_eq!(try_granted(&mut query), None);
+        drop(figures);
+        assert!(try_granted(&mut query).is_some());
+        drop(query);
+        assert!(try_granted(&mut more).is_some() && try_granted(&mut second).is_some());
+    }
+
+    #[test]
+    fn reads_of_seconds_that_overlap_keep_an_aged_bulk_job_out_once_at_most() {
+        let s = sched(2, Limits::default());
+        let mut first = own(&s, Who::Person, Class::Medium);
+        assert!(try_granted(&mut first).is_some());
+        let mut query = s.submit((1, 1), Lane::Read, Class::Bulk).unwrap();
+        age_bulk(&s);
+        let mut second = own(&s, Who::Agent, Class::Medium);
+        let mut copy = own(&s, Who::Agent, Class::Long);
+        assert_eq!((try_granted(&mut second), try_granted(&mut copy)), (None, None));
+        drop(first);
+        assert!(try_granted(&mut query).is_some());
+        assert!(try_granted(&mut second).is_some() || try_granted(&mut copy).is_some(), "beside a bulk job that runs one may start");
     }
 
     #[test]

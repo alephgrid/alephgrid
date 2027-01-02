@@ -89,7 +89,7 @@ pub async fn list(State(state): State<Shared>, Extension(p): Extension<Principal
     let (s, w) = (state.clone(), id.clone());
     let v = crate::http::blocking(move || {
         // Each figure has its own limit, and one that is too slow says so beside the others.
-        let of = ReadFor::person(&s).long().and(FIGURE_TIME * MAX_FIGURES as u32);
+        let of = ReadFor::person(&s).medium().and(FIGURE_TIME * MAX_FIGURES as u32);
         s.get(&w)?.read_blocking(of, |r| {
             let figures = r.key_figures()?;
             let values = r.figure_values()?;

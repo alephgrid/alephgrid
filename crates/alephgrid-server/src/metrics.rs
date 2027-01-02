@@ -103,7 +103,7 @@ pub fn class_label(class: Class) -> &'static str {
     match class {
         Class::Interactive => "interactive",
         Class::Bulk => "bulk",
-        Class::Long => "long",
+        Class::Long | Class::Medium => "long",
     }
 }
 

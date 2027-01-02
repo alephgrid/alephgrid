@@ -131,7 +131,7 @@ and the number of series is fixed. Every counter is present from the first scrap
 | `alephgrid_allocations_lost_total` | counter | | allocations of a previous process marked lost at start |
 | `alephgrid_jobs_waiting` | gauge | `lane`: read, write | jobs queued in open workbooks, with the server's own reads |
 | `alephgrid_jobs_running` | gauge | | jobs running |
-| `alephgrid_job_wait_seconds` | histogram | `class`: interactive, bulk, long; `lane` | time in the workbook's queue; long = key figures, evidence of a change, copies, the search for missing function results (reads only) |
+| `alephgrid_job_wait_seconds` | histogram | `class`: interactive, bulk, long; `lane` | time in the workbook's queue; long = reads that take seconds or minutes: key figures, evidence of a change, copies, the search for missing function results |
 | `alephgrid_job_duration_seconds` | histogram | `class`, `lane` | run time (queries, imports, exports, edits, fetches) |
 | `alephgrid_jobs_total` | counter | `class`; `outcome`: ok, failed, cancelled, deadline_exceeded, rejected | rejected = the queue was full, or too many reads waited in the whole server |
 | `alephgrid_websocket_connections` | gauge | | open sessions |

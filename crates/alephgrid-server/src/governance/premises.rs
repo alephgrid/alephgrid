@@ -217,7 +217,7 @@ const ROWS_WAIT: &str = "; its rows go by results that still wait to be worked o
 /// premise was not checked in time, so those must come first: the last premise may begin just
 /// before [`PREMISES_TIME`]. Their sum twice, for the small reads beside them.
 pub fn read_for(state: &Shared) -> crate::state::ReadFor {
-    crate::state::ReadFor::person(state).long().and((PREMISES_TIME + PREMISE_TIME) * 2)
+    crate::state::ReadFor::person(state).medium().and((PREMISES_TIME + PREMISE_TIME) * 2)
 }
 
 /// Check every premise against the data `r` reads now (see the module docs).

@@ -1833,9 +1833,25 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
         "list_workbooks" => on(Box::new(|s, a| {
             let list = readable(s, a)?;
             let mut out = Vec::new();
+            // One time limit for the whole list. After it, a workbook that is not busy still answers.
+            let until = std::time::Instant::now() + s.config.request_timeout;
             for m in list {
                 let lease = s.get(&m.id)?;
-                let (tables, sheets) = lease.read_blocking(ReadFor::agent(s), |r| Ok((r.list_tables()?, r.sheets().list())))?;
+                let left = until.saturating_duration_since(std::time::Instant::now()).max(Duration::from_secs(1));
+                let (tables, sheets) = match lease.read_blocking(ReadFor::agent(s).within(left), |r| Ok((r.list_tables()?, r.sheets().list()))) {
+                    Ok(v) => v,
+                    // One busy workbook does not hide the others.
+                    Err(e) if e.chain().any(|c| c.is::<crate::sched::JobError>()) => {
+                        out.push(json!({ "id": m.id, "name": m.name, "updated_ms": m.updated_at,
+                            "not_listed": format!("its tables and sheets could not be read now ({e:#}); try again shortly") }));
+                        // Only the name is the workbook's; the reason is our own sentence.
+                        if runs::has_sentence(&json!(m.name)) {
+                            read_text(s, a, &m.id);
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 out.push(json!({ "id": m.id, "name": m.name, "updated_ms": m.updated_at,
                     "tables": tables.iter().map(|t| json!({ "name": t.name, "rows": t.row_count, "columns": t.column_count })).collect::<Vec<_>>(),
                     "sheets": sheets.iter().map(|x| x.name.clone()).collect::<Vec<_>>() }));

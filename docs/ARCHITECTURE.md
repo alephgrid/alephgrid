@@ -262,10 +262,12 @@ replies are bounded (backpressure, then disconnect). DuckDB parallelizes each qu
 Reads that the server makes itself take their turn among the same jobs (`ReadFor`), and the
 workbook's queue is never full for them. So nothing uses a reader without a slot. Most are short:
 opening a workbook, its labels, the checks before an agent's change. They are ordinary interactive
-reads. Key figures, the evidence of a change, copies of a workbook and the search for missing function
-results are **long** reads. They can start beside a bulk job, but no bulk job starts beside one. While
-a bulk job that waited 2 s is kept out by long reads only, no further long read starts. Two long
-reads, or one beside a bulk job, can still take both readers. Other reads then wait.
+reads. Others are longer: copies of a workbook and the search for missing function results can take
+minutes, key figures and the evidence of a change take seconds. They can start beside a bulk job, but
+no bulk job starts beside one. While a bulk job that waited 2 s is kept out by such reads, no further
+read of minutes starts, and a read of seconds starts only beside one of minutes. So when a copy ends,
+that bulk job waits for one read of seconds at most. Two such reads, or one beside a bulk job, can
+still take both readers. Other reads then wait.
 
 Cancelling a job, or its deadline, interrupts that job only, and only while it is on its connection.
 Closing a view or asking for a recalculation uses no connection, so a long change does not hold it up.

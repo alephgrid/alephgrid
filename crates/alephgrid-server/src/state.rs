@@ -425,14 +425,21 @@ impl WorkbookHandle {
         let h = self.clone();
         h.background.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
-            let done = h.compute_functions(&cancel);
-            if let Err(e) = done {
-                // A read that was cancelled is no failure.
-                if !h.is_closing() && !cancel.load(Ordering::SeqCst) {
+            loop {
+                let done = h.compute_functions(&cancel);
+                let stopped = h.is_closing() || cancel.load(Ordering::SeqCst);
+                if let (Err(e), false) = (&done, stopped) {
+                    // A read that was cancelled is no failure.
                     tracing::warn!(workbook = h.id.as_str(), "computing custom functions: {e:#}");
                 }
+                // Somebody asked since the last look. After a failure this takes up what was put
+                // back; without a new request it does not try again, so it cannot go round for ever.
+                let mut j = h.fn_job.lock().unwrap();
+                if !std::mem::take(&mut j.again) || stopped {
+                    j.running = false;
+                    break;
+                }
             }
-            h.fn_job.lock().unwrap().running = false;
             h.background.fetch_sub(1, Ordering::SeqCst);
             h.touch_activity();
         });
@@ -1200,9 +1207,16 @@ impl ReadFor {
         self
     }
 
-    /// It can take long (seconds or more), and somebody waits for it: see [`Class::Long`].
+    /// It can take minutes or more, and somebody waits for it: see [`Class::Long`].
     pub fn long(mut self) -> ReadFor {
         self.class = Class::Long;
+        self
+    }
+
+    /// It can take seconds, and somebody waits for it: see [`Class::Medium`]. Only for reads with
+    /// a limit of that size, since a bulk job can have to wait for one more of them.
+    pub fn medium(mut self) -> ReadFor {
+        self.class = Class::Medium;
         self
     }
 
