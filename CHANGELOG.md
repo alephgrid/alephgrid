@@ -22,6 +22,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   project's builds on CircleCI made an archive, the Windows zip, the list of checksums or the image
   ([how](docs/OPERATIONS.md#check-who-built-a-download)). This does not remove the warnings that macOS and
   Windows show for a file from a browser.
+- Formulas that a locked sheet hides stay hidden from agents when the sheet itself is hidden as well.
 
 ### Fixed
 
@@ -92,17 +93,24 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     show a wrong number later, with no mark.
   - Undo of the step that added a sheet is refused when formulas over Tables on other sheets read that sheet,
     as deleting it is. The message names them.
-  - One case is still open. You delete a sheet, add another one, rename it to the old name, and undo all three
-    steps. Formulas on other sheets that read the deleted one then say the first name of the other sheet and
-    show `#REF!`. Type the right name in them again. When the sheet is added with that name, nothing is lost.
 - **Undo no longer brings back a formula that reads other cells than before** (#433). This happened when rows,
   columns or cells moved between a change and its Undo, or when a sheet was renamed or replaced: the formula
   came back with its old address and showed a wrong number with no mark. It could happen with the formulas of
   a deleted sheet, with a calculated column that was deleted, changed or made values, and with named ranges.
   Now Undo is refused then and changes nothing. The message names the sheet and the later change, for example:
   "rows, columns or cells of “Report” were moved since (“insert rows”), and formulas on “Calc” read them".
-  Undo that change first. This holds for steps that were made in earlier versions as well.
-  - When a new sheet has the name of the deleted one, the message says so: rename the new sheet, and undo again.
+  Undo that change first. This holds for steps that were made in earlier versions as well, with one exception
+  that is named below.
+  - The same wrong number appeared when you deleted a sheet, gave another one its name, and undid both. The
+    formulas that had read the deleted sheet read the other one from then on. Now they wait for the deleted
+    sheet again, and read it when it is back. If one of them was changed since, Undo of the new name is refused.
+  - When a deleted sheet cannot come back because another one has its name, the message names the step to undo
+    first. If you rename the other sheet by hand instead, formulas that say this name go on reading that sheet.
+  - **Steps of earlier versions say less.** They do not say which formulas named a sheet before it got its name,
+    or which formulas over a Table read a cell before another one was pasted over it. This version looks for
+    that in the other undo steps, and refuses when they do not tell. The exception: a formula named a sheet that
+    was never there, or that was deleted more than 200 steps ago, and then an earlier version gave another sheet
+    that name. If you undo that here, the formula goes on reading the other sheet.
   - A deleted sheet comes back also when the tab on its left was deleted since.
 - **Undo and Redo work on hidden sheets** (#435). A change of a Table on a hidden sheet could not be undone:
   the answer was "unknown sheet 0". Now Undo and Redo do the same there as on a sheet that is shown, and refuse
@@ -112,6 +120,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     charts, while that sheet was hidden. Now the lock holds for hidden sheets as well.
   - In a workbook with a lock on any sheet, typing into a cell that a Table on a hidden sheet reads was refused
     with "unknown sheet". So were other changes of that Table. Now they go through.
+- **A sheet that you moved goes back with Undo.** Undo was refused when you had typed the first formula over a
+  Table in the workbook since, and then no earlier change could be undone either.
 
 ### Known issues
 
