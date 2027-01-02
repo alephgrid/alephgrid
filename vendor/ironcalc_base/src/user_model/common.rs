@@ -19,7 +19,7 @@ use crate::{
         Alignment, ArrayKind, BorderItem, Cell, CellType, Col, Color, HorizontalAlignment,
         MergedCell, SheetProperties, SheetState, Style, Theme, VerticalAlignment,
     },
-    waiting::Along,
+    waiting::{Along, NameGiven},
 };
 
 use crate::user_model::history::{
@@ -2492,6 +2492,12 @@ impl<'a> UserModel<'a> {
     pub(super) fn take_history(&mut self) -> Vec<DiffList> {
         self.history.redo_stack.clear();
         std::mem::take(&mut self.history.undo_stack)
+    }
+
+    /// What said the new name of a sheet before, for each name that a sheet got since the undo history was
+    /// last empty, in order. Given once, like [`UserModel::take_step`] (Alephgrid patch).
+    pub fn take_names_given(&mut self) -> Vec<NameGiven> {
+        std::mem::take(&mut self.history.names_given)
     }
 
     pub(super) fn evaluate_if_not_paused(&mut self) {

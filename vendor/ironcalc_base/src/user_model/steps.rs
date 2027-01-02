@@ -559,12 +559,6 @@ impl<'a> UserModel<'a> {
         StepDiffs { lists, before, after, created }
     }
 
-    /// What said the new name of a sheet before, for each name that a sheet got since the undo history was
-    /// last empty, in order. This too is given once.
-    pub fn take_names_given(&mut self) -> Vec<NameGiven> {
-        std::mem::take(&mut self.history.names_given)
-    }
-
     /// The formulas that [`UserModel::replay_step`] would write. Those that it works out from the
     /// cells of now (moved lines, a copy of a sheet) are not among them.
     pub fn step_formulas(&self, step: &StepDiffs, undo: bool) -> Vec<StepFormula> {
