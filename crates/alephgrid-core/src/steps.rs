@@ -1532,17 +1532,29 @@ impl Workbook {
         let now = self.formulas_left(flip.diffs, flip.undo());
         // An earlier version writes something else into these cells, and no marks of that.
         if !now.is_empty() && (!flip.ours() || now.len() != follows.left.len()) {
-            bail!(Conflict::values(format!("{}: an earlier version did it last, and left other formulas. Change these formulas by hand; nothing was changed", flip.what)));
+            bail!(Conflict::values(format!("{}: an earlier version did it last, and left other formulas. It can no longer be undone here: correct these formulas by hand. Nothing was changed", flip.what)));
         }
         let tabs = self.sheets().tabs();
-        // Each that says something else by now: what the message calls it, what it says, and whether somebody wrote it.
+        let cells: Vec<StepCell> = now.iter().zip(&follows.left).filter(|((_, now), left)| now != *left).filter_map(|((cell, _), _)| *cell).collect();
+        let mut names = Vec::new();
+        for left in names_kept(flip.diffs, flip.undo()) {
+            let Some(name) = left.name else { continue };
+            let says = self.sheets().name_says(left.sheet, &name);
+            if says.as_ref() != Some(&left.text) {
+                names.push((left.sheet, name, says));
+            }
+        }
+        if cells.is_empty() && names.is_empty() {
+            return Ok(());
+        }
+        // Each of them: what the message calls it, what it says, and whether somebody wrote it. Only now are the later
+        // steps read, which can be large.
         let mut changed: Vec<(String, String, bool)> = Vec::new();
         let mut later = Vec::new();
         for other in flip.others().filter(|o| o.turned_since(flip.info.last)) {
             later.push((other, self.diffs_of(other.step)?.unwrap_or_default()));
         }
-        for ((cell, _), _) in now.iter().zip(&follows.left).filter(|((_, now), left)| now != *left) {
-            let Some(cell) = cell else { continue };
+        for cell in &cells {
             let (row, column) = (cell.row as u32 - 1, cell.column as u32 - 1);
             let index = tabs.iter().position(|t| t.0 == cell.sheet);
             let sheet = index.map(|i| format!("{}!", tabs[i].1)).unwrap_or_default();
@@ -1550,19 +1562,11 @@ impl Workbook {
             let wrote = later.iter().any(|(_, diffs)| diffs.iter().flat_map(StepDiffs::cells).any(|(c, content)| content && c == *cell));
             changed.push((format!("{sheet}{}{}", crate::sheets::column_name(column), cell.row), says, wrote));
         }
-        for left in names_kept(flip.diffs, flip.undo()) {
-            let Some(name) = left.name else { continue };
-            let says = self.sheets().name_says(left.sheet, &name);
-            if says.as_ref() == Some(&left.text) {
-                continue;
-            }
+        for (of, name, says) in names {
             let sheets = self.sheets();
-            let written = |d: &StepDiffs| [true, false].iter().any(|undo| sheets.step_formulas(d, *undo).iter().any(|f| !f.kept && f.sheet == left.sheet && f.name.as_ref().is_some_and(|n| n.to_uppercase() == name.to_uppercase())));
+            let written = |d: &StepDiffs| [true, false].iter().any(|undo| sheets.step_formulas(d, *undo).iter().any(|f| !f.kept && f.sheet == of && f.name.as_ref().is_some_and(|n| n.to_uppercase() == name.to_uppercase())));
             let wrote = says.is_none() || later.iter().flat_map(|(_, diffs)| diffs).any(written);
             changed.push((format!("the name {name}"), says.unwrap_or_default(), wrote));
-        }
-        if changed.is_empty() {
-            return Ok(());
         }
         // What nobody wrote says something else because a sheet that it reads got another name, or its cells moved.
         if changed.iter().all(|(_, _, wrote)| !wrote) {

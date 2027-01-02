@@ -11,6 +11,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **Do not go on using a workbook in 0.7.0 after this version has opened it.** 0.7.0 refuses to undo a deletion of
   rows or columns made here when a formula over a Table lost a cell or the edge of a range with it. It says "sheets
   were added, removed or moved since", which is not the reason. Undo it in this version.
+  0.7.0 still undoes deleted cells (*Shift up*, *Shift left*). A formula over a Table that read one of them then keeps
+  `#REF!`, and `IFERROR` can hide that behind a number.
   A list of allowed values whose cells were deleted here keeps 0.7.0 from saving any rule of that sheet, and an
   Excel file that 0.7.0 makes of it offers two other cells.
 
