@@ -41,8 +41,11 @@ refresh. Without `moved`, cells hold values the user did not see. The browser th
 shows the other person's value and offers **Overwrite**, which resends the same change without
 its bases. It is still for the same rows: when rows or columns of the sheet were moved since, also by
 the same person, it is not saved, and a note says so. One such question is shown at a time. While it
-is there, the next typed values that are refused go to a note that stays until each of them is entered
-or discarded.
+is there, the next typed values that are refused go to a note. So does the value of a question that
+nobody answers, because another message takes its place or 16 seconds have passed. **Close** gives the
+value up. The note keeps the newest value of each cell until it is entered or discarded, or until one
+that was entered later is saved in that cell. Then a question about the older one goes too. Who leaves
+the workbook while a value waits in the note or in a question is asked first.
 
 **Different cells never conflict**, even in the same row. **Area changes** (paste, fill, moving
 cells, find and replace, SQL `UPDATE`/`DELETE`) replace what is in their area when they run.
@@ -90,10 +93,9 @@ cell that was never read counts as empty.
   rows that stand there then. (#473)
 * When a value is refused, the status says "Saved" until the browser has read the cells again and can say why. That
   takes one more round trip. (#483)
-* A message that comes later takes the place of the question with **Overwrite**, and after 16 seconds the question
-  goes by itself. The value that it was about is then lost. (#484)
-* After the person's own sort, rows far down show their old values until they are read again. What is typed there is
-  refused, and the question says that somebody else changed the cell. (#485)
+* After the person's own sort or Undo, rows far down show their old values until they are read again. What is typed
+  there is refused, and the question says that somebody else changed the cell. A paste there replaces the value
+  without a question. Undo brings it back. (#485)
 
 ## Events, gaps and reconnects
 
@@ -156,8 +158,9 @@ cell that was never read counts as empty.
 * An entry can come back to the person: the server refused it, or could not check it in time. It keeps the
   base and the place it had when it was typed. So when it is entered again, a value of somebody else is a
   conflict as always. An entry that was refused as a conflict goes on from the value that the person was told
-  about, and from what this page enters there after that, as with **Overwrite**. When rows or columns were moved since, also by the same person, it is not saved, and a
-  note asks where it belongs. An edit of a table's record goes to that record, in whichever row it is now.
+  about, and from what this page enters there after that, as with **Overwrite**. When rows or columns were
+  moved since, also by the same person, it is not saved, and a note asks where it belongs. An edit of a table's
+  record goes to that record, in whichever row it is now.
 
 ## Undo
 

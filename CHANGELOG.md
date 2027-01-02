@@ -87,8 +87,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   you entered there yourself. It does ask when your own sort, *Remove duplicates* or the Undo of a paste brought
   something into the cell that you have not seen there.
   - When several values that you typed in a row cannot be saved, the page asks about the first one. The others
-    are kept in a note, and you can enter them again. Before, only the last question stayed, and the other values
-    were lost.
+    are kept in a note, and you can enter them again. So is the value of a question that you do not answer, when
+    another message takes its place or after 16 seconds. Before, all these values were lost. *Close* gives the
+    value up. If you leave the workbook while the question is there, the page asks first.
+  - The question goes when you enter something else in its cell. Before, it stayed, and *Overwrite* then put the
+    older value over the newer one.
   - After *Overwrite* the keyboard is in the cells again. Before, what you typed next went nowhere.
 
 ### Known issues
@@ -106,10 +109,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   else puts in, deletes or moves rows or columns before they are done, they change the cells, or group the rows,
   that stand there now. (#473)
 - After a value is refused, the status can say "Saved" for a moment, until the message about it is there. (#483)
-- The question with *Overwrite* goes away when another message comes, for example about a copy, or after 16
-  seconds. The value that it was about is then not saved: enter it again. (#484)
-- After you sort ordinary cells, rows far down show their old values for a moment. What you type there is not saved
-  at once. The page asks, and says that somebody else changed the cell, although it was your sort. (#485)
+- After you sort ordinary cells or press Undo, rows far down show their old values for a moment. What you type there
+  is not saved at once. The page asks, and says that somebody else changed the cell, although you did. What you
+  paste there replaces the value without a question. Undo brings it back. (#485)
 
 ## 0.7.1-rc.1 - 2027-01-02
 
