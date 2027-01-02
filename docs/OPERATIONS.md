@@ -1006,7 +1006,6 @@ and BigQuery) needs it too: it is the issuer the source trusts.
     a changed list in a row: the database stores such rows at the end;
   - a Table with a lookup, or with a formula that reads other rows. Formulas that read only their own
     row do not cause a sort;
-  - a Table with more than about 15 formula columns;
   - a Table with a column named `rowid`;
   - a Table of fewer than 122,880 rows, where the sort costs next to nothing.
 - Memory limits how many workbooks are open at once, not threads. See

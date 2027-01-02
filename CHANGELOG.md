@@ -12,9 +12,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   temporary disk space for a sort. It can still use some when memory is short. The file holds the same rows in the
   same order as before. This is for downloads of a Table without a sort or filter, and for publishing a Table to a
   lake. Each export checks the order first. It still sorts if rows were inserted between others, if a delete between
-  others was undone, or if the Table has a lookup, a formula that reads other rows, or more than about 15
-  formula columns. Measured on a laptop with 2 million rows, the middle of three runs: Parquet 0.14 s in place of
-  0.21 s, CSV 0.32 s in place of 0.39 s. The check took 0.02 s. With little memory the gain is larger: a Table of
+  others was undone, or if the Table has a lookup or a formula that reads other rows.
+  Measured on a laptop with 2 million rows, the middle of three runs: Parquet 0.14 s in place of 0.21 s, CSV 0.32 s in place of 0.39 s. The check took 0.02 s. With little memory the gain is larger: a Table of
   800,000 rows, with 192 MiB for the database and two threads, took 1.9 s in place of 7.9 s as Parquet.
   With 1 billion rows only the database alone was timed, from its own command line, in a slightly newer version with its
   own default settings, on a large machine (16 processors, 100 GB of memory for it): Parquet took 100 s in place of

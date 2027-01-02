@@ -18,7 +18,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
-use serde_json::Value;
 
 use crate::model::ExportFormat;
 use crate::reads::Db;
@@ -138,19 +137,84 @@ impl Db<'_> {
 }
 
 /// Whether a plan, as the engine writes it in JSON, is one scan of a Table with nothing above it
-/// but projections. Only these are known to keep the rows in their order. The JSON reader stops at
-/// 128 levels, two for each step, and a sheet formula can take four steps. So a Table with more than
-/// about 15 formula columns counts as no and is sorted.
+/// but projections. Only these are known to keep the rows in their order.
 fn is_plain_scan(plan: &str) -> bool {
-    let Ok(Value::Array(mut steps)) = serde_json::from_str(plan) else { return false };
+    read_plain_scan(plan).is_some()
+}
+
+/// Read the plan of a plain scan from its first to its last letter; `None` at the first thing that
+/// is anything else. Each formula column adds steps inside the last one, hundreds in a wide Table.
+/// A JSON reader stops at a fixed depth and would refuse such a plan, so this goes down the steps and
+/// up again in two loops.
+fn read_plain_scan(plan: &str) -> Option<()> {
+    let mut text = PlanText(plan);
+    let mut steps = 0;
+    text.take("[")?;
     loop {
-        let [step] = steps.as_mut_slice() else { return false };
-        let Some(Value::Array(below)) = step.get_mut("children").map(Value::take) else { return false };
-        match step["name"].as_str().map(str::trim) {
-            Some("PROJECTION") => steps = below,
-            Some("SEQ_SCAN") => return below.is_empty(),
-            _ => return false,
+        for token in ["{", "\"name\"", ":"] {
+            text.take(token)?;
         }
+        let name = text.word()?;
+        for token in [",", "\"children\"", ":", "["] {
+            text.take(token)?;
+        }
+        steps += 1;
+        match name.trim() {
+            "PROJECTION" => {}
+            "SEQ_SCAN" => break,
+            _ => return None,
+        }
+    }
+    for _ in 0..steps {
+        // A second child has a comma here in place of the bracket.
+        for token in ["]", ",", "\"extra_info\"", ":"] {
+            text.take(token)?;
+        }
+        text.pass_object()?;
+        text.take("}")?;
+    }
+    text.take("]")?;
+    text.0.trim().is_empty().then_some(())
+}
+
+/// What is left to read of a plan.
+struct PlanText<'a>(&'a str);
+
+impl<'a> PlanText<'a> {
+    /// Go past `token`, which must come next.
+    fn take(&mut self, token: &str) -> Option<()> {
+        self.0 = self.0.trim_start().strip_prefix(token)?;
+        Some(())
+    }
+
+    /// The next text in quotes. None of the names that count has an escaped letter.
+    fn word(&mut self) -> Option<&'a str> {
+        self.take("\"")?;
+        let (word, rest) = self.0.split_once('"')?;
+        self.0 = rest;
+        (!word.contains('\\')).then_some(word)
+    }
+
+    /// Go past an object, whatever is in it. Brackets in quotes do not count.
+    fn pass_object(&mut self) -> Option<()> {
+        self.take("{")?;
+        let (mut open, mut quoted, mut escaped) = (1, false, false);
+        for (i, c) in self.0.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                _ if quoted => {}
+                '{' | '[' => open += 1,
+                '}' | ']' => open -= 1,
+                _ => {}
+            }
+            if open == 0 {
+                self.0 = &self.0[i + 1..];
+                return Some(());
+            }
+        }
+        None
     }
 }
 
@@ -168,6 +232,14 @@ mod tests {
         let plan = |top: String| format!("[{top}]");
         assert!(is_plain_scan(&plan(scan())));
         assert!(is_plain_scan(&plan(step("PROJECTION", &[step("PROJECTION ", &[scan()])]))));
+        // As many steps as a Table with hundreds of formula columns has.
+        let deep = (0..2_000).fold(scan(), |below, _| step("PROJECTION", &[below]));
+        assert!(is_plain_scan(&plan(deep)));
+        let join = (0..2_000).fold(step("HASH_JOIN", &[scan(), scan()]), |below, _| step("PROJECTION", &[below]));
+        assert!(!is_plain_scan(&plan(join)));
+        // What a step says about itself is passed over, brackets and quotes too.
+        let info = r#"{"Projections": ["a\"]}", "{[", "\\"], "Table": "ä"}"#;
+        assert!(is_plain_scan(&format!(r#"[{{"name": "SEQ_SCAN", "children": [], "extra_info": {info}}}]"#)));
         for other in [
             plan(step("PROJECTION", &[step("HASH_JOIN", &[scan(), scan()])])),
             plan(step("PROJECTION", &[scan(), scan()])),
@@ -181,6 +253,9 @@ mod tests {
             r#"[{"name": "SEQ_SCAN"}]"#.into(),
             r#"[{"children": []}]"#.into(),
             "no JSON".into(),
+            String::new(),
+            plan(scan()).trim_end_matches(']').into(),
+            format!("{} 1", plan(scan())),
         ] {
             assert!(!is_plain_scan(&other), "{other}");
         }
