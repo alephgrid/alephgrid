@@ -731,9 +731,12 @@ impl Workbook {
         self.check_type_overrides(path, types, options)?;
         let select = import::file_select(&self.db(), path, types, options).map_err(|e| self.import_error(path, e))?;
         let name = self.unique_table_name(table_name.filter(|n| !n.trim().is_empty()).unwrap_or(&import::suggested_name(&self.name_of_file(path))))?;
+        // Asked before the change begins, because a failed statement inside it would end it. (The
+        // read of a linked Table is asked about inside one, but the server wrote that file.)
+        let numbered = import::numbered_select(&self.conn, path, types, options);
         self.mutating("import", None, |wb| {
             faults::check("import")?;
-            wb.create_table_from_select(&name, &select).map_err(|e| wb.import_error(path, e))?;
+            wb.create_table_from_select(&name, &select, numbered.as_deref()).map_err(|e| wb.import_error(path, e))?;
             wb.place_new_table(&name, &TableSource::file(wb.name_of_file(path)))?;
             wb.table_info(&name)
         })
@@ -916,9 +919,25 @@ impl Workbook {
     }
 
     /// New table from a SELECT, keeping its row order. Source columns that use an internal
-    /// name are renamed rather than dropped.
-    fn create_table_from_select(&mut self, name: &str, select: &str) -> Result<()> {
+    /// name are renamed rather than dropped. `numbered` is the same SELECT with one more column,
+    /// [`import::FILE_ROW`], that holds the place of each row from 0. With it no window is needed,
+    /// which would put the whole statement on one thread.
+    pub(crate) fn create_table_from_select(&mut self, name: &str, select: &str, numbered: Option<&str>) -> Result<()> {
         let cols = self.db().describe(select)?;
+        // A file may have a column of that name itself. Then the reader cannot add its own.
+        let own = cols.iter().any(|c| c.name.eq_ignore_ascii_case(import::FILE_ROW));
+        if let Some(numbered) = numbered.filter(|_| !own) {
+            self.conn.execute_batch(&self.create_numbered(name, &cols, numbered, import::FILE_ROW))?;
+            let t = ident(name);
+            let (rows, first, last): (i64, Option<i64>, Option<i64>) =
+                self.conn.query_row(&format!("SELECT count(*), min({ID}), max({ID}) FROM main.{t}"), [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            // Each file counts its own rows from 0 without holes, so these three tell.
+            if rows == 0 || (first == Some(0) && last == Some(rows - 1)) {
+                return storage::register_table(&self.conn, name, rows);
+            }
+            eprintln!("alephgrid-core: the row numbers of an imported file do not run from 0 without holes, so its rows are read again and counted");
+            self.conn.execute_batch(&format!("DROP TABLE main.{t};"))?;
+        }
         self.conn.execute_batch(&self.create_by_window(name, &cols, select))?;
         let rows = self.db().count_rows(name)?;
         storage::register_table(&self.conn, name, rows as i64)
@@ -2482,7 +2501,7 @@ impl Workbook {
             let entry = wb.shared.view(id)?;
             let m = wb.db().materialize(&entry)?;
             let select = wb.db().view_select(&m, None)?;
-            wb.create_table_from_select(&name, &select)?;
+            wb.create_table_from_select(&name, &select, None)?;
             let columns: Vec<String> = wb.columns(&name)?.into_iter().map(|c| c.name).collect();
             let labels = crate::labels::of_view(&wb.db(), &m.spec, &columns)?;
             wb.label_new_columns(&name, &labels)?;
