@@ -33,8 +33,8 @@ use crate::auth::{Cap, Principal, Space};
 use crate::http::ApiResult;
 use crate::ops::{Mode, Risk};
 use crate::sched::Class;
-use crate::state::Shared;
-use alephgrid_core::figures::SCRATCH_TIME;
+use crate::state::{ReadFor, Shared};
+use alephgrid_core::figures::{FIGURE_TIME, MAX_FIGURES, SCRATCH_TIME};
 use alephgrid_core::{FigureSource, GroupValues, KeyFigure, PeriodChange, RevertGroup};
 
 use super::changesets::on_workbook;
@@ -88,7 +88,9 @@ pub async fn list(State(state): State<Shared>, Extension(p): Extension<Principal
     allowed(&state, &p, &id, Cap::View).await?;
     let (s, w) = (state.clone(), id.clone());
     let v = crate::http::blocking(move || {
-        s.get(&w)?.with_reader(|r| {
+        // Each figure has its own limit, and one that is too slow says so beside the others.
+        let of = ReadFor::person(&s).medium().and(FIGURE_TIME * MAX_FIGURES as u32);
+        s.get(&w)?.read_blocking(of, |r| {
             let figures = r.key_figures()?;
             let values = r.figure_values()?;
             Ok(json!(figures.iter().map(|f| {

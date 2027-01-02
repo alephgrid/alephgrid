@@ -6,7 +6,7 @@ For Alephgrid 0.7.0. The documentation server has the current state: `read_page`
 
 | Tool | What it does |
 |---|---|
-| `list_workbooks` | Workbooks the connection may read, with their tables and sheets |
+| `list_workbooks` | Workbooks the connection may read, with their tables and sheets. A workbook that is too busy has `not_listed` instead, which says why |
 | `search_catalog` | Tables, columns, sheets, saved queries and analyses matching words |
 | `describe_workbook` | Columns, types, row counts and five sample values per column; sheets; saved queries; analyses |
 | `preview_table` | Up to 500 rows of a table from an offset, with chosen columns, filters and sort |

@@ -63,7 +63,7 @@ only the workbooks it needs.
 
 | Tool | What it does |
 | --- | --- |
-| `list_workbooks` | Workbooks the connection may read, with their tables and sheets |
+| `list_workbooks` | Workbooks the connection may read, with their tables and sheets. For a workbook that is too busy, `not_listed` says why both are missing |
 | `search_catalog` | Tables, columns, sheets, saved queries and analyses matching words |
 | `describe_workbook` | Schema cards: columns, types, row counts and five sample values per column; sheets; saved queries; analyses |
 | `preview_table` | Up to 500 rows of a table from an offset, with chosen columns, filters and sort |
