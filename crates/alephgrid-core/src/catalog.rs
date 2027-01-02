@@ -16,7 +16,7 @@ use anyhow::{anyhow, bail, Result};
 use duckdb::Connection;
 
 use crate::model::{Column, ViewSpec};
-use crate::roworder::PosIndex;
+use crate::roworder::RowOrders;
 use crate::sheets::Sheets;
 use crate::sql::ident;
 use crate::storage;
@@ -70,6 +70,8 @@ pub struct Shared {
     /// Cells are marked as waiting on the sheets only, because the marks could not be written to
     /// the file (see [`crate::Workbook::doubt_shown_rows`]).
     pub(crate) marks_unsaved: std::sync::atomic::AtomicBool,
+    /// Position indexes, and the builds of them that readers share.
+    pub(crate) orders: RowOrders,
 }
 
 const NO_TRANSACTION: u64 = u64::MAX;
@@ -160,7 +162,6 @@ pub struct Catalog {
     views: HashMap<u64, Arc<ViewEntry>>,
     next_view: u64,
     next_table_view: u64,
-    indexes: HashMap<String, Arc<PosIndex>>,
 }
 
 pub struct ViewEntry {
@@ -303,6 +304,7 @@ impl Shared {
             rows_read: Mutex::new(Some(Default::default())),
             outdated: Mutex::default(),
             marks_unsaved: Default::default(),
+            orders: Default::default(),
         }
     }
 
@@ -492,19 +494,10 @@ impl Shared {
             .sum()
     }
 
-    pub(crate) fn cached_index(&self, table: &str, gen: i64) -> Option<Arc<PosIndex>> {
-        self.catalog().indexes.get(table).filter(|i| i.gen() == gen).cloned()
-    }
-
-    pub(crate) fn store_index(&self, table: &str, index: PosIndex) {
-        self.catalog().indexes.insert(table.to_string(), Arc::new(index));
-    }
-
     pub(crate) fn forget_table(&self, table: &str) {
         self.forget_results(table);
-        let mut c = self.catalog();
-        c.indexes.remove(table);
-        c.views.retain(|_, v| v.spec.lock().unwrap_or_else(|e| e.into_inner()).table != table);
+        self.orders.forget(table);
+        self.catalog().views.retain(|_, v| v.spec.lock().unwrap_or_else(|e| e.into_inner()).table != table);
     }
 
     /// Apply `f` to the spec of every open view of `table` (after a rename).
@@ -515,9 +508,7 @@ impl Shared {
                 f(&mut spec);
             }
         }
-        if let Some(i) = self.catalog().indexes.remove(table) {
-            drop(i);
-        }
+        self.orders.forget(table);
     }
 }
 

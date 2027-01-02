@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::catalog::{Materialized, Shared, ViewEntry};
 use crate::limits;
 use crate::model::*;
-use crate::roworder::PosIndex;
+use crate::roworder::Asks;
 use crate::sheets::times::{date_in, filter_date};
 use crate::sql::{formula_to_sql, id_list, ident, lit};
 use crate::sqlpolicy::{self, CheckedSelect, NotAllowed, QueryParam};
@@ -253,6 +253,8 @@ pub(crate) struct Db<'a> {
     /// Reading for an agent connection with this highest label: user queries are bound to
     /// masked views of the tables (see `labels.rs`). `None`: a person's read, unchanged.
     pub agent: Option<crate::labels::Label>,
+    /// Whose connection it is, for the order of rows (see [`crate::roworder`]).
+    pub asks: Asks<'a>,
 }
 
 /// A lookup table built in a snapshot that has not committed yet.
@@ -286,10 +288,20 @@ pub(crate) fn holds_text(expr: &str, text: &str, match_case: bool) -> String {
 }
 
 impl Db<'_> {
+    /// A handle for reads within the snapshot or the change this one is in. It opens no snapshot of
+    /// its own and keeps what it reads to itself, but for the order of rows, which it shares as
+    /// this one does.
+    pub fn inside(&self) -> Db<'_> {
+        Db { conn: self.conn, shared: self.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: self.agent, asks: self.asks.clone() }
+    }
+
     /// Run `f` in one snapshot (a read transaction), or in the caller's transaction.
     pub fn snapshot<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         if self.in_txn {
             return f();
+        }
+        if let Asks::Reader { noted } = &self.asks {
+            noted.set(Some(self.shared.orders.forgotten()));
         }
         self.conn.execute_batch("BEGIN TRANSACTION;")?;
         self.in_snapshot.set(true);
@@ -963,19 +975,6 @@ impl Db<'_> {
             sql.push_str(&format!("\nORDER BY {}", order.join(", ")));
         }
         Ok(sql)
-    }
-
-    /// The table's position index as of this snapshot.
-    pub fn index(&self, table: &str) -> Result<Arc<PosIndex>> {
-        let meta = storage::table_meta(self.conn, table)?;
-        if let Some(i) = self.shared.cached_index(table, meta.gen) {
-            return Ok(i);
-        }
-        let built = PosIndex::build(self.conn, table, meta.gen, meta.dense)?;
-        if !self.in_txn {
-            self.shared.store_index(table, built.clone());
-        }
-        Ok(Arc::new(built))
     }
 
     /// The view as of the current table generation, building it if needed. Sorted or
