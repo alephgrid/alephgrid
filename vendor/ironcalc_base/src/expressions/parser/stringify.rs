@@ -100,7 +100,7 @@ impl DisplaceData {
     pub(crate) fn cuts(&self, node: &Node, context: &CellReferenceRC) -> bool {
         let base = |absolute: bool, of: i32| if absolute { 0 } else { of };
         let (sheet, rows, columns, whole) = match node {
-            ReferenceKind {
+            Node::ReferenceKind {
                 sheet_index,
                 absolute_row,
                 absolute_column,
@@ -112,7 +112,7 @@ impl DisplaceData {
                 let column = column + base(*absolute_column, context.column);
                 (*sheet_index, (row, row), (column, column), (false, false))
             }
-            RangeKind {
+            Node::RangeKind {
                 sheet_index,
                 absolute_row1,
                 absolute_column1,

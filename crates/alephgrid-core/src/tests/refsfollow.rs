@@ -751,6 +751,49 @@ fn a_range_that_got_shorter_is_whole_again_after_undo() {
     none(&wrong);
 }
 
+/// A formula over a Table reads a range, and loses all of it or its first row. Then the sheet gets another name, something
+/// is typed over the formula and undone, or the Table changes. It was worked out again at each of these, from the cells
+/// that stood at the old address by then, and showed a number with no mark. It says `#REF!`, or has the range that is left.
+#[test]
+fn a_formula_over_a_table_shows_no_other_cells_after_it_lost_some() {
+    let after: [(&str, Does, bool); 3] = [
+        ("Down gets another name", |wb| wb.with_sheets(|s| s.rename(DOWN, "P2")), false),
+        ("something typed over it, and undone", |wb| {
+            wb.acting_as("ben", |wb| put(wb, FRONT, &[("A1", "x")]))?;
+            flip(wb, "ben", None, false).map(|_| ())
+        }, false),
+        ("the Table changes", |wb| {
+            let view = wb.open_view(spec("goods"))?;
+            wb.edit(view.view_id, &[CellEdit { row: 0, column: "x".into(), value: Some("11".into()), record: None, base: None }]).map(|_| ())
+        }, true),
+    ];
+    let mut wrong = Vec::new();
+    for (what, does, more) in after {
+        for (gone, rows, count, left, sum) in [("column B", false, -1, "#REF!", None), ("rows 2 and 3", true, -2, "#REF!", None), ("row 2", true, -1, "B2:B2", Some(90))] {
+            let mut t = TempWb::new();
+            t.wb.with_sheets(|s| ["Front", "Down"].iter().try_for_each(|name| s.create(name).map(|_| ()))).unwrap();
+            t.wb.create_table_from_query("goods", "SELECT range AS id, range * 10 AS x FROM range(1, 4)").unwrap();
+            let numbers: Vec<(String, String)> = (1..=5u32).flat_map(|row| [("A", 1), ("B", 10), ("C", 100)].map(|(column, by)| (format!("{column}{row}"), (row * by).to_string()))).collect();
+            put(&mut t.wb, DOWN, &numbers).unwrap();
+            put(&mut t.wb, FRONT, &[("A1", "=SUM(goods[x],Down!B2:B3)")]).unwrap();
+            assert_eq!(all(&mut t.wb)["Front!A1"].1, "110");
+            t.wb.acting_as("ana", |wb| lines(wb, DOWN, rows, 2, count)).unwrap();
+            t.reopen();
+            for when in [false, true] {
+                if when {
+                    does(&mut t.wb).unwrap();
+                }
+                let (text, shows) = all(&mut t.wb)["Front!A1"].clone();
+                let right = sum.map_or("#REF!".to_string(), |sum: i32| (sum + (more && when) as i32).to_string());
+                if shows != right || !text.contains(left) {
+                    wrong.push(format!("{gone} deleted{}: {text} that shows {shows}, and not {left} that shows {right}", if when { format!(", and then {what}") } else { String::new() }));
+                }
+            }
+        }
+    }
+    none(&wrong);
+}
+
 /// The smallest case: one formula, and the cell that it reads is deleted with its row, its column, or alone. Undo brings
 /// back the text as well, and the formula follows what is typed into the cell then.
 #[test]
