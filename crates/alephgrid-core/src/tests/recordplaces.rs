@@ -199,8 +199,8 @@ fn a_request_for_places_keeps_its_limits() {
     let reader = t.wb.reader().unwrap();
     assert!(reader.record_places("t", &[]).unwrap().is_empty());
     assert_eq!(reader.record_places("t", &[7, -1, 7]).unwrap(), [None::<u64>; 3], "only records that are gone");
-    assert!(reader.record_places("t", &vec![0; MOST]).is_ok());
-    assert!(reader.record_places("t", &vec![0; MOST + 1]).is_err());
+    assert!(reader.record_places("t", &[0; MOST]).is_ok());
+    assert!(reader.record_places("t", &[0; MOST + 1]).is_err());
     assert!(reader.record_places("nope", &[0]).is_err());
 }
 
@@ -436,43 +436,123 @@ fn a_jump_counts_no_rows_from_the_top() {
 
 // ---------------------------------------------------------------- time
 
+/// A Table `t` of `rows` rows from `select`, whose column `n` counts them from 0, less the one in the
+/// middle. Then a record's id is its place, and one more below the middle.
+fn with_a_hole(t: &mut TempWb, rows: u64, select: &str) {
+    t.wb.create_table_from_query("t", select).unwrap();
+    t.wb.sql_change(&format!("DELETE FROM t WHERE n = {}", rows / 2), &[]).unwrap();
+    assert_eq!(super::import::number(&t.wb, "SELECT count(*) FROM main.t WHERE _rf_id <> n"), 0);
+}
+
+/// `n` places of a Table of `rows` rows, beside each other or as far apart as they can be.
+fn some_places(rows: u64, n: u64, spread: bool) -> Vec<u64> {
+    let step = if spread { (rows - 2_000) / n } else { 1 };
+    (0..n).map(|i| 1_000 + i * step).collect()
+}
+
+/// Print what `n` records of the Table of [`with_a_hole`] take: to read their keys, to count the rows
+/// before each with a statement of its own as it was, to count them together, and all of `Db::places`.
+fn time_places(t: &TempWb, rows: u64, n: u64, spread: bool) {
+    let median = |times: usize, f: &dyn Fn()| {
+        let mut ms: Vec<f64> = (0..times).map(|_| { let at = Instant::now(); f(); at.elapsed().as_secs_f64() * 1e3 }).collect();
+        ms.sort_by(f64::total_cmp);
+        ms[times / 2]
+    };
+    let places = some_places(rows, n, spread);
+    let records: Vec<i64> = places.iter().map(|p| (p + u64::from(*p >= rows / 2)) as i64).collect();
+    let right: Vec<Option<u64>> = places.iter().copied().map(Some).collect();
+    let list = records.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+    let reader = t.wb.reader().unwrap();
+    let db = reader.db();
+    db.snapshot(|| {
+        let index = db.index("t")?;
+        let read_keys = || -> Vec<i64> {
+            let mut keys = db.conn.prepare(&format!("SELECT _rf_ord FROM main.t WHERE _rf_id IN ({list}) ORDER BY _rf_ord")).unwrap();
+            let keys = keys.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+            keys
+        };
+        let keys = read_keys();
+        let (few, often) = if n > 200 { (1, 3) } else { (7, 7) };
+        let read = median(often, &|| assert_eq!(read_keys().len(), records.len()));
+        let apart = median(few, &|| {
+            let got: Vec<u64> = keys.iter().map(|k| index.position(db.conn, "t", *k).unwrap()).collect();
+            assert_eq!(got, places);
+        });
+        let together = median(often, &|| assert_eq!(index.positions(db.conn, "t", &keys).unwrap(), places));
+        let all = median(often, &|| assert_eq!(db.places("t", &records).unwrap(), right));
+        let how = if spread { "spread over the Table" } else { "beside each other" };
+        println!("{n} records {how}, of {rows} rows: keys {read:.1} ms; counts one by one {apart:.1} ms, together {together:.1} ms; Db::places {all:.1} ms");
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// Prints the time to place 1, 200 and 10,000 records of 2 million rows, one by one and together. Run
 /// by hand: `cargo test -p alephgrid-core --lib time_to_place_many_records -- --ignored --nocapture`
+///
+/// With 31 chunks of the index even spread records lie in chunks side by side. For records in chunks
+/// far apart see [`time_to_place_records_far_apart`].
 #[test]
 #[ignore = "a measurement, to run by hand"]
 fn time_to_place_many_records() {
     const MANY: u64 = 2_000_000;
-    let (mut t, _) = fresh(MANY);
-    t.wb.sql_change("DELETE FROM t WHERE n = 1000000", &[]).unwrap();
-    let reader = t.wb.reader().unwrap();
-    let ids = standing(&t.wb.conn);
-    let db = reader.db();
-    db.snapshot(|| {
-        let index = db.index("t")?;
-        for (how, step) in [("beside each other", 1), ("spread over the Table", 199)] {
-            for n in [1, 200, 10_000] {
-                let places: Vec<usize> = (0..n).map(|i| 1_000 + i * step).collect();
-                let records: Vec<i64> = places.iter().map(|p| ids[*p]).collect();
-                let right: Vec<Option<u64>> = places.iter().map(|p| Some(*p as u64)).collect();
-                let list = records.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-                // The statements as they were: the keys, then a count for each record.
-                let one_by_one = || {
-                    let mut keys = db.conn.prepare(&format!("SELECT _rf_id, _rf_ord FROM main.t WHERE _rf_id IN ({list})")).unwrap();
-                    let keys: HashMap<i64, i64> = keys.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
-                    let got: Vec<Option<u64>> = records.iter().map(|id| keys.get(id).map(|k| index.position(db.conn, "t", *k).unwrap())).collect();
-                    assert_eq!(got, right);
-                };
-                let together = || assert_eq!(db.places("t", &records).unwrap(), right);
-                let median = |f: &dyn Fn(), times: usize| {
-                    let mut ms: Vec<f64> = (0..times).map(|_| { let at = Instant::now(); f(); at.elapsed().as_secs_f64() * 1e3 }).collect();
-                    ms.sort_by(f64::total_cmp);
-                    ms[times / 2]
-                };
-                let (old, new) = (median(&one_by_one, if n > 200 { 1 } else { 7 }), median(&together, 7));
-                println!("{n} records {how}, of {MANY} rows: one by one {old:.1} ms, together {new:.1} ms");
+    let mut t = TempWb::new();
+    with_a_hole(&mut t, MANY, &format!("SELECT i AS n, 'row ' || i AS s FROM range({MANY}) r(i)"));
+    for (n, spread) in [(1, false), (200, false), (200, true), (10_000, false), (10_000, true)] {
+        time_places(&t, MANY, n, spread);
+    }
+}
+
+/// The rows each scan of a plan read, from its JSON.
+fn scanned(step: &Value, out: &mut Vec<u64>) {
+    match step {
+        Value::Array(steps) => steps.iter().for_each(|s| scanned(s, out)),
+        Value::Object(fields) => {
+            let below = fields.get("children").filter(|c| c.as_array().is_some_and(|c| !c.is_empty()));
+            match below {
+                Some(steps) => scanned(steps, out),
+                None => out.extend(["operator_rows_scanned", "rows_scanned"].iter().find_map(|k| fields.get(*k)?.as_u64())),
             }
         }
-        Ok(())
-    })
-    .unwrap();
+        _ => {}
+    }
+}
+
+/// The same with 50 million rows, where 200 spread records lie in 200 chunks with others between them.
+/// Prints how many rows each part of that statement read, and the plan of its first three parts. Run
+/// by hand: `cargo test -p alephgrid-core --lib time_to_place_records_far_apart -- --ignored --nocapture`
+///
+/// The Table has one column of its own, and the engine gets 1 GB of memory. The three columns are 1.2 GB
+/// before they are compressed, and the file is far smaller.
+#[test]
+#[ignore = "a measurement, to run by hand"]
+fn time_to_place_records_far_apart() {
+    const MANY: u64 = 50_000_000;
+    let mut t = TempWb::new();
+    t.wb.configure(&[("memory_limit", "1GB".into())]).unwrap();
+    with_a_hole(&mut t, MANY, &format!("SELECT i AS n FROM range({MANY}) r(i)"));
+    for (n, spread) in [(1, false), (200, false), (200, true), (10_000, true)] {
+        time_places(&t, MANY, n, spread);
+    }
+
+    let index = t.wb.db().index("t").unwrap();
+    let places = some_places(MANY, 200, true);
+    let chunks: Vec<u64> = index.chunks().iter().scan(0, |start, c| { let at = *start; *start += c.1; Some(at) }).collect();
+    let touched: Vec<usize> = places.iter().map(|p| chunks.partition_point(|s| s <= p)).collect();
+    assert!(touched.windows(2).all(|c| c[1] > c[0] + 1), "no two records lie in chunks side by side: the case this test is about");
+    let keys: Vec<i64> = places.iter().map(|p| index.ord_at(&t.wb.conn, "t", *p).unwrap()).collect();
+    log_statements(&t.wb);
+    let statements = ran(&t.wb, || assert_eq!(index.positions(&t.wb.conn, "t", &keys).unwrap(), places));
+    let sql = statements.iter().max_by_key(|s| s.len()).unwrap();
+    let explain = |how: &str, sql: &str| -> String {
+        let rows = t.wb.raw_query(&format!("EXPLAIN ({how}) {sql}")).unwrap();
+        let Some(duckdb::types::Value::Text(plan)) = rows[0].last() else { panic!("{rows:?}") };
+        plan.clone()
+    };
+    let (mut read, at) = (Vec::new(), Instant::now());
+    scanned(&serde_json::from_str(&explain("ANALYZE, FORMAT json", sql)).unwrap(), &mut read);
+    println!("{} statements; the longest, run once with its plan: {:.1} ms", statements.len(), at.elapsed().as_secs_f64() * 1e3);
+    println!("{} scans read {} of {MANY} rows; at least {:?} and at most {:?} each", read.len(), read.iter().sum::<u64>(), read.iter().min(), read.iter().max());
+    let first: Vec<&str> = sql.split(" UNION ALL ").take(3).collect();
+    println!("the plan of its first parts:\n{}", explain("ANALYZE", &first.join(" UNION ALL ")));
 }
