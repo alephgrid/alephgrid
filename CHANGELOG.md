@@ -116,6 +116,27 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     that change. When it is refused, they do nothing and say so. They do not take back something older.
   - After *Overwrite* the keyboard is in the cells again. Before, what you typed next went nowhere.
 
+### Faster
+
+- **The first page of a large Table with deleted or inserted rows comes sooner.** To find a row by its place,
+  Alephgrid needs to know how many rows stand before each part of the Table. It sorted the whole Table for that. Now
+  it counts. Windows that ask for the same Table at once share one count. Adding rows at the end, and
+  editing a cell or deleting rows that are named by their record, no longer need it. An edit that names rows by
+  their place, as an agent's does, still does.
+  Measured on a laptop with 8 cores and 8 GB, in a development build, with one row deleted from the middle of the
+  Table and no place known yet. The middle of five runs, before and now:
+
+  | Rows | First page | Edit of a cell | One row added at the end |
+  |---|---|---|---|
+  | 2 million | 21 ms, 8 ms | 36 ms, 20 ms | 38 ms, 23 ms |
+  | 20 million | 132 ms, 32 ms | 147 ms, 22 ms | 150 ms, 32 ms |
+  | 50 million | 322 ms, 65 ms | 400 ms, 25 ms | 373 ms, 41 ms |
+
+  The memory it takes was not measured there. An early form of the database statement behind it was also timed on a
+  large machine with 16 processors, with the database alone and not in Alephgrid. 100 million rows took 980 ms
+  before and 230 ms now. 1 billion rows took 8.93 s and 26.7 GB before, and 2.20 s and 2.3 GB now.
+  Later pages are not faster than before.
+
 ### Known issues
 
 - A data table or pivot table that reads its own results through `INDIRECT` or `OFFSET`, with a random number such

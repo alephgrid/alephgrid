@@ -365,7 +365,7 @@ fn dashboard_results(db: &Db, conn: &duckdb::Connection, id: &str) -> Result<Das
         let out = match &a.spec {
             AnalysisSpec::Report { table, groups, measures, calculated, totals, filters, pivot } => {
                 db.snapshot(|| {
-                    let snap = Db { conn: db.conn, shared: db.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: db.agent };
+                    let snap = db.inside();
                     let sql = compile_report(&snap, table, groups, measures, calculated, *totals, filters, pivot.as_ref(), &dashboard.slicers)?;
                     Ok(AnalysisResult { result: snap.run_query(&sql, &[], crate::analysis::OUTPUT_ROWS)?, diagnostics: None })
                 })
