@@ -353,8 +353,8 @@ pub(crate) const FILE_ROW: &str = "file_row_number";
 
 /// [`reader_select_with`] with the column [`FILE_ROW`] as well, for a file whose rows can be
 /// numbered by it and read by every thread. `None` when a window must number them: the format has
-/// no such numbers, the path stands for several files (each counts from 0), or the threads could
-/// need more memory than there is. The SELECT fails when the file has a column of that name.
+/// no such numbers, the path stands for several files (each counts from 0), or the file is not one
+/// that [`every_thread_can_read`]. The SELECT fails when the file has a column of that name.
 pub(crate) fn numbered_select(conn: &duckdb::Connection, path: &Path, overrides: &[ColumnType], options: &ImportOptions) -> Option<String> {
     options.check(path).ok()?;
     let file = match Format::from_path(path) {
@@ -369,7 +369,7 @@ pub(crate) fn numbered_select(conn: &duckdb::Connection, path: &Path, overrides:
     }
     let file = lit(&file);
     // What cannot be told here is left to the window, and the import itself says what is wrong.
-    fits_every_thread(conn, &file).unwrap_or(false).then(|| cast_select(&format!("read_parquet({file}, {FILE_ROW} = true)"), overrides))
+    every_thread_can_read(conn, &file).unwrap_or(false).then(|| cast_select(&format!("read_parquet({file}, {FILE_ROW} = true)"), overrides))
 }
 
 /// The part of the memory limit that the row groups being read may take, as one in so many. The
@@ -379,20 +379,29 @@ const READ_SHARE: f64 = 4.0;
 /// Whether every thread can read a row group of the Parquet file `file` (a SQL literal) at the same
 /// time. A thread holds its row group as it is in the file, and the pages it has unpacked: at most
 /// the whole group, as some writers make one page of each column. The largest groups are counted,
-/// one for each thread. Asked before the import, which cannot go on after it ran out of memory.
-fn fits_every_thread(conn: &duckdb::Connection, file: &str) -> Result<bool> {
+/// one for each thread. What the threads write is not counted, because the file does not tell it.
+/// Asked before the import: a change that ran out of memory cannot go on, and only a new one can
+/// read the file another way (see [`crate::Workbook::import_file_as`]).
+///
+/// The reader numbers rows only where every column has at least as many values as its row group has
+/// rows, and refuses the file otherwise. Without the numbers it asks that of fewer columns, so a
+/// file that says anything else is left to the window.
+fn every_thread_can_read(conn: &duckdb::Connection, file: &str) -> Result<bool> {
     let (limit, threads): (f64, i64) =
         conn.query_row("SELECT parse_formatted_bytes(current_setting('memory_limit'))::DOUBLE, current_setting('threads')::BIGINT", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let held: f64 = conn.query_row(
+    let (held, whole): (f64, bool) = conn.query_row(
         &format!(
-            "SELECT coalesce(sum(bytes), 0)::DOUBLE FROM (
-               SELECT sum(total_compressed_size::DOUBLE + greatest(total_compressed_size, total_uncompressed_size)::DOUBLE) AS bytes
-               FROM parquet_metadata({file}) GROUP BY row_group_id ORDER BY bytes DESC LIMIT {threads})"
+            "WITH parts AS MATERIALIZED (
+               SELECT sum(total_compressed_size::DOUBLE + greatest(total_compressed_size, total_uncompressed_size)::DOUBLE) AS bytes,
+                 bool_and(num_values >= row_group_num_rows) AS whole
+               FROM parquet_metadata({file}) GROUP BY row_group_id)
+             SELECT (SELECT coalesce(sum(bytes), 0)::DOUBLE FROM (SELECT bytes FROM parts ORDER BY bytes DESC LIMIT {threads})),
+               (SELECT coalesce(bool_and(whole), true) FROM parts)"
         ),
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(held < limit / READ_SHARE)
+    Ok(whole && held < limit / READ_SHARE)
 }
 
 /// How a CSV file is read, as the arguments of DuckDB's reader (and of its sniffer).
@@ -853,6 +862,11 @@ impl ImportStop {
     pub(crate) fn check_commit(&self) -> Result<()> {
         if self.settle(Self::COMMITTING) { Ok(()) } else { Err(cancelled()) }
     }
+}
+
+/// Whether the engine ended an import because it had no memory left, or no temporary space.
+pub(crate) fn out_of_memory(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| cause.to_string().starts_with("Out of Memory Error"))
 }
 
 /// What a stopped import says.

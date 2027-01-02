@@ -731,16 +731,33 @@ impl Workbook {
         self.check_type_overrides(path, types, options)?;
         let select = import::file_select(&self.db(), path, types, options).map_err(|e| self.import_error(path, e))?;
         let name = self.unique_table_name(table_name.filter(|n| !n.trim().is_empty()).unwrap_or(&import::suggested_name(&self.name_of_file(path))))?;
-        // Asked before the change begins, because a failed statement inside it would end it. (The
-        // read of a linked Table is asked about inside one, but the server wrote that file.)
+        // Asked before the change begins, because a failed statement inside it would end it. Two
+        // places import inside a larger change: the first read of a linked Table (`link_source`)
+        // and an agent's proposal from a read of a data lake (`ChangeOp::ImportFile`). There the
+        // server wrote the file itself.
         let numbered = import::numbered_select(&self.conn, path, types, options);
-        self.mutating("import", None, |wb| {
-            faults::check("import")?;
-            wb.create_table_from_select(&name, &select, numbered.as_deref()).map_err(|e| wb.import_error(path, e))?;
-            wb.place_new_table(&name, &TableSource::file(wb.name_of_file(path)))?;
-            wb.table_info(&name)
-        })
-        .map_err(|e| self.with_misfits(e, path, types, options))
+        let alone = self.txn_depth == 0;
+        let import = |wb: &mut Self, numbered: Option<&str>| {
+            wb.mutating("import", None, |wb| {
+                faults::check("import")?;
+                wb.create_table_from_select(&name, &select, numbered).map_err(|e| wb.import_error(path, e))?;
+                wb.place_new_table(&name, &TableSource::file(wb.name_of_file(path)))?;
+                wb.table_info(&name)
+            })
+        };
+        let mut done = import(self, numbered.as_deref());
+        // Every thread writes out its own part of the table, and the file does not tell how large
+        // that is: text that repeats is in it once. The failed change is taken back by now, so a
+        // new one can read the file with one thread. Inside a larger change that is not possible,
+        // because the larger change has failed too: there it stays a refusal.
+        if alone && numbered.is_some() && done.as_ref().is_err_and(import::out_of_memory) {
+            let stopped = self.stop.as_ref().is_some_and(|s| s.stopped());
+            if !stopped && !self.table_exists(&name).unwrap_or(true) {
+                eprintln!("alephgrid-core: an import with every thread ran out of memory, so it is tried once more with one thread");
+                done = import(self, None);
+            }
+        }
+        done.map_err(|e| self.with_misfits(e, path, types, options))
     }
 
     /// The refusal of a file, with every value that does not fit the type of the refused column.
