@@ -217,7 +217,7 @@ const ROWS_WAIT: &str = "; its rows go by results that still wait to be worked o
 /// premise was not checked in time, so those must come first: the last premise may begin just
 /// before [`PREMISES_TIME`]. Their sum twice, for the small reads beside them.
 pub fn read_for(state: &Shared) -> crate::state::ReadFor {
-    crate::state::ReadFor::person(state).and((PREMISES_TIME + PREMISE_TIME) * 2)
+    crate::state::ReadFor::person(state).long().and((PREMISES_TIME + PREMISE_TIME) * 2)
 }
 
 /// Check every premise against the data `r` reads now (see the module docs).
@@ -293,6 +293,21 @@ pub fn evaluate(state: &Shared, workbook: &str, r: &alephgrid_core::Reader, prem
             check("moved", format!("the rows it read changed ({} then, {n} now)", p.rows), Some(n), None, changes)
         })
         .collect()
+}
+
+/// What [`evaluate`] would say, when the workbook could not be read because of `e`. `revision` is
+/// the last one known.
+pub fn unchecked(premises: &[Premise], revision: u64, e: &anyhow::Error) -> Vec<PremiseCheck> {
+    let why = match e.chain().find_map(|c| c.downcast_ref::<crate::sched::JobError>()) {
+        Some(busy) => busy.to_string(),
+        // What else went wrong is for the log: this text is shown to people.
+        None => {
+            tracing::warn!("reading the evidence of a change: {e:#}");
+            "the workbook could not be read".into()
+        }
+    };
+    let check = PremiseCheck { status: "unchecked".into(), revision, at_ms: crate::auth::now_ms(), rows: None, change: None, reason: format!("not checked again: {why}"), changes: vec![] };
+    vec![check; premises.len()]
 }
 
 /// The premises with `checks` attached.
