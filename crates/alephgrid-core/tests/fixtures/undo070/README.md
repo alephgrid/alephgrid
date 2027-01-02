@@ -1,8 +1,9 @@
 # Workbooks with steps to undo that releases 0.7.0 and 0.6.0 stored
 
 Each file lays the whole stored state of a workbook that a released program wrote over a new workbook with the
-same Table, byte for byte. Only `format` and `workbook_id` stay those of the new workbook. The names that start
-with `v060_` are from 0.6.0, the others from 0.7.0 (build 53cf581). `src/tests/undo070.rs` runs them.
+same Table, byte for byte. Only `format` and `workbook_id` stay those of the new workbook. The table of comments is
+made first where the file had one, as a new workbook has none. The names that start with `v060_` are from 0.6.0, the
+others from 0.7.0 (build 53cf581). `src/tests/undo070.rs` runs them.
 
 The Table `goods` has `id` 1, 2, 3 and `x` 10, 20, 30.
 

@@ -283,14 +283,18 @@ fn a_formula_that_went_along_with_a_new_sheet_goes_back() {
 fn a_step_of_an_earlier_version_with_a_later_one_in_force() {
     let both: Vec<Stored> = COME_BACK.iter().chain(REFUSED).filter(|case| case.second.is_some()).copied().collect();
     each(&both, |case| {
-        let right = all(&mut made(&[case.before, case.second.unwrap()]).wb);
+        // Nothing when the second step cannot be made alone: two sheets would have one name.
+        let right = {
+            let mut t = made(&[case.before]);
+            case.second.unwrap()(&mut t.wb).is_ok().then(|| all(&mut t.wb))
+        };
         let mut t = case.open();
         all(&mut t.wb);
         let (first, was) = (first_of_two(&t.wb), fingerprint(&t.wb));
         match flip(&mut t.wb, "local", Some(first), false) {
             Ok(done) => {
                 assert!(done.is_some(), "nothing was done");
-                let wrong = differ(&right, &all(&mut t.wb), &[""]);
+                let wrong = differ(&right.expect("this is refused"), &all(&mut t.wb), &[""]);
                 assert!(wrong.is_empty(), "{} wrong\n    {}", wrong.len(), wrong.join("\n    "));
             }
             Err(why) => {

@@ -2,6 +2,7 @@
 DELETE FROM _rf_changesets;
 DELETE FROM _rf_checks;
 DELETE FROM _rf_columns;
+CREATE TABLE IF NOT EXISTS _rf_comments(id VARCHAR PRIMARY KEY, sheet BIGINT NOT NULL, row_ix BIGINT NOT NULL, col_ix BIGINT NOT NULL, author VARCHAR NOT NULL, created_ms BIGINT NOT NULL, edited_ms BIGINT, body VARCHAR NOT NULL, resolved BOOLEAN DEFAULT(false) NOT NULL, parent VARCHAR);
 DELETE FROM _rf_comments;
 DELETE FROM _rf_descriptions;
 DELETE FROM _rf_fn_results;
