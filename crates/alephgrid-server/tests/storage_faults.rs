@@ -148,8 +148,11 @@ async fn a_small_temp_budget_is_explained() {
 async fn an_ordered_export_needs_no_room_for_a_sort() {
     let dir = tempfile::tempdir().unwrap();
     let server = TestServer::start_with(dir.path(), |c| {
-        c.memory_budget = Some(128 << 20);
-        c.min_workbook_memory = 64 << 20;
+        // Enough for the rows being written by two threads, and not for a sort of them. All of it
+        // for the one workbook.
+        c.memory_budget = Some(384 << 20);
+        c.min_workbook_memory = 384 << 20;
+        c.threads = Some(2);
         c.temp_budget = Some(8 << 20); // half of it for the engine
     })
     .await;

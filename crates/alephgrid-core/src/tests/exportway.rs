@@ -44,8 +44,8 @@ fn expect(t: &mut TempWb, sorted: bool, what: &str) {
     let view = t.wb.open_view(spec("t")).unwrap().view_id;
     for ran in [view_statement(t, view, what), table_statement(t, "t")] {
         assert_eq!(sorts(&ran), sorted, "{what}: {ran}");
-        // What the engine does with it, not only what it says.
-        let plan = format!("{:?}", t.wb.raw_query(&format!("EXPLAIN {ran}")).unwrap());
+        // What the engine does with it, not only what it says. In JSON: the drawn plan has other names.
+        let plan = format!("{:?}", t.wb.raw_query(&format!("EXPLAIN (FORMAT json) {ran}")).unwrap());
         assert_eq!(plan.contains("ORDER_BY"), sorted, "{what}: {plan}");
     }
     t.wb.close_view(view);
@@ -69,6 +69,7 @@ fn an_export_of_a_table_in_its_order_runs_without_a_sort() {
     t.reopen();
     t.wb.shared().set_export_min_rows(0);
     expect(&mut t, false, "after the workbook was opened again");
+    // Waits for this: a Table made from `SELECT *` gets order keys of its own, not its source's.
     t.wb.create_table_from_query("by_text", "SELECT * FROM t ORDER BY s, n").unwrap();
     assert!(!sorts(&table_statement(&t, "by_text")), "a Table made in another order has keys of its own");
 }
