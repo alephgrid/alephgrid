@@ -6,10 +6,6 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
-### Security
-
-- Formulas that a locked sheet hides stay hidden from agents when the sheet itself is hidden as well.
-
 ### Changed
 
 - **The import of a Parquet or Arrow file can use every thread.** The rows take their ids from the file's own row
