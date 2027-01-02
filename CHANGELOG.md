@@ -234,6 +234,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   formula shows an error. It can show a number again without Undo, from the cells that stand at the old address now,
   with no mark: for example when the Table changes, when the sheet gets another name, or when the formula or its sheet
   is deleted and comes back with Undo. Enter the formula again. (#454)
+- In 0.7.0 or 0.6.0 you deleted a sheet with a formula over a Table that reads a cell of another sheet, and then deleted
+  rows of that other sheet or put some in. When another formula over a Table reads a cell of that sheet too, Undo here
+  does not bring the deleted sheet back: "cells that formulas over Tables read were moved since (“delete rows”); nothing
+  was changed". There is no way around that after the upgrade. Undo it in the earlier version before you upgrade, and
+  check the formulas there. (#507)
 
 ## 0.7.1-rc.1 - 2027-01-02
 
