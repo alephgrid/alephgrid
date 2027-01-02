@@ -190,19 +190,36 @@ async fn sigterm_during_a_stream_of_edits_keeps_every_acknowledged_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_during_an_import_leaves_a_whole_table_or_none() {
-    let dir = tempfile::tempdir().unwrap();
-    // A short grace period, so the import is interrupted rather than waited for.
-    let p = spawn(dir.path(), &["--shutdown-grace", "1"]).await;
-    let wb = create(&p, "import").await;
     let mut csv = String::with_capacity(80_000_000);
     csv.push_str("a,b,c\n");
     for i in 0..4_000_000u64 {
         csv.push_str(&format!("{i},{},{}\n", i % 97, i * 3));
     }
+    sigterm_during_import("big.csv", csv.into_bytes()).await;
+}
+
+/// A Parquet file is read and written by several threads at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_during_a_parquet_import_leaves_a_whole_table_or_none() {
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().join("big.parquet");
+    let mut wb = alephgrid_core::Workbook::open_in_memory().unwrap();
+    wb.create_table_from_query("big", "SELECT i AS a, i % 97 AS b, 'text ' || (i * 3) AS c FROM range(4000000) r(i)").unwrap();
+    wb.export_table("big", &path, alephgrid_core::ExportFormat::Parquet).unwrap();
+    drop(wb);
+    sigterm_during_import("big.parquet", std::fs::read(&path).unwrap()).await;
+}
+
+/// Ends the server while it imports `file`, which has 4,000,000 rows.
+async fn sigterm_during_import(filename: &str, file: Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    // A short grace period, so the import is interrupted rather than waited for.
+    let p = spawn(dir.path(), &["--shutdown-grace", "1"]).await;
+    let wb = create(&p, "import").await;
     let http = p.http.clone();
     let staged: Value = http
-        .post(format!("http://{}/api/workbooks/{wb}/uploads?filename=big.csv", p.addr))
-        .body(csv)
+        .post(format!("http://{}/api/workbooks/{wb}/uploads?filename={filename}", p.addr))
+        .body(file)
         .send()
         .await
         .unwrap()
