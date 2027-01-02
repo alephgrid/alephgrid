@@ -484,6 +484,19 @@ impl StepDiffs {
         self.lists.iter().all(Vec::is_empty)
     }
 
+    /// The diffs of no step: a cell of a sheet that no workbook has. A version that undoes or redoes them refuses. The
+    /// host puts them behind the diffs of a step that earlier versions would undo in a wrong way. What reads a step
+    /// passes over them.
+    pub fn not_for_earlier_versions() -> StepDiffs {
+        let nowhere = Diff::SetCellValue { sheet: u32::MAX, row: 1, column: 1, new_value: String::new(), old_value: Box::new(None) };
+        StepDiffs { lists: vec![vec![nowhere]], ..StepDiffs::default() }
+    }
+
+    /// Whether these are the ones of [`StepDiffs::not_for_earlier_versions`].
+    pub fn is_not_for_earlier_versions(&self) -> bool {
+        self.before.is_empty() && matches!(self.lists.as_slice(), [list] if matches!(list.as_slice(), [Diff::SetCellValue { sheet: u32::MAX, .. }]))
+    }
+
     /// The step as bytes, for storing.
     pub fn to_bytes(&self) -> Vec<u8> {
         bitcode::encode(self)

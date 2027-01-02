@@ -586,7 +586,11 @@ Regression: `test/test_actions.rs`, `test/user_model/test_defined_names.rs`; ale
   come, all names follow, also those that the step does not know. With `follow` false, names and addresses in
   `guarded_columns` go by the old rules, to undo what an earlier version did.
 
-Not changed: the shape of the stored steps. An earlier version undoes them one by one, which gives the same.
+- `user_model/steps.rs` (`not_for_earlier_versions`): diffs that no version can undo or redo, and that say nothing. The
+  host stores them behind a step that an earlier version would undo in a wrong way.
+
+Not changed: the shape of the stored steps. An earlier version undoes them one by one. For plain formulas and for names
+that gives the same. Formulas over Tables are not in the step, so there the host uses the diffs above.
 
 Regression: `test/user_model/test_taken_references.rs`; alephgrid-core `tests::refsfollow`.
 

@@ -442,7 +442,9 @@ impl Workbook {
         self.sheets().set_table_areas(places.areas(), places.area_names());
         let found = !self.sheets().stray_formulas().is_empty();
         // The first change finds the places new, as it does without this.
-        self.sheets().set_table_areas(Vec::new(), Vec::new());
+        let mut sheets = self.sheets();
+        sheets.set_table_areas(Vec::new(), Vec::new());
+        sheets.areas_known = false;
         Ok(found)
     }
 

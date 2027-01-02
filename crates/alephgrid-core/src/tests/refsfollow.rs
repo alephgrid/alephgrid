@@ -932,6 +932,32 @@ fn the_first_row_put_in_after_a_file_of_0_6_0_was_opened() {
     assert_eq!((&now["Front!B1"], now["the name records"].0.as_str()), (&right, "=goods!$A$2:$A$3"));
 }
 
+/// An earlier version does not know the text that a step keeps of a formula over a Table. It would put the row back and
+/// leave the range one cell short. So it finds something in the step that it cannot undo; this version leaves that out.
+#[test]
+fn an_earlier_version_cannot_undo_what_it_would_get_wrong() {
+    let refuses = |t: &TempWb| {
+        let cells = t.wb.conn.query_row("SELECT cells FROM _rf_steps ORDER BY step DESC LIMIT 1", [], |r| r.get::<_, Vec<u8>>(0)).unwrap();
+        cells.ends_with(&crate::steps::not_for_earlier_versions())
+    };
+    for (formula, guarded) in [("=SUM(goods[n],Down!B2:B3)", true), ("=SUM(goods[n],Down!B2:B2)", false), ("=SUM(goods[n],Down!B1:B5)", false), ("=SUM(Down!B2:B3)", false)] {
+        let mut t = numbers();
+        t.wb.create_table_from_query("goods", "SELECT 1::INTEGER AS n").unwrap();
+        put(&mut t.wb, FRONT, &[("A1", formula)]).unwrap();
+        let before = all(&mut t.wb);
+        t.wb.acting_as("ana", |wb| lines(wb, DOWN, true, 2, -1)).unwrap();
+        assert_eq!(refuses(&t), guarded, "{formula}");
+        for _ in 0..2 {
+            t.reopen();
+            flip(&mut t.wb, "ana", None, false).unwrap().unwrap();
+            none(&differ(&before, &all(&mut t.wb), exactly));
+            assert!(!refuses(&t), "{formula}, undone");
+            flip(&mut t.wb, "ana", None, true).unwrap().unwrap();
+            assert_eq!(refuses(&t), guarded, "{formula}, redone");
+        }
+    }
+}
+
 /// When somebody gives the sheet another name since, or deletes the one with the formula, the message says that. Nobody
 /// changed a cell.
 #[test]

@@ -6,6 +6,13 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Read before upgrading
+
+- **Do not go on using a workbook in 0.7.0 after this version has opened it.** 0.7.0 refuses to undo a deletion of
+  rows or columns made here when a formula over a Table has a shorter range because of it. Undo it in this version.
+  A list of allowed values whose cells were deleted here keeps 0.7.0 from saving any rule of that sheet, and an
+  Excel file that 0.7.0 makes of it offers two other cells.
+
 ### Changed
 
 - **The import of a Parquet or Arrow file can use every thread.** The rows take their ids from the file's own row
@@ -179,6 +186,29 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - *Undo* and *Redo* that you press while a typed value, *Delete*, a paste or a fill is still being saved are for
     that change. When it is refused, they do nothing and say so. They do not take back something older.
   - After *Overwrite* the keyboard is in the cells again. Before, what you typed next went nowhere.
+- **Names follow their cells** (#453). When you insert or delete rows or columns, a named cell or range now
+  moves with its cells, as formulas do. It stayed where it was, so a formula with the name read other cells,
+  with no mark.
+- **A range gets shorter when you delete the row or column at its edge** (#454). `=SUM(B2:B4)` becomes
+  `=SUM(B2:B3)`. It became `=SUM(#REF!:B3)`. This is so in formulas, in names, in rules by formula and in
+  formulas over Tables. A range becomes `#REF!` only when all its cells are gone.
+- **Undo of a deleted row or column brings back the formulas that read it** (#455). They kept `#REF!`, or a range
+  that was too short. Names, and formulas that fill several cells, come back too. This is so after Redo and
+  another Undo, and when the workbook was closed in between. Redo of inserted rows does the same for formulas
+  that were written in them since.
+  - Undo is refused when somebody changed one of these formulas or names since, and the message names it. It is
+    also refused when a sheet that they read got another name, or when rows, columns or cells were moved on such
+    a sheet or on the one with the formula. Then the message names that change: undo it first. What was typed is
+    never replaced.
+  - What an earlier version deleted comes back with the `#REF!` that the formulas have by then. Such an Undo is
+    refused when somebody wrote a name since, or a formula if the sheet holds a Table.
+- **A formula that reads records of a Table by address keeps reading them** when you insert or delete ordinary
+  rows beside the Table. `=SUM(goods!A2:A3)` became `=SUM(goods!A3:A4)`, though the records had not moved.
+  The same holds for a name, and for a list of allowed values that is read from a Table.
+- **A list of allowed values offers nothing when its cells are deleted.** It offered what stood in their place
+  afterwards.
+- **Comments go along when a Table gets a column.** The cells beside the Table moved to the right, and their
+  comments stayed behind.
 
 ### Faster
 
@@ -203,6 +233,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Known issues
 
+- A chart, a key figure and a link to a place keep their old addresses when rows or columns come or go, and when a
+  sheet gets another name. Names and formulas follow now, these do not yet. (#463, #464, #465)
 - A data table or pivot table that reads its own results through `INDIRECT` or `OFFSET`, with a random number such
   as `RAND` on the way, is not marked, and its numbers change with every edit. (#476)
 - A data table or pivot table with `INDIRECT` or `OFFSET` on the way can keep older numbers, marked as out of date,
@@ -376,26 +408,6 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - While a cell waits for its new result, cells and rows of Tables that read it through a hidden sheet are
     marked too, and an agent is told so. (#395)
   - A column that a formula on a hidden sheet reads can no longer be deleted, as with a visible sheet.
-- **Names follow their cells** (#453). When you insert or delete rows or columns, a named cell or range now
-  moves with its cells, as formulas do. It stayed where it was, so a formula with the name read other cells,
-  with no mark.
-- **A range gets shorter when you delete the row or column at its edge** (#454). `=SUM(B2:B4)` becomes
-  `=SUM(B2:B3)`. It became `=SUM(#REF!:B3)`. This is so in formulas, in names, in rules by formula and in
-  formulas over Tables. A range becomes `#REF!` only when all its cells are gone.
-- **Undo of a deleted row or column brings back the formulas that read it** (#455). They kept `#REF!`, or a range
-  that was too short. Names, and formulas that fill several cells, come back too. This is so after Redo and
-  another Undo, and when the workbook was closed in between. Redo of inserted rows does the same for formulas
-  that were written in them since.
-  - Undo is refused when somebody changed one of these formulas or names since, or moved cells that they read.
-    The message says which. What was typed is never replaced. Other changes do not stand in the way.
-  - What an earlier version deleted comes back with the `#REF!` that the formulas have by then.
-- **A formula that reads records of a Table by address keeps reading them** when you insert or delete ordinary
-  rows beside the Table. `=SUM(goods!A2:A3)` became `=SUM(goods!A3:A4)`, though the records had not moved.
-  The same holds for a name, and for a list of allowed values that is read from a Table.
-- **A list of allowed values offers nothing when its cells are deleted.** It offered what stood in their place
-  afterwards.
-- **Comments go along when a Table gets a column.** The cells beside the Table moved to the right, and their
-  comments stayed behind.
 
 ### Known issues
 

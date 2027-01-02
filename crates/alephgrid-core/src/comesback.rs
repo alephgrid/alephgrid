@@ -707,6 +707,9 @@ impl Workbook {
                 TextOf::Slot(slot) => {
                     if changes {
                         storage::set_table_cell_formula(&self.conn, *slot, to)?;
+                    }
+                    // A range can say the same with the cells and without them, and not show the same.
+                    if changes || !ranges_of(to).is_empty() {
                         storage::clear_table_cell_value(&self.conn, *slot)?;
                     }
                     if let Some(standing) = &mut self.standing {
@@ -774,9 +777,50 @@ impl Workbook {
         if blocked.is_some() {
             foot.forget();
         }
+        self.guard_cells(step, &foot, done)?;
         let now = serde_json::to_string(&foot)?;
         if now != sheets {
             self.conn.execute("UPDATE _rf_steps SET sheets = ?, blocked = coalesce(blocked, ?) WHERE step = ?", params![now, blocked, step as i64])?;
+        }
+        Ok(())
+    }
+
+    /// Whether an earlier version would get a formula over a Table wrong when it undoes this step (`done`) or redoes it.
+    /// It does not know the kept texts and goes by where the cells are. A lost reference stays `#REF!` there. But a
+    /// range that got shorter stays too short when its edge comes back, with no mark.
+    pub(crate) fn not_for_earlier_versions(foot: &Footprint, diffs: &[StepDiffs], done: bool) -> bool {
+        let comes = if done { LineChange::Deleted } else { LineChange::Inserted };
+        let lines: Vec<StepLines> = diffs.iter().flat_map(StepDiffs::lines).collect();
+        // With one change to the lines, the edges that come back are among them. With several, any may be.
+        let edge = |range: &RangeRef| match lines.as_slice() {
+            [l] => {
+                let lines = i64::from(l.at)..i64::from(l.at) + i64::from(l.count);
+                let (ends, whole) = if l.rows { ((range.row, range.end_row), RangeForm::Columns) } else { ((range.column, range.end_column), RangeForm::Rows) };
+                range.form != whole && (lines.contains(&i64::from(ends.0)) || lines.contains(&i64::from(ends.1)))
+            }
+            _ => true,
+        };
+        let short = |t: &StepText| {
+            let (now, next) = t.sides(done);
+            !lost_reference(now) && ranges_of(next).iter().any(edge)
+        };
+        lines.iter().any(|l| l.change == comes) && foot.texts.iter().any(short)
+    }
+
+    /// Store the cells of a step that was undone or redone with what keeps earlier versions from turning it, if that is
+    /// needed, and without it if not.
+    fn guard_cells(&self, step: u64, foot: &Footprint, done: bool) -> Result<()> {
+        let cells: Option<Vec<u8>> = self.conn.query_row("SELECT cells FROM _rf_steps WHERE step = ?", [step as i64], |r| r.get(0))?;
+        let Some(cells) = cells else { return Ok(()) };
+        let guard = crate::steps::not_for_earlier_versions();
+        let has = cells.ends_with(&guard);
+        if foot.texts.is_empty() && !has {
+            return Ok(());
+        }
+        let needs = Self::not_for_earlier_versions(foot, &crate::steps::unpack(&cells)?, done);
+        if needs != has {
+            let cells = if needs { [cells, guard].concat() } else { cells[..cells.len() - guard.len()].to_vec() };
+            self.conn.execute("UPDATE _rf_steps SET cells = ? WHERE step = ?", params![cells, step as i64])?;
         }
         Ok(())
     }

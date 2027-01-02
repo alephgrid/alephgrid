@@ -183,3 +183,17 @@ fn a_formula_that_fills_cells_fills_as_many_again() {
         replay(&mut model, done, true);
     }
 }
+
+#[test]
+fn a_step_that_earlier_versions_refuse() {
+    let mut model = book();
+    let before = told(&model);
+    let refused = StepDiffs::not_for_earlier_versions();
+    assert!(refused.is_not_for_earlier_versions());
+    // It says nothing, and nothing undoes it.
+    assert!(refused.cells().is_empty() && refused.lines().is_empty() && refused.kept().is_empty());
+    assert_eq!(refused.footprint(), Default::default());
+    assert!(model.replay_step(&refused, true, &[]).is_err());
+    assert!(model.replay_step(&refused, false, &[]).is_err());
+    assert_eq!(told(&model), before);
+}

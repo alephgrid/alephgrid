@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, bail, Result};
 use duckdb::{params, Connection, OptionalExt};
-use ironcalc::base::{cells_kept, names_kept, Along, NameGiven, StepCell, StepDiffs};
+use ironcalc::base::{cells_kept, names_kept, Along, NameGiven, StepCell, StepDiffs, StepSheet};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -379,6 +379,8 @@ impl Footprint {
             Some("a sheet it changed was added or removed since")
         } else if meet(&other.moved, &self.touched) {
             Some("rows, columns or cells of the sheet were moved since")
+        } else if self.follows.as_ref().is_some_and(|f| meet(&other.tabs, &f.sheets)) {
+            Some("a sheet with formulas that it changed was added or removed since")
         } else if self.follows.as_ref().is_some_and(|f| meet(&other.moved, &f.sheets)) {
             Some("rows, columns or cells were moved since on a sheet with formulas that it changed")
         } else if (self.formulas || self.names) && !other.moved.is_empty() {
@@ -612,12 +614,21 @@ fn pack(chunks: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// What is stored behind the cells of a step that an earlier version would undo in a wrong way: it cannot undo this.
+/// [`unpack`] leaves it out.
+pub(crate) fn not_for_earlier_versions() -> Vec<u8> {
+    pack(&[StepDiffs::not_for_earlier_versions().to_bytes()])
+}
+
 pub(crate) fn unpack(mut bytes: &[u8]) -> Result<Vec<StepDiffs>> {
     let mut out = Vec::new();
     while !bytes.is_empty() {
         let (len, rest) = bytes.split_first_chunk::<8>().ok_or_else(|| anyhow!("a stored step is damaged"))?;
         let (chunk, rest) = rest.split_at_checked(u64::from_le_bytes(*len) as usize).ok_or_else(|| anyhow!("a stored step is damaged"))?;
-        out.push(StepDiffs::from_bytes(chunk).map_err(|e| anyhow!(e))?);
+        let diffs = StepDiffs::from_bytes(chunk).map_err(|e| anyhow!(e))?;
+        if !diffs.is_not_for_earlier_versions() {
+            out.push(diffs);
+        }
         bytes = rest;
     }
     Ok(out)
@@ -1238,13 +1249,16 @@ impl Workbook {
                 foot.turned(None, self.txn_revision, draft.given);
             }
             if blocked.is_none() {
-                let bytes = pack(&draft.sheets.iter().map(StepDiffs::to_bytes).collect::<Vec<_>>());
+                let mut bytes = pack(&draft.sheets.iter().map(StepDiffs::to_bytes).collect::<Vec<_>>());
                 let mixed = crate::comesback::mixes(&draft.sheets, &draft.parts);
                 foot.texts = self.texts_to_keep(draft.texts, &draft.parts, !foot.moved.is_empty(), mixed)?;
                 foot.waits = self.marks_of(&draft.went)?;
                 if bytes.len() + foot.size() > limits::UNDO_STEP_BYTES {
                     blocked = Some(TOO_MUCH.to_string());
                 } else {
+                    if Self::not_for_earlier_versions(foot, &draft.sheets, true) {
+                        bytes.extend(not_for_earlier_versions());
+                    }
                     let at = marked(&draft.sheets, foot);
                     marks = Some(mark_bytes(&self.sheets().cell_marks(&at)));
                     cells = Some(bytes);
@@ -1381,6 +1395,7 @@ impl Workbook {
             self.step.found = self.expect_same_cells(&flip)?;
             if let Some(foot) = &foot {
                 self.expect_formulas_left(&flip, foot)?;
+                self.expect_nothing_corrected(&flip, foot)?;
             }
         }
         let mut followed = Vec::new();
@@ -1515,8 +1530,9 @@ impl Workbook {
     fn expect_formulas_left(&self, flip: &Flip, foot: &Footprint) -> Result<()> {
         let Some(follows) = &foot.follows else { return Ok(()) };
         let now = self.formulas_left(flip.diffs, flip.undo());
-        if now.len() != follows.left.len() {
-            bail!(Conflict::values(format!("{}: an earlier version changed the step; nothing was changed", flip.what)));
+        // An earlier version writes something else into these cells, and no marks of that.
+        if !now.is_empty() && (!flip.ours() || now.len() != follows.left.len()) {
+            bail!(Conflict::values(format!("{}: an earlier version did it last, and left other formulas. Go back to that version to take it back there, or change these formulas by hand; nothing was changed", flip.what)));
         }
         let tabs = self.sheets().tabs();
         let place = |cell: &StepCell| {
@@ -1532,8 +1548,40 @@ impl Workbook {
         if changed.is_empty() {
             return Ok(());
         }
+        // A formula and a name say the new name of a sheet too.
+        for other in flip.others().filter(|o| o.turned_since(flip.info.last) && !o.foot.settings.is_empty()) {
+            let renamed = self.diffs_of(other.step)?.unwrap_or_default().iter().flat_map(StepDiffs::sheet_changes).any(|c| matches!(c, StepSheet::Renamed { .. }));
+            if renamed {
+                bail!(Conflict::moved(format!("{}: a sheet that its formulas read got another name since (“{}”). Undo that first; nothing was changed", flip.what, other.label)));
+            }
+        }
         let more = if changed.len() > 5 { format!(" and {} more", changed.len() - 5) } else { String::new() };
         bail!(Conflict::values(format!("{}: {}{more} changed since; nothing was changed", flip.what, changed[..changed.len().min(5)].join(", "))))
+    }
+
+    /// An earlier version let names stand still when rows or columns came or went, and moved addresses in Tables with
+    /// the rows beside them. To undo that, all of them have to be as it left them. Refuse when somebody wrote one since:
+    /// that one is right, and nothing tells it from the others.
+    fn expect_nothing_corrected(&self, flip: &Flip, foot: &Footprint) -> Result<()> {
+        if !flip.undo() || flip.ours() || !foot.lines {
+            return Ok(());
+        }
+        let ids = self.sheets().sheet_ids();
+        let mut tables = false;
+        for line in flip.diffs.iter().flat_map(StepDiffs::lines).filter(|l| l.rows) {
+            if let Some(index) = ids.iter().position(|id| *id == line.sheet) {
+                tables |= !self.table_spans(index as u32)?.is_empty();
+            }
+        }
+        for other in flip.others().filter(|o| o.turned_since(flip.info.last)) {
+            let what = match () {
+                _ if other.foot.writes_names() => "a name was",
+                _ if tables && other.foot.writes() => "formulas were",
+                _ => continue,
+            };
+            bail!(Conflict::values(format!("{}: {what} written since (“{}”). An earlier version did this step, and there they did not follow the rows and columns. Undo that first; nothing was changed", flip.what, other.label)));
+        }
+        Ok(())
     }
 
     /// What a step did in the sheet engine; `None` when it was not kept.
