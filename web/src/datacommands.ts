@@ -14,7 +14,7 @@ const rowsText = (n: number) => `${formatCount(n)} ${n === 1 ? "row" : "rows"}`;
 let lists = 0;
 
 export async function subtotalsDialog(host: SheetHost): Promise<void> {
-  const sheet = host.sheet()!.index, block = await host.block();
+  const { id, index: sheet } = host.sheet()!, block = await host.block();
   const range = textInput(block ? areaText(block) : "", "A1:D200"), header = checkBox("First row has column names", true);
   const by = selectBox({ "aria-label": "At each change in" }), combine = combineBox();
   const columns = el("div", { class: "clean-columns", role: "group", "aria-labelledby": `totals-${++lists}` });
@@ -43,11 +43,11 @@ export async function subtotalsDialog(host: SheetHost): Promise<void> {
     cellsField(host, "Range", range), header.node, el("div", { class: "field-row" }, field("At each change in", by), field("Function", combine)),
     el("div", { class: "field" }, el("span", { id: `totals-${lists}` }, "Total these columns"), columns), sort.node, replace.node,
   ], async (sent) => {
-    const area = areaHere(host, range);
-    const made = await moved(sent, () => host.rpc.call("sheet_subtotals", { sheet, plan: { area, header: header.input.checked, by: Number(by.value), columns: boxes.flatMap((b, i) => (b.input.checked ? [i] : [])), combine: combine.value as Combine, sort: sort.input.checked, replace: replace.input.checked } }));
+    const area = areaHere(host, range), layout = host.layout(id, area);
+    const made = await moved(sent, () => host.rpc.call("sheet_subtotals", { sheet, layout, plan: { area, header: header.input.checked, by: Number(by.value), columns: boxes.flatMap((b, i) => (b.input.checked ? [i] : [])), combine: combine.value as Combine, sort: sort.input.checked, replace: replace.input.checked } }));
     return `${rowsText(made.rows)} of totals added`;
   }, { label: "Remove subtotals", run: async (sent) => {
-    const area = areaHere(host, range), made = await moved(sent, () => host.rpc.call("sheet_subtotals_remove", { sheet, area }));
+    const area = areaHere(host, range), layout = host.layout(id, area), made = await moved(sent, () => host.rpc.call("sheet_subtotals_remove", { sheet, area, layout }));
     return `${rowsText(made.rows)} of totals removed`;
   } });
   by.focus();
@@ -80,7 +80,7 @@ export function consolidateDialog(host: SheetHost): void {
 }
 
 export async function advancedFilterDialog(host: SheetHost): Promise<void> {
-  const sheet = host.sheet()!.index, block = await host.block();
+  const { id, index: sheet } = host.sheet()!, block = await host.block();
   const range = textInput(block ? areaText(block) : "", "A1:D200"), criteria = textInput("", "G1:H3");
   const how = selectBox({ "aria-label": "Result" }, el("option", { value: "here" }, "Hide the other rows"), el("option", { value: "copy" }, "Copy to another place"));
   const to = textInput("", "J1"), toField = cellsField(host, "Place result in", to, "Top left cell. Column names written there choose the columns.", "cell");
@@ -95,11 +95,12 @@ export async function advancedFilterDialog(host: SheetHost): Promise<void> {
     if (!at && !unique.input.checked) throw new FieldError(criteria, "Name the conditions, or choose Unique rows only.");
     const goal = how.value === "copy" ? readArea(host, to.value) : null;
     if (how.value === "copy" && !goal) throw new FieldError(to, "Write one cell, as in J1.");
-    const done = await host.rpc.call("sheet_advanced_filter", { sheet, filter: { area, ...(at ? { criteria: at } : {}), unique: unique.input.checked, ...(goal ? { to: { sheet: goal.sheet, row: goal.area.row, column: goal.area.column } } : {}), replace: replace.input.checked } });
+    const done = await host.rpc.call("sheet_advanced_filter", { sheet, layout: host.layout(id, area), filter: { area, ...(at ? { criteria: at } : {}), unique: unique.input.checked, ...(goal ? { to: { sheet: goal.sheet, row: goal.area.row, column: goal.area.column } } : {}), replace: replace.input.checked } });
     await host.changed();
     return `${formatCount(done.passed)} of ${rowsText(done.of)} ${goal ? "copied" : "shown"}`;
   }, { label: "Clear filter", run: async () => {
-    await host.rpc.call("sheet_advanced_filter", { sheet, filter: { area: areaHere(host, range) } });
+    const area = areaHere(host, range);
+    await host.rpc.call("sheet_advanced_filter", { sheet, layout: host.layout(id, area), filter: { area } });
     await host.changed();
     return "Every row is shown";
   } });

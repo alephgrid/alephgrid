@@ -251,6 +251,8 @@ test("a result of a data table refuses typing with a card that says how to clear
     await ws.call("sheet_data_table_set", { sheet: 0, table: { area: { row: 2, column: 0, rows: 3, columns: 3 }, row_input: { row: 0, column: 0 }, column_input: { row: 0, column: 1 } } });
   });
   await goToCell(page, "B4");
+  // The person sees the result: the page does not ask before it sends what they type.
+  await expect(page.locator(".grid-host [role=gridcell][aria-selected=true]")).toHaveAttribute("aria-label", /^B4: (?!loading)/);
   await page.keyboard.type("7");
   await page.keyboard.press("Enter");
   const card = page.locator(".lock-popover");

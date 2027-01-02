@@ -19,13 +19,15 @@ const editor = (page: Page) => page.locator(".grid-editor");
 const problem = (page: Page) => page.locator(".formula-problem");
 const errors = (page: Page) => page.locator(".toast-error");
 const note = (page: Page) => page.locator(".entry-refused");
+/** The selected cell. Its label says what the page has read there, also while something is typed over it. */
+const selected = (page: Page) => page.locator("[role=gridcell][aria-selected=true]");
 const UNFINISHED = /^Formula not saved: it ends at an open bracket\./;
 
 /** A page on a workbook with the sheets `names`. Once `line.ms` is set, answers of the server come that
  *  much later; `line.out`: what the page sends gets there that much later. `line.before` is done before
  *  the server gets a message with that `op`. The answers to `line.hold` wait until `line.release()`.
  *  `line.done`: how many messages with an `op` were answered. */
-type Line = { ms: number; out: number; before?: (op: string, m: Record<string, unknown>) => Promise<void>; hold?: string; release: () => void; done: Record<string, number> };
+type Line = { ms: number; out: number; before?: (op: string, m: Record<string, unknown>) => Promise<void>; hold?: string | string[]; release: () => void; done: Record<string, number> };
 async function start(page: Page, ...names: string[]) {
   const wb = await server.createWorkbook("Entries"), ws = await server.connect(wb), line: Line = { ms: 0, out: 0, release: () => {}, done: {} };
   connected.push(ws);
@@ -44,7 +46,7 @@ async function start(page: Page, ...names: string[]) {
     });
     srv.onMessage((m) => {
       const wait = line.ms ? new Promise((r) => setTimeout(r, line.ms)) : null, op = ops.get(JSON.parse(String(m)).id);
-      if (op && op === line.hold) { held.push(m); return; }
+      if (op && [line.hold].flat().includes(op)) { held.push(m); return; }
       last = last.then(async () => { await wait; client.send(m); if (op) line.done[op] = (line.done[op] ?? 0) + 1; });
     });
   });
@@ -60,6 +62,8 @@ async function column(ws: WsClient, name: string, c = 0): Promise<(string | null
   const { rows } = await ws.call("sheet_fetch", { sheet: index, row_start: 0, row_count: 6, column_count: 6 });
   return Array.from({ length: 6 }, (_, r) => rows[r]?.[c]?.[0] ?? null);
 }
+/** `n` changes with that `op` were answered, or the page refused one itself. */
+const answered = (page: Page, line: Line, op: string, n = 1) => expect.poll(async () => (line.done[op] ?? 0) + await errors(page).count()).toBeGreaterThanOrEqual(n);
 /** Keep the first message with one of `ops` from the server until `go()`; `then` is done just before it. */
 function gate(line: Line, ops: string[], then = async () => {}): () => void {
   let go = () => {}, shut = true;
@@ -505,6 +509,118 @@ test("a word typed over a cell that nobody else changed is saved, though the she
   await expect(note(page)).toBeHidden();
 });
 
+test("a value typed over a cell before its sheet is read again goes over no change of somebody else, and asks nothing when there is none", async ({ page }) => {
+  const { ws, line } = await start(page, "Plan", "Other");
+  await put(ws, 0, 1, 1, "40");
+  await goToCell(page, "B2");
+  await expect(bar(page)).toHaveValue("40");
+  for (const [theirs, mine] of [["66", "55"], [null, "77"]] as [string | null, string][]) {
+    await tab(page, "Other").click();
+    await expect(open(page)).toHaveText("Other");
+    if (theirs) await put(ws, 0, 1, 1, theirs);
+    line.hold = "sheet_fetch";
+    await tab(page, "Plan").click();
+    await expect(selected(page)).toHaveAttribute("aria-label", "B2: loading");
+    await page.keyboard.type(mine);
+    await page.keyboard.press("Enter");
+    await answered(page, line, "sheet_set");
+    if (theirs) {
+      expect((await column(ws, "Plan", 1))[1]).toBe(theirs);
+      await expect(errors(page)).toContainText("omeone else changed B2");
+      await errors(page).getByRole("button", { name: "Overwrite" }).click();
+    }
+    await expect.poll(async () => (await column(ws, "Plan", 1))[1]).toBe(mine);
+    await expect(errors(page)).toHaveCount(0);
+    line.release();
+    await goToCell(page, "B2");
+    await expect(bar(page)).toHaveValue(mine);
+  }
+});
+
+// The person went to a cell far down, which the page reads only then. Nobody saw what it has.
+for (const on of ["an ordinary sheet", "a table"]) for (const [what, act] of [
+  ["5 and Enter before it is read", async (page) => { await page.keyboard.type("5"); await page.keyboard.press("Enter"); }],
+  ["5 before it is read, and Enter after it,", async (page, line) => {
+    await page.keyboard.type("5");
+    line.release();
+    await expect(selected(page)).toHaveAttribute("aria-label", /: theirs 901$/);
+    await page.keyboard.press("Enter");
+  }],
+  ["Delete before it is read", (page) => page.keyboard.press("Delete")],
+] as [string, (page: Page, line: Line) => Promise<void>][]) test(`${what} in row 901 of ${on} asks before it replaces what is there`, async ({ page }) => {
+  const { ws, line } = await start(page, "Plan"), table = on === "a table";
+  let now = async () => (await ws.call("sheet_fetch", { sheet: 0, row_start: 900, row_count: 1, column_start: 1, column_count: 1 })).rows[0]?.[0]?.[0] ?? null;
+  if (table) {
+    await ws.call("create_table_from_query", { name: "big", sql: "SELECT i AS id, 'theirs ' || (i + 1) AS city, CAST(NULL AS VARCHAR) AS note FROM range(1, 3001) r(i) ORDER BY i" });
+    const { view_id } = await ws.call("open_view", { spec: { table: "big", sort: [], filters: [] } });
+    now = async () => (await ws.call("fetch", { view_id, row_start: 899, row_count: 1, column_start: 1, column_count: 1 })).rows[0][0];
+    await tab(page, "big").click();
+    await expect(bar(page)).toHaveValue("1");
+  } else await ws.call("sheet_set", { sheet: 0, inputs: [[0, "1"], [900, "theirs 901"], [2999, "last"]].map(([row, value]) => ({ row, column: 1, value })) });
+  line.hold = table ? ["sheet_table_fetch", "fetch"] : "sheet_fetch";
+  // Nothing is in the cell beside it: no question there.
+  await goToCell(page, "C901");
+  await expect(selected(page)).toHaveAttribute("aria-label", /^C901(, note)?: loading$/);
+  await page.keyboard.type("new");
+  await page.keyboard.press("Enter");
+  await answered(page, line, table ? "edit" : "sheet_set");
+  await expect(errors(page)).toHaveCount(0);
+  await goToCell(page, "B901");
+  await expect(selected(page)).toHaveAttribute("aria-label", /^B901(, city)?: loading$/);
+  await act(page, line);
+  await answered(page, line, table ? "edit" : "sheet_set", 2);
+  expect(await now()).toBe("theirs 901");
+  line.release();
+  await expect(errors(page)).toContainText("omeone else changed");
+});
+
+// Nobody saw what these cells have either.
+for (const on of ["an ordinary sheet", "a table"]) for (const [what, act] of [
+  ["Delete", (page) => page.keyboard.press("Delete")],
+  ["a paste", (page) => page.evaluate(() => {
+    const data = new DataTransfer();
+    data.setData("text/plain", "1\n2");
+    document.activeElement!.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  })],
+] as [string, (page: Page) => Promise<void>][]) test(`${what} over two cells of ${on} that are not read yet does not replace them without a word`, async ({ page }) => {
+  const { ws, line } = await start(page, "Plan"), table = on === "a table";
+  let now = async () => (await ws.call("sheet_fetch", { sheet: 0, row_start: 900, row_count: 2, column_start: 1, column_count: 1 })).rows.map((r) => r[0]?.[0] ?? null);
+  if (table) {
+    await ws.call("create_table_from_query", { name: "big", sql: "SELECT i AS id, 'theirs ' || (i + 1) AS city FROM range(1, 3001) r(i) ORDER BY i" });
+    const { view_id } = await ws.call("open_view", { spec: { table: "big", sort: [], filters: [] } });
+    now = async () => (await ws.call("fetch", { view_id, row_start: 899, row_count: 2, column_start: 1, column_count: 1 })).rows.map((r) => r[0] as string | null);
+    await tab(page, "big").click();
+    await expect(bar(page)).toHaveValue("1");
+  } else await ws.call("sheet_set", { sheet: 0, inputs: [[0, "1"], [900, "theirs 901"], [901, "theirs 902"], [2999, "last"]].map(([row, value]) => ({ row, column: 1, value })) });
+  line.hold = table ? ["sheet_table_fetch", "fetch"] : "sheet_fetch";
+  await goToCell(page, "B901");
+  await expect(selected(page)).toHaveAttribute("aria-label", /^B901(, city)?: loading$/);
+  await page.keyboard.press("Shift+ArrowDown");
+  await act(page);
+  const sent = table ? "edit" : what === "Delete" ? "sheet_set" : "sheet_paste_cells";
+  await answered(page, line, sent);
+  expect(await now()).toEqual(["theirs 901", "theirs 902"]);
+  line.release();
+  await expect(errors(page)).not.toHaveCount(0);
+});
+
+test("a value typed over a cell that was on the screen before asks nothing when nobody changed it, also away from the cell that was selected", async ({ page }) => {
+  const { ws, line } = await start(page, "Plan", "Other");
+  await ws.call("sheet_set", { sheet: 0, inputs: Array.from({ length: 40 }, (_, row) => ({ row, column: 1, value: `v${row + 1}` })) });
+  for (const [cell, value] of [["B24", "v24"], ["B2", "v2"]]) { await goToCell(page, cell); await expect(bar(page)).toHaveValue(value); }
+  await tab(page, "Other").click();
+  await expect(open(page)).toHaveText("Other");
+  line.hold = "sheet_fetch";
+  await tab(page, "Plan").click();
+  await goToCell(page, "B24");
+  await expect(selected(page)).toHaveAttribute("aria-label", "B24: loading");
+  await page.keyboard.type("5");
+  await page.keyboard.press("Enter");
+  await answered(page, line, "sheet_set");
+  await expect(errors(page)).toHaveCount(0);
+  expect((await ws.call("sheet_fetch", { sheet: 0, row_start: 23, row_count: 1, column_start: 1, column_count: 1 })).rows[0][0]![0]).toBe("5");
+});
+
 test("an entry still being saved is edited before the rows of its table are there", async ({ page }) => {
   const { line, cities } = await trips(page);
   // Late answers: neither the entry nor the rows are answered when F2 is pressed, and both are at Enter.
@@ -739,6 +855,183 @@ for (const how of ["before the answer", "at once"]) {
     await quiet(page);
   });
 }
+
+/** The table costs, with the cost of Rent selected. `tax`: somebody else puts a record in above Food. */
+async function costs(page: Page) {
+  const all = await start(page, "Calc"), { ws } = all;
+  await ws.call("create_table_from_query", { name: "costs", sql: "SELECT * FROM (VALUES ('Rent', 10), ('Food', 20), ('Gas', 30)) v(item, cost)" });
+  await tab(page, "costs").click();
+  await goToCell(page, "B2");
+  await expect(bar(page)).toHaveValue("10");
+  const { view_id } = await ws.call("open_view", { spec: { table: "costs", sort: [], filters: [] } });
+  return { ...all, now: async () => (await ws.call("fetch", { view_id, row_start: 0, row_count: 10, column_start: 0, column_count: 2 })).rows.map((x: unknown[]) => x.join(" ")),
+    tax: async () => {
+      await ws.call("insert_rows", { view_id, at: 1, count: 1 });
+      await ws.call("edit", { view_id, edits: [{ row: 1, column: "item", value: "Tax" }, { row: 1, column: "cost", value: "99" }] });
+    } };
+}
+
+test("Delete row in the menu of a record deletes that one, also when somebody else puts one in above while the menu is open", async ({ page }) => {
+  const { now, tax } = await costs(page);
+  await goToCell(page, "B4");
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 30");
+  await page.keyboard.press("Shift+F10");
+  const remove = await menuItem(page, /^Delete row/);
+  await tax();
+  // The page has read it: Food is in the row where Gas was.
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 20");
+  await remove.first().press("Enter");
+  await expect.poll(async () => (await now()).length).toBe(3);
+  expect(await now()).toEqual(["Rent 10", "Tax 99", "Food 20"]);
+});
+
+test("Clear contents in the menu of a record empties that one, also when somebody else puts one in above while the menu is open", async ({ page }) => {
+  const { now, tax } = await costs(page);
+  await goToCell(page, "B4");
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 30");
+  await page.keyboard.press("Shift+F10");
+  const clear = await menuItem(page, /^Clear contents/);
+  await tax();
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 20");
+  await clear.first().press("Enter");
+  await expect.poll(now).toEqual(["Rent 10", "Tax 99", "Food 20", "Gas "]);
+});
+
+test("Insert row above in the menu of a record puts one in above that one, also when somebody else puts one in above while the menu is open", async ({ page }) => {
+  const { now, tax } = await costs(page);
+  await goToCell(page, "B4");
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 30");
+  await page.keyboard.press("Shift+F10");
+  const insert = await menuItem(page, /^Insert row above/);
+  await tax();
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 20");
+  await insert.first().press("Enter");
+  await expect.poll(now).toEqual(["Rent 10", "Tax 99", "Food 20", " ", "Gas 30"]);
+  await expect(errors(page)).toHaveCount(0);
+});
+
+test("Delete table rows in the Edit menu deletes the record that was selected when the menu was opened", async ({ page }) => {
+  const { now, tax } = await costs(page);
+  await goToCell(page, "B4");
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 30");
+  await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "Edit", exact: true }).click();
+  const remove = page.getByRole("menu", { name: "Edit" }).getByRole("menuitem", { name: /^Delete table rows/ });
+  await expect(remove).toBeVisible();
+  await tax();
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 20");
+  await remove.click();
+  await expect.poll(async () => (await now()).length).toBe(3);
+  expect(await now()).toEqual(["Rent 10", "Tax 99", "Food 20"]);
+});
+
+// It acts on the row of Gas, or changes nothing and says so. Never on another row.
+for (const item of ["Delete row", "Clear contents"]) test(`${item} in the menu of a row of an ordinary sheet does not take another row when somebody else puts one in above while the menu is open`, async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  for (const [r, name] of ["Rent", "Food", "Gas"].entries()) await put(ws, 0, r, 0, name);
+  await goToCell(page, "A3");
+  await expect(selected(page)).toHaveAttribute("aria-label", "A3: Gas");
+  await page.keyboard.press("Shift+F10");
+  const act = await menuItem(page, new RegExp(`^${item}`));
+  await ws.call("sheet_insert_rows", { sheet: 0, at: 1, count: 1 });
+  await expect(selected(page)).toHaveAttribute("aria-label", "A3: Food");
+  await act.first().press("Enter");
+  await answered(page, line, item === "Delete row" ? "sheet_delete_rows" : "sheet_set");
+  const left = (await column(ws, "Calc")).filter(Boolean);
+  expect(left.slice(0, 2)).toEqual(["Rent", "Food"]);
+  if (left.includes("Gas")) await expect(errors(page)).not.toHaveCount(0);
+});
+
+test("Delete column in the menu of a column does not take another column when somebody else puts one in to the left while the menu is open", async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  for (const [c, name] of ["Rent", "Food", "Gas"].entries()) await put(ws, 0, 0, c, name);
+  await goToCell(page, "C1");
+  await expect(selected(page)).toHaveAttribute("aria-label", "C1: Gas");
+  await page.locator(".grid-scroller").click({ button: "right", position: { x: 300, y: 12 } });
+  await expect(selected(page).first()).toHaveAttribute("aria-label", "C1: Gas");
+  const remove = await menuItem(page, /^Delete column/);
+  await ws.call("sheet_insert_columns", { sheet: 0, at: 1, count: 1 });
+  await expect(selected(page).first()).toHaveAttribute("aria-label", "C1: Food");
+  await remove.first().press("Enter");
+  await answered(page, line, "sheet_delete_columns");
+  const left = (await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 1, column_count: 6 })).rows[0].map((x) => x?.[0]).filter(Boolean);
+  expect(left.slice(0, 2)).toEqual(["Rent", "Food"]);
+  if (left.includes("Gas")) await expect(errors(page)).not.toHaveCount(0);
+});
+
+/** The rows of the first sheet that are hidden. */
+const hidden = async (ws: WsClient): Promise<number[]> =>
+  (await ws.call("sheet_layout", { sheet: 0 })).rows.filter((x: { hidden: boolean }) => x.hidden).map((x: { index: number }) => x.index);
+
+test("Hide row in the Format menu hides no other row when somebody else puts one in above while the menu is open", async ({ page }) => {
+  const { ws } = await start(page, "Calc");
+  for (const [r, name] of ["Rent", "Food", "Gas"].entries()) await put(ws, 0, r, 0, name);
+  await goToCell(page, "A3");
+  await expect(selected(page)).toHaveAttribute("aria-label", "A3: Gas");
+  await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "Format", exact: true }).click();
+  const hide = await menuItem(page, /^Hide row/);
+  await ws.call("sheet_insert_rows", { sheet: 0, at: 1, count: 1 });
+  await expect(selected(page)).toHaveAttribute("aria-label", "A3: Food");
+  await hide.first().press("Enter");
+  // The server is not told how the rows lay. So the page looks itself.
+  await expect(errors(page)).toContainText("Nothing was changed");
+  expect(await hidden(ws)).toEqual([]);
+});
+
+for (const [item, left, gone] of [
+  ["Clear contents", ["Rent", "Food", null, "Water", null, null], []],
+  ["Delete row", ["Rent", "Food", "Water", null, null, null], []],
+  ["Hide row", ["Rent", "Food", "Gas1", "Water", null, null], [2]],
+] as [string, (string | null)[], number[]][]) test(`${item} in a menu is done when somebody else changed only a value while the menu was open`, async ({ page }) => {
+  const { ws } = await start(page, "Calc");
+  for (const [r, text] of ["Rent", "Food", '="Gas"&D1', "Water"].entries()) await put(ws, 0, r, 0, text);
+  await goToCell(page, "A3");
+  await expect(selected(page)).toHaveAttribute("aria-label", /^A3: Gas\b/);
+  await page.keyboard.press("Shift+F10");
+  const act = await menuItem(page, new RegExp(`^${item}`));
+  await put(ws, 0, 0, 3, "1");
+  // The page has read it.
+  await expect(selected(page)).toHaveAttribute("aria-label", /^A3: Gas1\b/);
+  await act.first().press("Enter");
+  await expect.poll(async () => [await column(ws, "Calc"), await hidden(ws)]).toEqual([left, gone]);
+  await expect(errors(page)).toHaveCount(0);
+});
+
+test("commands of the menu, one after another, are not stopped by the person's own changes", async ({ page }) => {
+  const { ws } = await start(page, "Calc");
+  const choose = async (name: RegExp) => { await page.keyboard.press("Shift+F10"); await (await menuItem(page, name)).first().press("Enter"); };
+  for (let r = 0; r < 6; r++) await put(ws, 0, r, 0, `v${r + 1}`);
+  await goToCell(page, "A2");
+  await expect(selected(page)).toHaveAttribute("aria-label", "A2: v2");
+  for (let i = 0; i < 2; i++) await choose(/^Delete row/);
+  await expect.poll(() => column(ws, "Calc")).toEqual(["v1", "v4", "v5", "v6", null, null]);
+  for (let i = 0; i < 2; i++) await choose(/^Insert row above/);
+  await expect.poll(() => column(ws, "Calc")).toEqual(["v1", null, null, "v4", "v5", "v6"]);
+  await page.keyboard.type("new");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => column(ws, "Calc")).toEqual(["v1", "new", null, "v4", "v5", "v6"]);
+  await choose(/^Hide row/);
+  await expect.poll(() => hidden(ws)).toEqual([2]);
+  await menuCommand(page, "Edit", /^Undo/);
+  await expect.poll(() => hidden(ws)).toEqual([]);
+  await expect(errors(page)).toHaveCount(0);
+  await expect(page.locator(".grid-note")).toBeHidden();
+});
+
+for (const [what, press, after] of [
+  ["a fill from Food to Gas", async (page) => { await page.keyboard.press("Shift+ArrowDown"); await page.keyboard.press("ControlOrMeta+d"); }, ["Food 20", "Gas 20"]],
+  ["Delete table rows on Gas", async (page) => { await page.keyboard.press("ArrowDown"); await menuCommand(page, "Edit", "Delete table rows"); }, ["Food 20"]],
+] as [string, (page: Page) => Promise<void>, string[]][]) test(`${what} that waits for an entry changes the same records when somebody else puts one in above meanwhile`, async ({ page }) => {
+  const { line, now, tax } = await costs(page);
+  line.hold = "edit";
+  await page.keyboard.type("11");
+  await page.keyboard.press("Enter");
+  await press(page);
+  await tax();
+  // The page has read it: Food is in the row where Gas was.
+  await expect(selected(page)).toHaveAttribute("aria-label", "B4, cost: 20");
+  line.release();
+  await expect.poll(now).toEqual(["Rent 11", "Tax 99", ...after]);
+});
 
 test("keys that wait for inserted rows are corrected, end at a press on another cell, and are told when another sheet is opened", async ({ page }) => {
   const { ws, line } = await start(page, "Calc", "Other");
