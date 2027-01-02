@@ -37,7 +37,8 @@ fn out_of_date(table: &str) -> anyhow::Error {
 
 /// The end of a table, where a change puts rows (see [`Db::end_of`]).
 pub(crate) struct End {
-    /// The order key of the first new row. The rest follow [`ORD_GAP`] apart.
+    /// The order key of the first new row, the only one known to be left. The rest follow
+    /// [`ORD_GAP`] apart.
     pub first_key: i64,
     rows: u64,
     /// The index before the rows, if one was ready.
@@ -62,7 +63,7 @@ impl Db<'_> {
         };
         match &self.asks {
             // Counting a dense table takes no time worth a wait.
-            Asks::Reader { noted } => orders.share(table, meta.gen, noted.get(), !meta.dense, build),
+            Asks::Reader { seen } => seen.index(table, meta.gen, |noted| orders.share(table, meta.gen, noted, !meta.dense, build)),
             Asks::Writer { own, in_change } => {
                 if let Some(index) = self.ready_index(table, meta.gen) {
                     return Ok(index);

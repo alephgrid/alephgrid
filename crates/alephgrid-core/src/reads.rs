@@ -300,8 +300,8 @@ impl Db<'_> {
         if self.in_txn {
             return f();
         }
-        if let Asks::Reader { noted } = &self.asks {
-            noted.set(Some(self.shared.orders.forgotten()));
+        if let Asks::Reader { seen } = &self.asks {
+            seen.begin(&self.shared.orders);
         }
         self.conn.execute_batch("BEGIN TRANSACTION;")?;
         self.in_snapshot.set(true);
@@ -324,6 +324,9 @@ impl Db<'_> {
             Ok(v)
         });
         self.in_snapshot.set(false);
+        if let Asks::Reader { seen } = &self.asks {
+            seen.end();
+        }
         let built = std::mem::take(&mut *self.built.borrow_mut());
         if out.is_err() {
             // Whatever failed, never leave this connection inside a transaction. Lookup

@@ -5,14 +5,16 @@
 //! can have the name *and* the generation of one that is gone. So [`RowOrders`] counts what it
 //! forgets. A reader notes the count before its snapshot opens. While the count is still the same,
 //! no table has gone since, and the reader and the shared state speak of the same table. Otherwise
-//! the reader takes nothing from here and leaves nothing. The count is odd from just before the
+//! the reader takes nothing from here and leaves nothing. What it has found it remembers itself until
+//! its snapshot ends ([`Seen`]), so it counts a table once at most. The count is odd from just before the
 //! commit of a change that forgets until the forgetting is done: a snapshot opened meanwhile can
 //! show either table.
 //!
 //! No lock is held while SQL runs, and none is taken while another of these is held.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
@@ -100,9 +102,46 @@ pub(crate) enum Asks<'a> {
     /// The writer's connection. It is the only one that changes or forgets anything, so what is
     /// shared is never of another table than the one it sees. It never waits for a reader.
     Writer { own: &'a RefCell<OwnOrders>, in_change: bool },
-    /// Another connection, with the count of what was forgotten when its snapshot opened; `None`
-    /// outside a snapshot.
-    Reader { noted: std::cell::Cell<Option<u64>> },
+    /// Another connection. A handle made from this one for the same snapshot shares `seen`.
+    Reader { seen: Rc<Seen> },
+}
+
+/// What a reader keeps for as long as its snapshot is open.
+#[derive(Default)]
+pub(crate) struct Seen {
+    /// The count of what was forgotten when the snapshot opened; `None` outside one.
+    noted: Cell<Option<u64>>,
+    /// The indexes it has used. They hold whatever others change or forget meanwhile: in one
+    /// snapshot a name with its generation is one table.
+    indexes: RefCell<HashMap<String, Arc<PosIndex>>>,
+}
+
+impl Seen {
+    /// A snapshot is about to open.
+    pub fn begin(&self, orders: &RowOrders) {
+        self.indexes.borrow_mut().clear();
+        self.noted.set(Some(orders.lock().forgotten));
+    }
+
+    /// The snapshot has ended.
+    pub fn end(&self) {
+        self.noted.set(None);
+        self.indexes.borrow_mut().clear();
+    }
+
+    /// The index this reader used before in its snapshot, or the one `share` gives it.
+    pub(super) fn index(&self, table: &str, gen: i64, share: impl FnOnce(Option<u64>) -> Result<Arc<PosIndex>>) -> Result<Arc<PosIndex>> {
+        let before = self.indexes.borrow().get(table).filter(|i| i.gen() == gen).cloned();
+        if let Some(index) = before {
+            return Ok(index);
+        }
+        let noted = self.noted.get();
+        let index = share(noted)?;
+        if noted.is_some() {
+            self.indexes.borrow_mut().insert(table.to_string(), index.clone());
+        }
+        Ok(index)
+    }
 }
 
 impl Asks<'_> {
@@ -226,11 +265,6 @@ impl State {
 impl RowOrders {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// What a reader notes before its snapshot opens.
-    pub fn forgotten(&self) -> u64 {
-        self.lock().forgotten
     }
 
     /// Nothing known under the name `table` holds any more.

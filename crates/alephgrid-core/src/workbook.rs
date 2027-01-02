@@ -612,6 +612,8 @@ impl Workbook {
         });
         match result {
             Ok(out) => {
+                // For tests, to run something here. The change is committed: no fault can fail it.
+                let _ = faults::check("committed");
                 self.apply_after_commit(forgetting);
                 self.share_own_orders();
                 // Marking follows no formula: what waits in memory only is for the next change.
@@ -2558,7 +2560,7 @@ impl Reader {
 
     pub(crate) fn db(&self) -> Db<'_> {
         self.shared.sweep(&self.conn);
-        Db { conn: &self.conn, shared: &self.shared, in_txn: false, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: None, asks: Asks::Reader { noted: Default::default() } }
+        Db { conn: &self.conn, shared: &self.shared, in_txn: false, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: None, asks: Asks::Reader { seen: Default::default() } }
     }
 
     pub fn list_tables(&self) -> Result<Vec<TableInfo>> {

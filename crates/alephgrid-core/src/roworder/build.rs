@@ -4,8 +4,8 @@
 //! divided by the width of one chunk of appended rows. Division never goes down as the key goes
 //! up, so a bucket is one unbroken range of keys, below zero too. Where many rows were put
 //! between two neighbours a bucket is crowded. It is counted once more with a width that fits its
-//! rows, and what is crowded still is cut by reading the keys of that place in order: at most two
-//! more statements for a place, and only its own rows are sorted.
+//! rows, and what is crowded still is cut by reading its keys in order: at most two more
+//! statements for each crowded bucket, and only the rows of crowded places are sorted.
 
 use anyhow::{bail, Result};
 use duckdb::Connection;
