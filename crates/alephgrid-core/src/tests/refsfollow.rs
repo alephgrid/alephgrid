@@ -870,18 +870,26 @@ fn as_an_earlier_version_left_it(t: &mut TempWb) {
     t.reopen();
 }
 
-/// In 0.7.0 names stood still when rows came or went, and an address in a Table moved with the rows beside it. Undo of
-/// such a step takes back what that version did, and no more.
-#[test]
-fn a_row_of_an_earlier_version_is_undone_by_its_rules() {
+/// Ana puts a row in beside the Table in an earlier version. In that one names stood still when rows came or went, and
+/// an address in a Table moved with the rows beside it.
+fn a_row_put_in_by_an_earlier_version() -> TempWb {
     let mut t = beside_a_table();
     t.wb.with_sheets(|s| s.delete_name("records", None)).unwrap();
     put(&mut t.wb, FRONT, &[("A1", ""), ("B1", "")]).unwrap();
     t.wb.acting_as("ana", |wb| lines(wb, 1, true, 1, 1)).unwrap();
     as_an_earlier_version_left_it(&mut t);
-    // What that version would have made of `=SUM(goods!A2:A3)`, and of a name for the cell C2.
+    t
+}
+
+/// Undo of such a step takes back what that version did, and no more.
+#[test]
+fn a_row_of_an_earlier_version_is_undone_by_its_rules() {
+    let mut t = a_row_put_in_by_an_earlier_version();
+    let step: i64 = t.wb.raw_query("SELECT max(step) FROM _rf_steps").unwrap()[0][0].clone().unwrap().parse().unwrap();
+    // What that version made of `=SUM(goods!A2:A3)`, and of a name for the cell C2. Nobody wrote it since.
     put(&mut t.wb, FRONT, &[("B1", "=SUM(goods!A3:A4)")]).unwrap();
     t.wb.with_sheets(|s| s.define_name("still", None, "=goods!$C$2")).unwrap();
+    t.wb.conn.execute("DELETE FROM _rf_steps WHERE step > ?", [step]).unwrap();
     flip(&mut t.wb, "ana", None, false).unwrap().unwrap();
     let now = all(&mut t.wb);
     assert_eq!((now["Front!B1"].0.as_str(), now["the name still"].0.as_str()), ("=SUM(goods!A2:A3)", "=goods!$C$2"));
@@ -889,6 +897,61 @@ fn a_row_of_an_earlier_version_is_undone_by_its_rules() {
     flip(&mut t.wb, "ana", None, true).unwrap().unwrap();
     let now = all(&mut t.wb);
     assert_eq!((now["Front!B1"].0.as_str(), now["the name still"].0.as_str()), ("=SUM(goods!A2:A3)", "=goods!$C$3"));
+}
+
+/// Somebody corrects a name since, or writes an address in a Table. It is right as it stands, and those that stood still
+/// or moved in the earlier version are not. Nothing tells them apart, so Undo is refused and says because of what.
+#[test]
+fn what_was_corrected_since_a_row_of_an_earlier_version_stays_right() {
+    let since: [(&str, Does); 2] = [
+        ("a name", |wb| wb.with_sheets(|s| s.define_name("right", None, "=goods!$C$3"))),
+        ("an address in the Table", |wb| put(wb, FRONT, &[("B1", "=SUM(goods!A2:A3)")])),
+    ];
+    for (what, does) in since {
+        let mut t = a_row_put_in_by_an_earlier_version();
+        t.wb.acting_as("ben", does).unwrap();
+        let between = all(&mut t.wb);
+        let said = flip(&mut t.wb, "ana", None, false).map_or_else(|e| format!("{e:#}"), |done| format!("{done:?}"));
+        assert!(said.contains("cannot be undone") && said.contains("earlier version") && said.contains('“'), "{what}: {said}");
+        none(&differ(&between, &all(&mut t.wb), exactly));
+        flip(&mut t.wb, "ben", None, false).unwrap().unwrap();
+        flip(&mut t.wb, "ana", None, false).unwrap().unwrap();
+    }
+}
+
+/// A file that 0.6.0 or an earlier version wrote last is looked through when it is opened. The first change after that
+/// knows where the Tables are.
+#[test]
+fn the_first_row_put_in_after_a_file_of_0_6_0_was_opened() {
+    let mut t = beside_a_table();
+    let right = all(&mut t.wb)["Front!B1"].clone();
+    t.wb.conn.execute("DELETE FROM _rf_meta WHERE key = ?", ["shown_rows"]).unwrap();
+    t.reopen();
+    lines(&mut t.wb, 1, true, 1, 1).unwrap();
+    let now = all(&mut t.wb);
+    assert_eq!((&now["Front!B1"], now["the name records"].0.as_str()), (&right, "=goods!$A$2:$A$3"));
+}
+
+/// When somebody gives the sheet another name since, or deletes the one with the formula, the message says that. Nobody
+/// changed a cell.
+#[test]
+fn undo_says_what_stands_in_the_way_of_a_formula_that_comes_back() {
+    let since: [(&str, Does, &str); 3] = [
+        ("Down gets another name", |wb| wb.with_sheets(|s| s.rename(DOWN, "P2")), "another name"),
+        ("the sheet with the formula is deleted", |wb| wb.with_sheets(|s| s.delete(FRONT)), "added or removed"),
+        ("the formula is typed over", |wb| put(wb, FRONT, &[("A1", "7")]), "Front!A1 changed since"),
+    ];
+    for (what, does, words) in since {
+        let mut t = numbers();
+        put(&mut t.wb, FRONT, &[("A1", "=SUM(Down!B2:B4)")]).unwrap();
+        t.wb.acting_as("ana", |wb| lines(wb, DOWN, true, 2, -1)).unwrap();
+        t.wb.acting_as("ben", does).unwrap();
+        let said = format!("{:#}", flip(&mut t.wb, "ana", None, false).unwrap_err());
+        assert!(said.contains(words), "{what}: {said}");
+        flip(&mut t.wb, "ben", None, false).unwrap().unwrap();
+        flip(&mut t.wb, "ana", None, false).unwrap().unwrap();
+        assert_eq!(all(&mut t.wb)["Front!A1"].0, "=SUM(Down!B2:B4)", "{what}");
+    }
 }
 
 /// Every kind of formula that reads row 2 of `Down`: in that row, beside it, on two other sheets, one that reads
@@ -1129,7 +1192,9 @@ const BETWEEN: &[Between] = &[
 
 /// Ana deletes row 2 of `Down`. Gives her step as the history knows it.
 fn delete_row_2(wb: &mut Workbook) -> u64 {
-    wb.acting_as("ana", |wb| lines(wb, DOWN, true, 2, -1)).unwrap();
+    // Its tab can have been moved, and it can have another name.
+    let down = wb.sheets().list().into_iter().find(|s| ["Down", "Under"].contains(&s.name.as_str())).unwrap().index;
+    wb.acting_as("ana", |wb| lines(wb, down, true, 2, -1)).unwrap();
     wb.reader().unwrap().steps(Some("ana"), 1).unwrap().undo.unwrap().step
 }
 

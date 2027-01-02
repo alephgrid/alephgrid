@@ -156,3 +156,30 @@ fn rows_put_in_take_formulas_along_when_they_go() {
     replay(&mut model, done, true);
     assert_eq!(told(&model), without);
 }
+
+#[test]
+fn a_formula_that_fills_cells_fills_as_many_again() {
+    let mut model = book();
+    model.set_user_input(FRONT, 1, 3, "=Sheet1!B2:B4").unwrap();
+    model.set_user_input(FRONT, 4, 3, "below").unwrap();
+    step(&mut model, |_| {});
+    let filled = |model: &UserModel| {
+        [1, 2, 3, 4].map(|row| model.get_formatted_cell_value(FRONT, row, 3).unwrap())
+    };
+    let before = filled(&model);
+    assert_eq!(before, ["20", "30", "40", "below"]);
+    // The last row of the range, and the first.
+    for (row, left) in [
+        (4, ["20", "30", "", "below"]),
+        (2, ["30", "40", "", "below"]),
+    ] {
+        let mut done = step(&mut model, |m| m.delete_rows(DATA, row, 1).unwrap());
+        for _ in 0..2 {
+            assert_eq!(filled(&model), left);
+            done = replay(&mut model, done, true);
+            assert_eq!(filled(&model), before);
+            done = replay(&mut model, done, false);
+        }
+        replay(&mut model, done, true);
+    }
+}
