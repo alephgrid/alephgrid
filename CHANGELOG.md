@@ -92,6 +92,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     value up. If you leave the workbook while the question is there, the page asks first.
   - The question goes when you enter something else in its cell. Before, it stayed, and *Overwrite* then put the
     older value over the newer one.
+  - *Undo* and *Redo* that you press while a change is still being saved are for that change. When it is refused,
+    they do nothing and say so. They do not take back something older.
   - After *Overwrite* the keyboard is in the cells again. Before, what you typed next went nowhere.
 
 ### Known issues

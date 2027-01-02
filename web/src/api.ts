@@ -1,3 +1,4 @@
+import { Acts } from "./acts";
 import type { Sent } from "./aim";
 import { nextTurn } from "./cache";
 import { RevisionTracker } from "./revisions";
@@ -452,6 +453,8 @@ export class Rpc {
   session = 0;
   /** The revision of the latest change this page made: the number of its step to undo. */
   made = 0;
+  /** What the person did, for an Undo that is pressed before its change is answered. */
+  readonly acts = new Acts();
   /** The revision of the change answered last, and those of the latest changes of this page. */
   savedAt = 0;
   readonly ours = new Set<number>();
@@ -796,6 +799,7 @@ export class Rpc {
         if (typeof msg.revision === "number") {
           this.made = Math.max(this.made, msg.revision);
           this.savedAt = msg.revision;
+          if (p.frame.op !== "step_undo" && p.frame.op !== "step_redo") this.acts.note("saved", p.made);
           this.ours.add(msg.revision);
           if (this.ours.size > 2000) for (const old of this.ours) { this.ours.delete(old); break; }
         }

@@ -2441,6 +2441,13 @@ export class Grid {
     else e.stopPropagation();
   }
 
+  /** What is being typed in this cell goes over `write`, which the same person saved there meanwhile. */
+  goesOver(r: number, c: number, write: Write): void {
+    if (this.editing?.r !== r || this.editing.c !== c || !this.editingBegan) return;
+    this.editingBase = undefined;
+    this.editingBegan = { ...this.editingBegan, over: write, since: undefined };
+  }
+
   /** Go on with an edit that was refused: its cell, what was typed, and the caret where it went wrong. It is
    *  still checked against what the cell had, and where it was, when the person typed it (`from`): as far as
    *  that is known, or else as they are now. */

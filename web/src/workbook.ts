@@ -2425,8 +2425,15 @@ export class WorkbookScreen {
     this.showAgentMarks();
   }
 
+  /** What is being typed in this cell is checked against `write`, which this person entered there after it. */
+  private goesOver(r: number, c: number, write: Write): void {
+    this.grid.goesOver(r, c, write);
+    const b = this.barEdit;
+    if (b && b.index === this.active?.index && b.r === r && b.c === c && b.began) { b.base = undefined; b.began = { ...b.began, over: write, since: undefined }; }
+  }
+
   /** A person changed cells of the open sheet. */
-  private personEdited(cells: { r: number; c: number; entered?: number }[] | CellArea, sheet = this.active?.name): void {
+  private personEdited(cells: { r: number; c: number; entered?: number; write?: Write }[] | CellArea, sheet = this.active?.name): void {
     // What was refused there is out of date once something is saved in its cell that was entered later. So is the
     // question about it: Overwrite would put the older value over the newer one.
     if (Array.isArray(cells)) {
@@ -2435,6 +2442,8 @@ export class WorkbookScreen {
       if (q?.about && old(q.about)) q.shown.remove();
       const left = this.refusedEntries.filter((x) => !old(x));
       if (left.length < this.refusedEntries.length) { this.refusedEntries = left; this.showRefused(); }
+      // One that was refused can be back in its cell already. It goes on over what was saved there since.
+      if (id !== undefined && id === this.active?.id) for (const { r, c, write } of cells) if (write) this.goesOver(r, c, write);
     }
     if (!sheet || !this.agents.marks.length) return;
     if (!Array.isArray(cells)) { this.agents.personEdited(sheet, rangeOf(cells)); return; }
@@ -3974,22 +3983,22 @@ export class WorkbookScreen {
     if (area && list && plain.length) {
       const over = (list: GridEdit[]) => list.map((e): GridEdit => { const over = this.overWhat(e.r, e.c); return over && over !== "undo" ? { ...e, over, base: undefined } : !area.isRecord(e.r) && this.model.at(e.c) === area ? { ...e, added: {} } : e; });
       const [records, cells] = [over(list), over(plain)];
-      ok = await this.inTableOrder((made) => this.inSheetOrder(() => this.commitAcross(id, area, records, cells, force, whole, made, aim)));
+      ok = await this.inTableOrder((made) => this.inSheetOrder(() => this.entering(made, () => this.commitAcross(id, area, records, cells, force, whole, made, aim))));
     } else if (area && list) {
       const held = this.showRows(area, list);
-      ok = await this.inTableOrder((made) => this.commitTableEdits(area, held, force, whole, made, aim));
+      ok = await this.inTableOrder((made) => this.entering(made, () => this.commitTableEdits(area, held, force, whole, made, aim)));
     } else if (plain.length) {
       // Shown at once, though an earlier entry is still being saved: the next edit starts from it.
       const held = this.showCells(plain), lay = plain[0].began?.lay ?? this.lay(id, plain.reduce((r, e) => Math.min(r, e.r), Infinity), aim);
       const [only] = plain, formula = plain.length === 1 && only.value?.trimStart().startsWith("=") ? only.value : null;
       // In the order in which they were typed, with an Undo among them.
-      ok = await this.inSheetOrder(async (made) => {
+      ok = await this.inSheetOrder((made) => this.entering(made, async () => {
         const value = edits.length === 1 && !force && !await this.ruleAllows(id, held[0]) ? null
           : formula === null ? only.value ?? "" : await this.formulaParses(placeOf(id, held[0]), formula, made);
         if (value === null) { this.cellsSettled(id, held, false, false); this.grid.invalidate(); return false; }
         if (formula !== null) held[0] = { ...held[0], value };
         return this.commitSheetEdits(id, held, force, lay, made);
-      });
+      }));
     }
     if (refused) this.refuse(refused);
     return ok && !(refused && !records.size && !plain.length);
@@ -4614,7 +4623,7 @@ export class WorkbookScreen {
         }
         this.reportConflict(e, () => {
           const again = this.active?.id === id ? this.showCells(edits) : edits;
-          void this.inSheetOrder((made) => this.commitSheetEdits(id, again, true, lay && { ...lay, own: true }, made));
+          void this.inSheetOrder((made) => this.entering(made, () => this.commitSheetEdits(id, again, true, lay && { ...lay, own: true }, made)));
         }, "", () => this.typedValue(id, edits, notSaved((e as Error).message), (x) => this.cellNow(id, x)));
         return false;
       }
@@ -4631,7 +4640,7 @@ export class WorkbookScreen {
     const input = beside && !typed.includes("[") ? await this.formulaParses(placeOf(id, e), typed, made) : closeBrackets(typed);
     if (input === null) { if (beside) this.cellsSettled(id, [e], false, false); this.grid.invalidate(); return false; }
     e = { ...e, value: input };
-    return this.inTableOrder(() => this.inSheetOrder(async () => {
+    return this.inTableOrder(() => this.inSheetOrder(() => this.entering(made, async () => {
       const now = force || !beside ? [e] : await this.checkedCells(id, [e]);
       if (typeof now === "string") { settle(false); this.lost(id, [{ ...e, value: typed }], now, false); return false; }
       const sheet = this.indexOf(id), same = !lay || await this.sameCells(id, lay);
@@ -4664,7 +4673,7 @@ export class WorkbookScreen {
         } else this.reportConflict(err, beside ? () => void this.commitCalculated(id, e, true) : undefined, "", () => this.typedValue(id, [{ ...e, value: typed }], why, (x) => this.cellNow(id, x)));
         return false;
       }
-    }));
+    })));
   }
 
   /** Undo the last change of the person or of their agent, whatever it was (or redo it). The
@@ -4686,6 +4695,13 @@ export class WorkbookScreen {
         }
       } catch (e) { toastError(e); }
     })() };
+  }
+
+  /** Do the `work` of an entry, a paste or a fill made at `made`. When it saves nothing (false, null, or it fails), an
+   *  Undo that was pressed meanwhile was meant for it, and takes back nothing else (see acts.ts). */
+  private async entering<T>(made: number, work: () => Promise<T>): Promise<T> {
+    let out: unknown = null;
+    try { const done = await work(); out = done; return done; } finally { if (out === null || out === false) this.rpc.acts.note("refused", made, nextTurn()); }
   }
 
   /** The Undo (or Redo) whose result is not on screen yet, counted from 1; 0 when there is none. */
@@ -4710,11 +4726,18 @@ export class WorkbookScreen {
   private async flip(redo: boolean, step?: number): Promise<string | null> {
     let refused: string | null = null;
     const which = this.flipped = ++this.flips;
-    const made = this.flippedAt = nextTurn();
+    const made = this.flippedAt = nextTurn(), { acts } = this.rpc;
+    if (step === undefined) acts.note(redo ? "redo" : "undo", made);
     this.ourTurn = Infinity;
     // After any edit still being sent, whichever kind it is. It can bring back or take away rows.
     await this.rearranging(async () => { await this.inTableOrder(() => this.inSheetOrder(async () => {
       try {
+        // What was lost with the connection takes this one along, and names it (see `CallOptions`).
+        if (step === undefined && acts.missed(made) && !this.rpc.behindLost(made)) {
+          this.grid.stayed();
+          toast(`Nothing was ${redo ? "redone" : "undone"}: the change that this was meant for was not saved.`);
+          return;
+        }
         const out = await this.rpc.request(redo ? "step_redo" : "step_undo", step === undefined ? {} : { step }, { made });
         if (!out || STAYS.test(out.label)) this.grid.stayed();
         if (!out) { toast(redo ? "Nothing to redo" : "Nothing of yours to undo"); return; }
@@ -4725,6 +4748,7 @@ export class WorkbookScreen {
         await this.refreshSheet(true);
       } catch (e) {
         refused = (e as Error).message;
+        acts.drop(made);
         if (step === undefined) this.reportConflict(e);
         if ((e as RpcError).code === "conflict") await this.refreshSheet(true);
       } finally { this.flippedTo = which; }
@@ -5497,12 +5521,12 @@ export class WorkbookScreen {
     this.filling.add(on);
     let read = Promise.resolve();
     try {
-      const out = await this.inSheetOrder(async (made) => {
+      const out = await this.inSheetOrder((made) => this.entering(made, async () => {
         if (first && await this.covers(id, { edits }, first, made)) return null;
         const out = await work(made);
         this.wrote([on.write], "saved");
         return out;
-      });
+      }));
       if (out === null) return null;
       await this.refreshSheet();
       if (!formats && on.write.at !== undefined) this.mine.cells(id, area, { at: on.write.at, layout: this.sheets.find((s) => s.id === id)?.layout }, from);
@@ -5875,7 +5899,7 @@ export class WorkbookScreen {
     if (!up && t1 <= s1) return false;
     const column = area.column(source.c0)!.name;
     const edits = over ? [] : this.blind(aim, { row: t0, column: source.c0, rows: t1 - t0 + 1, columns: 1 }, { row: s0, column: source.c0, rows: s1 - s0 + 1, columns: 1 });
-    return this.inTableOrder(async (made) => {
+    return this.inTableOrder((made) => this.entering(made, async () => {
       const now = this.model.named(area.name) ?? area, { view_id } = now.info;
       const ids = over ?? await this.recordIds(now, t0, t1, aim);
       if (!ids) return false;
@@ -5892,7 +5916,7 @@ export class WorkbookScreen {
         this.reportConflict(e);
         return false;
       }
-    });
+    }));
   }
 
   /** The fill handle was dragged: continue series, count on text, or repeat the pattern. */
