@@ -849,3 +849,28 @@ fn parquet_import_timings() {
         }
     }
 }
+
+/// Row numbers that are not 0 to n-1 are never taken as ids: the Table is made again with a window.
+#[test]
+fn row_numbers_with_holes_are_not_taken_as_ids() {
+    const ROWS: u64 = 10_000;
+    let mut t = on_disk(8, "2GB");
+    let select = format!("SELECT i::BIGINT AS place, 'v' || i AS v FROM range({ROWS}) r(i)");
+    let numbers = [
+        ("right", "i", 1),
+        ("two_files", "i % 5000", 2),
+        ("holes", "i * 2", 2),
+        ("from_one", "i + 1", 2),
+        ("below_zero", "i - 1", 2),
+        ("nothing", "NULL::BIGINT", 2),
+    ];
+    for (name, number_of_row, statements) in numbers {
+        let numbered = format!("SELECT i::BIGINT AS place, 'v' || i AS v, ({number_of_row})::BIGINT AS file_row_number FROM range({ROWS}) r(i)");
+        t.wb.mutating("import", None, |wb| wb.create_table_from_select(name, &select, Some(&numbered))).unwrap();
+        assert_ids_are_places(&t.wb, name, ROWS);
+        assert_eq!(t.wb.columns(name).unwrap().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["place", "v"], "{name}");
+        let meta = crate::storage::table_meta(&t.wb.conn, name).unwrap();
+        assert_eq!((meta.next_id, meta.dense, meta.gen), (ROWS as i64, true, 0), "{name}");
+        assert_eq!(made_by(&t.wb, name).len(), statements, "{name}: statements that made the Table");
+    }
+}
