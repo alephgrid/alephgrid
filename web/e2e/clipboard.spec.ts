@@ -864,6 +864,7 @@ test("cells that were cut and that somebody else moved since are not moved to an
   /** What is in column A, and in D1. */
   const now = async () => { const got = await cells(ws, 0, 5, 4); return [[0, 1, 2, 3, 4].map((r) => got.display(r, 0)), got.display(0, 3)]; };
   await page.goto(`${server.url}/w/${wb}`);
+  await expect(page.locator(".cell-ref")).toHaveText("A1");
   await go(page, "A3");
   await expect(selected).toHaveAttribute("aria-label", "A3: Gas");
   await cut();
