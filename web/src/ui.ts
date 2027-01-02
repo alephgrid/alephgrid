@@ -223,9 +223,9 @@ export function toastRoom(): HTMLElement {
   return toastHost;
 }
 
-
+/** Show a message. What is returned tells by `isConnected` whether it is still there. */
 export function toast(message: string, kind: "info" | "error" | "success" = "info", ms = 4000,
-  action?: ToastAction | ToastAction[]): void {
+  action?: ToastAction | ToastAction[]): HTMLElement {
   const host = toastRoom();
   host.classList.remove("toasts-behind");
   const actions = action ? [action].flat() : [];
@@ -241,6 +241,7 @@ export function toast(message: string, kind: "info" | "error" | "success" = "inf
   const stays = (kind === "error" ? ms * 2 : ms) * (actions.length ? 2 : 1);
   // One without an end stays until it is closed, or another one comes.
   if (Number.isFinite(stays)) setTimeout(() => t.remove(), stays);
+  return t;
 }
 
 /**

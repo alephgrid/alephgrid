@@ -3868,8 +3868,12 @@ export class WorkbookScreen {
 
   /** Ask whether to go over what is there; `again` does it. The button had the keyboard, and it is gone by then. */
   private askOverwrite(text: string, again: () => void): void {
-    toast(text, "error", 4000, { label: "Overwrite", run: () => { this.keepKeyboard(); again(); } });
+    this.question = toast(text, "error", 4000, { label: "Overwrite", run: () => { this.keepKeyboard(); again(); } });
   }
+  private question?: HTMLElement;
+  /** Whether such a question waits for an answer. The next message takes its place, and then the value that it is about is
+   *  lost: so a typed value that is refused meanwhile goes to the note that stays (`keepTyped` with `note`). */
+  private asking(): boolean { return !!this.question?.isConnected; }
 
   /** Save edits: of a Table's records, of a column's name (its header cell), and of ordinary
    *  cells; records and ordinary cells together are one step. What cannot be edited is left out
@@ -4268,11 +4272,11 @@ export class WorkbookScreen {
 
   /** A value typed into one cell was refused: it is there again to be corrected, with the reason
    *  at the cell, and Escape brings the old value back. False for a paste and other changes of
-   *  many cells, which say it themselves. */
-  private keepTyped(sheet: number, edits: GridEdit[], why: string): boolean {
+   *  many cells, which say it themselves. `note`: it is not put back by itself. */
+  private keepTyped(sheet: number, edits: GridEdit[], why: string, note = false): boolean {
     const [e] = edits;
     if (edits.length !== 1 || !e.typed || e.value === null) return false;
-    this.keepDraft(placeOf(sheet, e), e.value, e.value.length, `Not saved: ${clause(why)} Correct it, or press Escape to discard it.`);
+    this.keepDraft(placeOf(sheet, e), e.value, e.value.length, `Not saved: ${clause(why)} Correct it, or press Escape to discard it.`, false, note);
     return true;
   }
 
@@ -4452,9 +4456,10 @@ export class WorkbookScreen {
       await this.refreshSheet(true);
       if (err.moved && !whole && sheet !== undefined && this.lost(sheet, edits, "rows of the table were added, deleted or moved before it was saved.")) return false;
       // Lost with the connection, or changed by somebody else: said as before.
-      if ((away() || (err.code !== "conflict" && err.code !== "unavailable")) && !whole && sheet !== undefined) {
+      const note = err.code === "conflict" && this.asking();
+      if ((note || away() || (err.code !== "conflict" && err.code !== "unavailable")) && !whole && sheet !== undefined) {
         if (err.code === "conflict" && edits.length === 1) edits = [await this.fromNow(edits[0], this.recordNow(area, edits[0]))];
-        if (this.keepTyped(sheet, edits, err.message)) return false;
+        if (this.keepTyped(sheet, edits, err.message, note)) return false;
       }
       this.reportConflict(e, () => void this.overwrite(area.name, edits, whole), whole);
       return false;
@@ -4544,9 +4549,10 @@ export class WorkbookScreen {
         // Another cell is at that address now, so what it holds is no change that somebody made to it.
         const elsewhere = moved || (code === "conflict" && lay && this.sheets.find((s) => s.id === id)?.layout !== lay.layout);
         if (elsewhere && this.lost(id, edits, MOVED)) return false;
-        if (this.active?.id !== id || (code !== "conflict" && code !== "unavailable")) {
+        const note = code === "conflict" && this.asking();
+        if (note || this.active?.id !== id || (code !== "conflict" && code !== "unavailable")) {
           if (code === "conflict" && edits.length === 1) edits = [await this.fromNow(edits[0], this.cellNow(id, edits[0]))];
-          if (this.keepTyped(id, edits, (e as Error).message)) return false;
+          if (this.keepTyped(id, edits, (e as Error).message, note)) return false;
         }
         this.reportConflict(e, () => {
           const again = this.active?.id === id ? this.showCells(edits) : edits;
@@ -4592,9 +4598,10 @@ export class WorkbookScreen {
         await this.refreshSheet(true);
         if ((err as RpcError).moved && this.lost(id, [{ ...e, value: typed }], MOVED)) return false;
         // A formula that was refused stays where it was typed, as in any cell.
-        if ((err as RpcError).code !== "conflict" || this.active?.id !== id) {
-          if (beside && (err as RpcError).code === "conflict") e = await this.fromNow(e, this.cellNow(id, e));
-          this.keepDraft(placeOf(id, e), typed, typed.length, `Formula not saved: ${(err as Error).message.replace(/\.$/, "")}. Correct it, or press Escape to discard it.`);
+        const conflict = (err as RpcError).code === "conflict", note = conflict && this.asking();
+        if (note || !conflict || this.active?.id !== id) {
+          if (beside && conflict) e = await this.fromNow(e, this.cellNow(id, e));
+          this.keepDraft(placeOf(id, e), typed, typed.length, `Formula not saved: ${(err as Error).message.replace(/\.$/, "")}. Correct it, or press Escape to discard it.`, false, note);
         } else this.reportConflict(err, beside ? () => void this.commitCalculated(id, e, true) : undefined);
         return false;
       }
