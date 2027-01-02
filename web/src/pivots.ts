@@ -2,6 +2,7 @@
 // a person does with them: put one on a sheet, change its fields (shell/pivotpanel.ts), refresh,
 // move and delete it, and see the rows behind a value.
 
+import type { Seen } from "./aim";
 import type { Rpc } from "./api";
 import { columnLetter, formatCount } from "./format";
 import { parseAddress, quoteSheet } from "./names";
@@ -24,6 +25,8 @@ export interface PivotsHost {
   active(): { r: number; c: number };
   canEdit(): boolean;
   refuse(message: string): void;
+  /** How the cells of a sheet lay when the dialog was opened (see aim.ts). It fails when they are not there any more. */
+  layout(sheet: SheetInfo, row: number): Seen<number>;
   refresh(): Promise<void>;
   /** Open a sheet, which may have just been made. */
   openSheet(index: number): Promise<void>;
@@ -230,7 +233,7 @@ export class Pivots {
     const v = await formDialog("Move pivot table", this.placeFields(sheet, cellName(p.row, p.column), false), "Move", async (v) => {
       const to = this.target(v);
       if ("field" in to) return to;
-      try { moved = await this.host.rpc.call("pivot_move", { sheet: p.sheet, pivot: p.id, to: to.sheet!.index, row: to.row, column: to.column, layout: to.sheet!.layout }); } catch (e) { return wrong("cell", (e as Error).message); }
+      try { moved = await this.host.rpc.call("pivot_move", { sheet: p.sheet, pivot: p.id, to: to.sheet!.index, row: to.row, column: to.column, layout: this.host.layout(to.sheet!, to.row) }); } catch (e) { return wrong("cell", (e as Error).message); }
       return null;
     }, { parts: [] });
     if (v && moved) await this.arrive(moved, false);
@@ -268,7 +271,7 @@ export class Pivots {
       const why = await refusal(() => this.host.rpc.call("pivot_columns", { source }), v.source === "range" ? "range" : "source");
       if (why) return why;
       try {
-        made = await this.host.rpc.call("pivot_create", { ...(to.sheet ? { sheet: to.sheet.index, layout: to.sheet.layout } : {}), row: to.row, column: to.column, spec });
+        made = await this.host.rpc.call("pivot_create", { ...(to.sheet ? { sheet: to.sheet.index } : {}), layout: to.sheet ? this.host.layout(to.sheet, to.row) : undefined, row: to.row, column: to.column, spec });
       } catch (e) { return wrong("cell", (e as Error).message); }
       return null;
     }, { parts: [] });

@@ -327,3 +327,71 @@ fn an_editable_copy_holds_every_record_whatever_filter_the_sheet_has() {
     // The copy is an ordinary table: it can be edited.
     t.wb.sql_change("UPDATE all_rows SET status = 'held' WHERE id = 1", &[]).unwrap();
 }
+
+/// A read of 300,000 rows with their place in the read as the amount. The ids are in no order.
+const READ: u64 = 300_000;
+
+fn read_of_many(key: bool) -> (TempWb, String) {
+    let mut t = TempWb::new();
+    super::import::log_statements(&t.wb);
+    let file = parquet(&t, "many.parquet", &format!("SELECT (i * 7919) % {READ} AS id, 'open' AS status, i::DECIMAL(12,2) AS amount FROM range({READ}) r(i)"));
+    let cols: Vec<_> = columns().into_iter().map(|(name, ty, is_key)| (name, ty, is_key && key)).collect();
+    let link = NewLink { connection: "c1", kind: "postgres", schema: "public", source_table: "orders", view: false, columns: &cols, updated_column: None, snapshot: Some("10:12:"), high_water: None, source_rows: READ, query: None };
+    let (info, saved) = t.wb.link_source(&file, "orders", link, "user:owner").unwrap();
+    assert_eq!((info.row_count, saved.has_key()), (READ, key));
+    (t, saved.id)
+}
+
+/// Rows that have another id or order key than `id` and `ord` say.
+fn misnumbered(t: &TempWb, rows: &str, id: &str, ord: &str) -> i64 {
+    super::import::number(&t.wb, &format!("SELECT count(*) FROM orders WHERE ({rows}) AND (_rf_id IS DISTINCT FROM ({id}) OR _rf_ord IS DISTINCT FROM ({ord}))"))
+}
+
+const GAP: i64 = crate::storage::ORD_GAP;
+
+#[test]
+fn the_first_read_of_a_linked_table_is_numbered_by_the_file() {
+    let (t, _) = read_of_many(true);
+    assert_eq!(misnumbered(&t, "true", "amount::BIGINT", &format!("amount::BIGINT * {GAP}")), 0);
+    let meta = crate::storage::table_meta(&t.wb.conn, "orders").unwrap();
+    assert_eq!((meta.next_id, meta.dense), (READ as i64, true));
+    assert_eq!(t.wb.history(0, 10).unwrap().iter().map(|h| h.op.as_str()).collect::<Vec<_>>(), ["link_source"], "one change");
+    assert!(!super::import::made_with_window(&t.wb, "orders"), "the ids came from a window, not from the file");
+}
+
+#[test]
+fn a_refresh_by_key_keeps_the_ids_and_numbers_new_rows_as_read() {
+    let (mut t, id) = read_of_many(true);
+    // Backwards, without the rows whose id ends in 07, and with five new rows between the others.
+    let file = parquet(
+        &t,
+        "again.parquet",
+        &format!(
+            "SELECT id, status, amount FROM (
+               SELECT (i * 7919) % {READ} AS id, 'open' AS status, i::DECIMAL(12,2) AS amount, ({READ} - i)::DOUBLE AS k FROM range({READ}) r(i)
+               UNION ALL SELECT 1000000 + 4 - i, 'new', i::DECIMAL(12,2), i * 50000 + 0.5 FROM range(5) n(i)) WHERE id % 100 <> 7 ORDER BY k"
+        ),
+    );
+    let gone = READ / 100;
+    let rows = READ - gone + 5;
+    let out = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: Some("20:21:"), high_water: None, source_rows: rows, scheduled: false }, "user:owner").unwrap();
+    assert_eq!((out.inserted, out.updated, out.deleted, out.rows), (5, 0, gone, rows));
+    assert_eq!(misnumbered(&t, "id < 1000000", "amount::BIGINT", &format!("amount::BIGINT * {GAP}")), 0, "rows that stay keep their ids and their places");
+    let next = format!("{READ} + amount::BIGINT");
+    assert_eq!(misnumbered(&t, "id >= 1000000", &next, &format!("({next}) * {GAP}")), 0, "new rows follow in the order of the read, without holes");
+    let meta = crate::storage::table_meta(&t.wb.conn, "orders").unwrap();
+    assert_eq!((meta.next_id, meta.dense), (READ as i64 + 5, false));
+}
+
+#[test]
+fn a_refresh_without_a_key_numbers_every_row_anew_as_read() {
+    let (mut t, id) = read_of_many(false);
+    assert_eq!(misnumbered(&t, "true", "amount::BIGINT", &format!("amount::BIGINT * {GAP}")), 0);
+    let rows = READ - 1_000;
+    let file = parquet(&t, "again.parquet", &format!("SELECT (i * 31) % {rows} AS id, 'again' AS status, i::DECIMAL(12,2) AS amount FROM range({rows}) r(i)"));
+    let out = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: Some("20:21:"), high_water: None, source_rows: rows, scheduled: false }, "user:owner").unwrap();
+    assert_eq!((out.inserted, out.updated, out.deleted, out.rows), (rows, 0, READ, rows));
+    assert_eq!(misnumbered(&t, "true", &format!("{READ} + amount::BIGINT"), &format!("amount::BIGINT * {GAP}")), 0, "ids are never used twice, places start again");
+    let meta = crate::storage::table_meta(&t.wb.conn, "orders").unwrap();
+    assert_eq!((meta.next_id, meta.dense), ((READ + rows) as i64, false));
+}

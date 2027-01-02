@@ -1,6 +1,7 @@
 // Everyday work on cells: AutoSum, inserting and deleting cells, sorting by several levels,
 // colours in the filter popup, today's date and the time, and Refresh all.
 import { sourcesApi } from "./sources";
+import type { Aim, Seen } from "./aim";
 import type { Rpc } from "./api";
 import { isMac } from "./commands";
 import { TOTALS, totalAt, totalFormula, totalsOf, type SumSource, type Total } from "./autosum";
@@ -35,9 +36,14 @@ export interface CellToolsHost {
   edit(text: string, from: number, to: number): void;
   /** What was typed or undone last is in the cells. */
   settled(): Promise<void>;
-  commit(edits: { r: number; c: number; value: string }[]): Promise<boolean>;
-  /** The layout the rows are shown in; null when it is out of date (and that was said). */
-  layout(sheet: number, r0: number, r1: number): number | null;
+  /** What the command is for that is given now: one that waits before it commits takes it along (see aim.ts). */
+  aim(): Aim;
+  commit(edits: { r: number; c: number; value: string }[], aim?: Aim): Promise<boolean>;
+  /** The layout in which the person saw the rows; null when it is out of date (and that was said). */
+  layout(sheet: number, r0: number, r1: number): Seen<number> | null;
+  /** Send a change that goes over `area`, whatever is there. `again`: asked first when the person did not see what that is,
+   *  and this sends it then. */
+  enter(sheet: number, area: CellArea, work: (made: number) => Promise<unknown>, again: (() => void) | undefined): Promise<void>;
   /** The Table with a column among these, or undefined. */
   over(c0: number, c1: number): TableArea | undefined;
   /** Insert rows into a table above the selected ones, as many as they are, or delete those. */
@@ -92,14 +98,14 @@ export class CellTools {
       return;
     }
     if (s.r1 - s.r0 > 100_000 || s.c1 - s.c0 > 500) { host.refuse("Select fewer cells, or one cell under the numbers."); return; }
-    const sheet = host.sheet();
+    const sheet = host.sheet(), aim = host.aim();
     await host.settled();
     if (host.sheet() !== sheet) return;
     const totals = totalsOf(s, host.sums);
     if (!totals.length) { host.refuse("The selected cells hold nothing to add up."); return; }
     if (totals.some((t) => host.over(t.at.c, t.at.c))) { host.refuse("The totals would go into a Table. Leave an empty column in the selection for them."); return; }
     if (totals.some((t) => host.sums.filled(t.at.r, t.at.c))) { host.refuse("The cells for the totals are not empty. Select an empty row or column with the numbers."); return; }
-    if (await host.commit(totals.map((t) => ({ r: t.at.r, c: t.at.c, value: totalFormula(total, t.range) }))))
+    if (await host.commit(totals.map((t) => ({ r: t.at.r, c: t.at.c, value: totalFormula(total, t.range) })), aim))
       host.select({ r0: totals[0].at.r, c0: totals[0].at.c, r1: totals[totals.length - 1].at.r, c1: totals[totals.length - 1].at.c });
     host.focus();
   }
@@ -115,10 +121,9 @@ export class CellTools {
     // A time typed as words would stay words: the part of the day goes in with its format.
     const layout = host.layout(sheet, r, r);
     if (layout === null) return;
-    try {
-      await host.rpc.call("sheet_paste_cells", { sheet, row: r, column: c, layout, cells: [[{ value: String((d.getHours() * 60 + d.getMinutes()) / 1440), style: { num_fmt: "hh:mm" } }]] });
-      await host.refresh();
-    } catch (e) { await host.conflict(e); }
+    const params = { sheet, row: r, column: c, layout, cells: [[{ value: String((d.getHours() * 60 + d.getMinutes()) / 1440), style: { num_fmt: "hh:mm" } }]] };
+    const send = (again?: () => void): Promise<void> => host.enter(sheet, { row: r, column: c, rows: 1, columns: 1 }, (made) => host.rpc.request("sheet_paste_cells", params, { made }), again).catch((e) => host.conflict(e));
+    await send(() => void send());
   }
 
   /** Insert or delete cells: whole rows or columns at once when they are selected, or else ask. */
@@ -157,7 +162,7 @@ export class CellTools {
   }
 
   /** The sort dialog, for the Table under the selection or for the selected cells. */
-  async sort(selected: () => { sheet: number; area: CellArea; layout: number } | null, grow: () => Promise<Range | null>): Promise<void> {
+  async sort(selected: () => { sheet: number; area: CellArea; layout: Seen<number> } | null, grow: () => Promise<Range | null>): Promise<void> {
     const { host } = this, table = host.table(), s = host.selection();
     if (host.over(s.c0, s.c1)) {
       if (!table) return;

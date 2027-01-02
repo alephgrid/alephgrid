@@ -174,6 +174,20 @@ suggested type), so the UI can offer the fix and retry the same upload. `.xlsx` 
 preview the sheets they would add and what will not come across (charts, pivots, macros,
 links, comments, unsupported functions).
 
+Rows get the ids 0, 1, 2 and so on in the order of the file, and order keys from them. For
+Parquet and Arrow files the reader gives the number of each row, so every thread can read and
+write. A window numbers the rows of CSV and JSON files, and puts the import on one thread. A
+Parquet or Arrow file takes the window too in four cases: it has a column named
+`file_row_number`, its path stands for several files, a column says it has fewer values than
+there are rows, or its largest row groups, one for each thread, could take more than a quarter
+of the memory limit. After the import the engine checks that the numbers run from 0 without
+holes. If they do not, it makes the table again with the window.
+
+The file does not tell how much memory the threads need to write the table: text that repeats
+is in it once. So an import that runs out of memory while every thread works is taken back and
+tried once more with the window. An import inside a larger change is refused instead: the first
+read of a linked Table, and an agent's proposal from a read of a data lake.
+
 ## Views
 
 A view is `(table, sort keys, filters)`.
@@ -230,9 +244,10 @@ budget. Requests hold a **lease** on the handle while they use it; sessions only
 and during each operation. Workbooks without meaningful activity for `--idle-timeout` are closed,
 open connections or not. Memory, not threads, bounds how many are open. To make room, unused ones
 are closed, then ones nobody has used for `--make-room-after`; their pages show "paused" and open
-again when used. A space cannot close a workbook of a space that has fewer open. Otherwise a start
-waits in a first-come queue (`--start-queue-timeout`) and then fails with 503. A controlled restart (a new
-profile) hands the ownership lock to the replacement allocation. See COMPUTE.md.
+again when used, or by themselves for a change that still has to be saved. A space cannot close a
+workbook of a space that has fewer open. Otherwise a start waits in a first-come queue
+(`--start-queue-timeout`) and then fails with 503. A controlled restart (a new profile) hands the
+ownership lock to the replacement allocation. See COMPUTE.md.
 
 Deleting a workbook blocks new allocations, stops the live one (draining its work) and renames the
 directory into the trash. Shutdown stops admitting work, drains every allocation within

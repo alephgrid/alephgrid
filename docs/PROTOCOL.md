@@ -40,7 +40,7 @@ the Rust types and are the precise definition of every request, event and result
 { "event": "agents_changed", "origin": 3, "revision": 17 }  // how agents may write changed, or one was stopped or resumed
 { "event": "agent_activity", "connection": "…", "agent": "…", "tool": "read_range", "ok": true, "done": false, "sheet": "Q1", "range": "B2:C9" }  // a call started; again with done: true when it ends
 { "event": "workbook_deleted", "origin": 0 }  // moved to the trash; the server then closes the socket
-{ "event": "workbook_closed", "reason": "idle" | "stopped" | "shutdown" }  // reconnect to reopen
+{ "event": "workbook_closed", "reason": "idle" | "stopped" | "shutdown" | "restarting" }  // reconnect to reopen, and to send again what was not acknowledged
 { "event": "committed", "origin": 3, "revision": 18 }  // a change with nothing to refresh
 { "event": "resync", "revision": 19 }  // refresh what is shown: a broad change, or events dropped for this slow client
 { "event": "progress", "request": 9, "percentage": 41.5 }  // a long request of this connection

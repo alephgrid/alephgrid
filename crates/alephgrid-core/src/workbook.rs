@@ -741,13 +741,33 @@ impl Workbook {
         self.check_type_overrides(path, types, options)?;
         let select = import::file_select(&self.db(), path, types, options).map_err(|e| self.import_error(path, e))?;
         let name = self.unique_table_name(table_name.filter(|n| !n.trim().is_empty()).unwrap_or(&import::suggested_name(&self.name_of_file(path))))?;
-        self.mutating("import", None, |wb| {
-            faults::check("import")?;
-            wb.create_table_from_select(&name, &select).map_err(|e| wb.import_error(path, e))?;
-            wb.place_new_table(&name, &TableSource::file(wb.name_of_file(path)))?;
-            wb.table_info(&name)
-        })
-        .map_err(|e| self.with_misfits(e, path, types, options))
+        // Asked before the change begins, because a failed statement inside it would end it. Two
+        // places import inside a larger change: the first read of a linked Table (`link_source`)
+        // and an agent's proposal from a read of a data lake (`ChangeOp::ImportFile`). There the
+        // server wrote the file itself.
+        let numbered = import::numbered_select(&self.conn, path, types, options);
+        let alone = self.txn_depth == 0;
+        let import = |wb: &mut Self, numbered: Option<&str>| {
+            wb.mutating("import", None, |wb| {
+                faults::check("import")?;
+                wb.create_table_from_select(&name, &select, numbered).map_err(|e| wb.import_error(path, e))?;
+                wb.place_new_table(&name, &TableSource::file(wb.name_of_file(path)))?;
+                wb.table_info(&name)
+            })
+        };
+        let mut done = import(self, numbered.as_deref());
+        // Every thread writes out its own part of the table, and the file does not tell how large
+        // that is: text that repeats is in it once. The failed change is taken back by now, so a
+        // new one can read the file with one thread. Inside a larger change that is not possible,
+        // because the larger change has failed too: there it stays a refusal.
+        if alone && numbered.is_some() && done.as_ref().is_err_and(import::out_of_memory) {
+            let stopped = self.stop.as_ref().is_some_and(|s| s.stopped());
+            if !stopped && !self.table_exists(&name).unwrap_or(true) {
+                eprintln!("alephgrid-core: an import with every thread ran out of memory, so it is tried once more with one thread");
+                done = import(self, None);
+            }
+        }
+        done.map_err(|e| self.with_misfits(e, path, types, options))
     }
 
     /// The refusal of a file, with every value that does not fit the type of the refused column.
@@ -889,12 +909,8 @@ impl Workbook {
     /// [`Workbook::create_table_from_select`]).
     pub(crate) fn create_table_from_user_query(&mut self, name: &str, q: &crate::reads::Expanded, params: &[QueryParam]) -> Result<u64> {
         let cols = self.db().describe_query(q, params)?;
-        let rest = self.renamed_internals(&cols);
-        let sql = format!(
-            "CREATE TABLE {} AS SELECT (row_number() OVER () - 1)::BIGINT AS {ID}, {ID} * {ORD_GAP} AS {ORD}, {rest} FROM (\n{}\n);",
-            ident(name),
-            q.sql
-        );
+        // The query starts on the second line: the lines that errors name are counted from there.
+        let sql = self.create_by_window(name, &cols, &format!("\n{}\n", q.sql));
         let mut stmt = self.conn.prepare(&sql).map_err(|e| crate::reads::user_error(e.into(), q.lines_before + 1))?;
         sqlpolicy::bind(&mut stmt, params)?;
         stmt.raw_execute().map_err(|e| crate::reads::user_error(e.into(), q.lines_before + 1))?;
@@ -903,26 +919,52 @@ impl Workbook {
         Ok(rows)
     }
 
-    /// `*`, or `* RENAME (…)` for source columns that use an internal name.
+    /// ` RENAME (…)` after a `*`, for source columns that use an internal name; else nothing.
     fn renamed_internals(&self, cols: &[Column]) -> String {
         let renames: Vec<String> = cols
             .iter()
             .filter(|c| is_internal(&c.name))
             .map(|c| format!("{} AS {}", ident(&c.name), ident(&self.free_name(cols, c.name.trim_start_matches('_')))))
             .collect();
-        if renames.is_empty() { "*".to_string() } else { format!("* RENAME ({})", renames.join(", ")) }
+        if renames.is_empty() { String::new() } else { format!(" RENAME ({})", renames.join(", ")) }
+    }
+
+    /// The statement that makes the table `name` from `numbered`, a SELECT of the columns `cols`
+    /// and of `number`, the place of each row from 0. Id and order key both come from `number`,
+    /// which no column of `cols` is called: a column of the source that is called like an id
+    /// would be taken before the id itself.
+    fn create_numbered(&self, name: &str, cols: &[Column], numbered: &str, number: &str) -> String {
+        let (n, renamed) = (ident(number), self.renamed_internals(cols));
+        format!("CREATE TABLE {} AS SELECT {n}::BIGINT AS {ID}, {n}::BIGINT * {ORD_GAP} AS {ORD}, * EXCLUDE ({n}){renamed} FROM ({numbered});", ident(name))
+    }
+
+    /// [`Workbook::create_numbered`] for any SELECT: a streaming row_number() keeps its order.
+    fn create_by_window(&self, name: &str, cols: &[Column], select: &str) -> String {
+        let number = self.free_name(cols, "_rf_n");
+        self.create_numbered(name, cols, &format!("SELECT (row_number() OVER () - 1)::BIGINT AS {}, * FROM ({select})", ident(&number)), &number)
     }
 
     /// New table from a SELECT, keeping its row order. Source columns that use an internal
-    /// name are renamed rather than dropped.
-    fn create_table_from_select(&mut self, name: &str, select: &str) -> Result<()> {
+    /// name are renamed rather than dropped. `numbered` is the same SELECT with one more column,
+    /// [`import::FILE_ROW`], that holds the place of each row from 0. With it no window is needed,
+    /// which would put the whole statement on one thread.
+    pub(crate) fn create_table_from_select(&mut self, name: &str, select: &str, numbered: Option<&str>) -> Result<()> {
         let cols = self.db().describe(select)?;
-        let rest = self.renamed_internals(&cols);
-        // A streaming row_number() keeps the source order.
-        self.conn.execute_batch(&format!(
-            "CREATE TABLE {} AS SELECT (row_number() OVER () - 1)::BIGINT AS {ID}, {ID} * {ORD_GAP} AS {ORD}, {rest} FROM ({select});",
-            ident(name)
-        ))?;
+        // A file may have a column of that name itself. Then the reader cannot add its own.
+        let own = cols.iter().any(|c| c.name.eq_ignore_ascii_case(import::FILE_ROW));
+        if let Some(numbered) = numbered.filter(|_| !own) {
+            self.conn.execute_batch(&self.create_numbered(name, &cols, numbered, import::FILE_ROW))?;
+            let t = ident(name);
+            let (rows, first, last): (i64, Option<i64>, Option<i64>) =
+                self.conn.query_row(&format!("SELECT count(*), min({ID}), max({ID}) FROM main.{t}"), [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            // Each file counts its own rows from 0 without holes, so these three tell.
+            if rows == 0 || (first == Some(0) && last == Some(rows - 1)) {
+                return storage::register_table(&self.conn, name, rows);
+            }
+            eprintln!("alephgrid-core: the row numbers of an imported file do not run from 0 without holes, so its rows are read again and counted");
+            self.conn.execute_batch(&format!("DROP TABLE main.{t};"))?;
+        }
+        self.conn.execute_batch(&self.create_by_window(name, &cols, select))?;
         let rows = self.db().count_rows(name)?;
         storage::register_table(&self.conn, name, rows as i64)
     }
@@ -2492,7 +2534,7 @@ impl Workbook {
             let entry = wb.shared.view(id)?;
             let m = wb.db().materialize(&entry)?;
             let select = wb.db().view_select(&m, None)?;
-            wb.create_table_from_select(&name, &select)?;
+            wb.create_table_from_select(&name, &select, None)?;
             let columns: Vec<String> = wb.columns(&name)?.into_iter().map(|c| c.name).collect();
             let labels = crate::labels::of_view(&wb.db(), &m.spec, &columns)?;
             wb.label_new_columns(&name, &labels)?;
