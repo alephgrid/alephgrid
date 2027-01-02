@@ -73,8 +73,13 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   a far cell, its cells are "loading" for a moment. What you typed, pasted or filled there at once replaced
   whatever the cells held, also what somebody else had just entered, and *Delete* cleared it. Now the page knows
   what it read last in each cell. If somebody else changed the cell since, or if it is not empty and was never
-  on your screen, nothing is changed. The page says so and offers *Overwrite*. It does not ask when nobody but
-  you changed the cell.
+  on your screen, nothing is changed. The page says so and offers *Overwrite*. It does not ask about a value that
+  you entered there yourself. It does ask when your own sort, *Remove duplicates* or the Undo of a paste brought
+  something into the cell that you have not seen there.
+  - When several values that you typed in a row cannot be saved, the page asks about the first one. The others
+    are kept in a note, and you can enter them again. Before, only the last question stayed, and the other values
+    were lost.
+  - After *Overwrite* the keyboard is in the cells again. Before, what you typed next went nowhere.
 
 ### Known issues
 
@@ -83,6 +88,18 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - A data table or pivot table with `INDIRECT` or `OFFSET` on the way can keep older numbers, marked as out of date,
   although it could follow: a data table beside a pivot table whose source also uses one of them, and a pivot table
   over a random number that is read through `INDIRECT`. (#478)
+- When somebody else sorts ordinary cells while you have a menu open, the page does not notice it. *Delete row*
+  then deletes the row that stands in that place now. (#481)
+- A paste, a fill or a move of cells replaces what somebody else enters in its cells at the same moment, without a
+  question. Undo brings it back. (#482)
+- *Remove duplicates*, *Split text to columns* and *Group rows* go by the place that you had selected. When somebody
+  else puts in, deletes or moves rows or columns before they are done, they change the cells, or group the rows,
+  that stand there now. (#473)
+- After a value is refused, the status can say "Saved" for a moment, until the message about it is there. (#483)
+- The question with *Overwrite* goes away when another message comes, for example about a copy, or after 16
+  seconds. The value that it was about is then not saved: enter it again. (#484)
+- After you sort ordinary cells, rows far down show their old values for a moment. What you type there is not saved
+  at once. The page asks, and says that somebody else changed the cell, although it was your sort. (#485)
 
 ## 0.7.1-rc.1 - 2027-01-02
 

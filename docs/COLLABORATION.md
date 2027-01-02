@@ -40,7 +40,9 @@ A refusal is a `conflict` error and changes nothing: a request is all or nothing
 refresh. Without `moved`, cells hold values the user did not see. The browser then refreshes,
 shows the other person's value and offers **Overwrite**, which resends the same change without
 its bases. It is still for the same rows: when rows or columns of the sheet were moved since, also by
-the same person, it is not saved, and a note says so.
+the same person, it is not saved, and a note says so. One such question is shown at a time. While it
+is there, the next typed values that are refused go to a note that stays until each of them is entered
+or discarded.
 
 **Different cells never conflict**, even in the same row. **Area changes** (paste, fill, moving
 cells, find and replace, SQL `UPDATE`/`DELETE`) replace what is in their area when they run.
@@ -68,8 +70,29 @@ cell that was never read counts as empty.
   can still change a cell between that look and the change.
 * A selection of more than 100 rows or 32 columns is cleared or filled as a whole, whatever its cells hold. When
   it is cleared, the cells of it that were read before are compared.
+* What this page put into a cell itself is known: an entry, a paste, a fill. A paste of formats alone makes no cell
+  known. Nor does the person's own sort or *Remove duplicates*, which bring there what stood in other cells. Nor
+  does Undo, which brings back what was there before, unless it takes back a value that they typed over a cell
+  that was read. They are asked about what came there that way.
 * The history cannot always tell. When there were 1,000 changes or more since the cell was read, when cells of its
   sheet were moved since, or when somebody changed several cells at once, the person is asked.
+
+**Known issues.**
+
+* A sort of ordinary cells and *Remove duplicates* do not change the `layout`. So when somebody else does one of
+  them while a menu is open, the page does not notice it, and *Delete row* deletes the row that stands in that
+  place now. Changes that send a `base`, such as *Clear contents*, are refused, and the person is asked. (#481)
+* A paste, a fill and a move replace what somebody else enters in their cells at the same moment, without a question.
+  Undo brings it back. (#482)
+* *Remove duplicates*, *Split text to columns* and *Group rows* name a place without the `layout` it was chosen in.
+  When somebody else puts in, deletes or moves rows or columns before they are done, they are for the cells or
+  rows that stand there then. (#473)
+* When a value is refused, the status says "Saved" until the browser has read the cells again and can say why. That
+  takes one more round trip. (#483)
+* A message that comes later takes the place of the question with **Overwrite**, and after 16 seconds the question
+  goes by itself. The value that it was about is then lost. (#484)
+* After the person's own sort, rows far down show their old values until they are read again. What is typed there is
+  refused, and the question says that somebody else changed the cell. (#485)
 
 ## Events, gaps and reconnects
 
