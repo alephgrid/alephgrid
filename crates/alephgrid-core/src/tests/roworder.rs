@@ -17,7 +17,7 @@ const CHUNK: u64 = 1 << 16;
 /// The fault point just before a Table is read to build its index.
 const POINT: &str = "position_index";
 /// The fault point just after a change is committed, before what it took away is forgotten.
-const COMMITTED: &str = "after_commit";
+const COMMITTED: &str = "committed";
 /// The longest wait for another thread. A test that waits this long has failed.
 const LONGEST: Duration = Duration::from_secs(60);
 
