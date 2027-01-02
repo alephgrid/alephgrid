@@ -35,9 +35,11 @@ end, under [Planned](#planned-connected-data-clusters-and-extensions).
   rows 20,000,000–20,000,100 is a range predicate on `_rf_ord` that DuckDB answers from zone maps.
   After inserts or deletes in the middle, a per-table position index (chunks of ~65,536 rows, each
   identified by its lowest `_rf_ord`, with row counts) maps a position to its key with a binary
-  search and one `LIMIT 1 OFFSET k` inside a chunk. Inserting takes keys between the neighbours;
-  when a gap runs out, only a window around the insert point is re-spread. Nothing renumbers the
-  table, so edits addressed by record id stay correct while rows move.
+  search and one `LIMIT 1 OFFSET k` inside a chunk. The index is counted, not sorted: one statement
+  counts the rows in each range of keys, and only a place where very many rows were put between two
+  neighbours is read in order (`roworder/`). Cell edits by record id and rows added at the end need no index.
+  Inserting takes keys between the neighbours; when a gap runs out, only a window around the insert
+  point is re-spread. Nothing renumbers the table, so edits addressed by record id stay correct while rows move.
 * Storage format 9 (`storage.rs` lists every version): `_rf_meta` (format, revision, bound workbook id), `_rf_tables`
   (next id, density, structure generation, `data_rev`: the revision that last changed the table's
   rows, columns or formulas), `_rf_history` (one entry per committed change), `_rf_queries` and
@@ -186,7 +188,9 @@ A view is `(table, sort keys, filters)`.
   positions → ids, then `WHERE _rf_id IN (…)` on the base table. Ties sort by display order.
 * Materializations and position indexes are caches stamped with the table's structure
   generation, read in the same snapshot as the data; a stale one is rebuilt on next use, so a read
-  never mixes an old order with new rows. Unused materializations expire (`--view-ttl`) and are
+  never mixes an old order with new rows. Readers that need the same position index at once share one
+  build. A change never waits for it: it builds its own if it needs one, and shares it after the
+  commit. Unused materializations expire (`--view-ttl`) and are
   rebuilt transparently; scratch tables are dropped when nothing references them.
 * Row inserts or deletes and schema changes make views on that table stale (rebuilt on next use).
   The server broadcasts `table_changed` so other clients refresh. A rename rewrites open

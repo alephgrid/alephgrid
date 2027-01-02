@@ -31,6 +31,17 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **A SQL function or query that needs something Alephgrid does not have says so.** It told you to install an
   extension of the database, which nobody can do here.
 
+### Faster
+
+- **A large Table with deleted or inserted rows shows its first page sooner, and with much less memory.** To find a
+  row by its place, Alephgrid needs to know how many rows stand before it. It sorted the whole Table for that. Now it
+  counts. We timed the database statement alone, on a large machine with 16 processors, on a Table with its rows
+  in stored order: 100 million rows took 0.23 s and 333 MB instead of 0.98 s and 2.8 GB, and 1 billion rows took
+  2.2 s and 2.3 GB instead of 8.9 s and 26.7 GB. These are not times of the whole program, and a laptop has
+  not been measured yet. With a few million rows the gain is small. Windows and agents that ask for the same
+  Table at once now share one count. Editing a cell, adding rows at the end and deleting records by id no longer
+  need it.
+
 ### Known issues
 
 - A data table or pivot table that reads its own results through `INDIRECT` or `OFFSET`, with a random number such
