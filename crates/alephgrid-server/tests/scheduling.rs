@@ -707,7 +707,7 @@ async fn a_view_closes_and_a_stop_is_heard_while_a_long_change_is_open() {
 /// both have ended, while the third runs or waits. The query must be answered before the fourth
 /// read is. This compares two ends and no times, so a slow machine does not change it.
 ///
-/// Expected on the code before the fix: green. It takes 10 to 15 seconds.
+/// Expected on the code before the fix: green. It takes about 8 seconds.
 #[tokio::test(flavor = "multi_thread")]
 async fn overlapping_long_reads_do_not_starve_a_waiting_query() {
     let dir = tempfile::tempdir().unwrap();
