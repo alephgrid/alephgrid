@@ -358,6 +358,8 @@ struct Edges {
     lines: Vec<StepLines>,
     /// Nothing but one change to these lines moved the cells.
     alone: bool,
+    /// The formulas say where the cells are with these lines back, and not without them.
+    along: bool,
     lost: Vec<[Option<Corner>; 2]>,
     whole: Vec<[Corner; 2]>,
     /// There is a lost one that cannot be read.
@@ -375,11 +377,22 @@ impl Edges {
         if !(if l.rows { rows } else { columns }) {
             return false;
         }
-        let corners = [(range.row, range.column), (range.end_row.min(MAX_ROWS), range.end_column)];
+        let mut corners = [(range.row, range.column), (range.end_row.min(MAX_ROWS), range.end_column)];
         let place = |(row, column): (u32, u32)| i64::from(if l.rows { row } else { column });
         let (at, count) = (i64::from(l.at), i64::from(l.count));
         // With several changes the places of the later ones count from those of the first.
         let alone = self.alone && self.lines.len() == 1;
+        if self.along && alone {
+            for corner in &mut corners {
+                if place(*corner) >= at + count {
+                    let moved = if l.rows { &mut corner.0 } else { &mut corner.1 };
+                    *moved -= l.count as u32;
+                } else if place(*corner) >= at {
+                    // None can stand there when it went along.
+                    return true;
+                }
+            }
+        }
         let within = corners.map(|corner| place(corner) >= at && (!alone || place(corner) < at + count));
         if !within[0] && !within[1] {
             return false;
@@ -913,7 +926,9 @@ impl Workbook {
         // Rows and columns that an earlier version took while such a formula stood, and that were put back since.
         let back: Vec<&SheetStep> = flip.others().filter(|o| !o.foot.moved.is_empty() && o.turned_since(at)).collect();
         for other in &back {
-            let Some(edges) = self.diffs_of(other.step)?.and_then(|diffs| self.edges(&diffs, !other.done, back.len() == 1)) else { continue };
+            // An earlier version let what waits go along, up to the last time that it turned the step.
+            let along = other.turns_after(at).filter(|turn| !other.foot.ours(*turn)).last().is_some_and(|turn| other.done_at(turn) == other.done);
+            let Some(edges) = self.diffs_of(other.step)?.and_then(|diffs| self.edges(&diffs, !other.done, back.len() == 1, along)) else { continue };
             if loose.values().any(|formula| edges.lost(&formula.text, |sheet, name| log.names_of(sheet, at).contains(&name.to_lowercase()))) {
                 let (label, again, this) = (&other.label, if other.done { "Undo" } else { "Redo" }, if flip.undo() { "undo" } else { "redo" });
                 return flip.refuse(format!("cells that {reads} may have gone with “{label}”, and nothing tells which. {again} “{label}” first, and {this} this after that"));
@@ -1041,7 +1056,7 @@ impl Workbook {
         if flip.ours() && flip.foot.is_some_and(|f| f.ours(flip.info.step)) {
             return Ok(());
         }
-        let Some(edges) = self.edges(flip.diffs, flip.undo(), true) else { return Ok(()) };
+        let Some(edges) = self.edges(flip.diffs, flip.undo(), true, false) else { return Ok(()) };
         let mut known = self.entered_since(flip)?;
         known.extend(flip.kept().iter().filter_map(|t| if let TextOf::Slot(slot) = t.of { Some(slot) } else { None }));
         let names = self.sheets().every_sheet();
@@ -1058,8 +1073,10 @@ impl Workbook {
     }
 
     /// What tells whether a formula lost an edge with the rows and columns that undoing (`undo`) or redoing a step
-    /// puts back. `None`: it puts none back, or no formula ever lost one. `alone`: nothing else moved the cells.
-    fn edges(&self, diffs: &[StepDiffs], undo: bool, alone: bool) -> Option<Edges> {
+    /// puts back. `None`: it puts none back, or no formula ever lost one. That relies on the list of the sheet with
+    /// the trackers: nothing is ever taken out of it, so a lost one is there as long as the file. `alone`: nothing
+    /// else moved the cells. `along`: the formulas went along when the lines were put back.
+    fn edges(&self, diffs: &[StepDiffs], undo: bool, alone: bool, along: bool) -> Option<Edges> {
         let out = if undo { LineChange::Deleted } else { LineChange::Inserted };
         let lines: Vec<StepLines> = diffs.iter().flat_map(StepDiffs::lines).collect();
         if !lines.iter().any(|l| l.change == out) {
@@ -1076,7 +1093,7 @@ impl Workbook {
                 }
             }
         }
-        (unread || !lost.is_empty()).then_some(Edges { lines, alone, lost, whole, unread })
+        (unread || !lost.is_empty()).then_some(Edges { lines, alone, along, lost, whole, unread })
     }
 
     /// The formulas over Tables that were first entered after the step was last undone or redone. A step that moves
@@ -1216,6 +1233,32 @@ impl Workbook {
 
 #[cfg(test)]
 mod tests {
+    /// Row 2 was deleted. `B2:B3` of now was `B3:B4`, or it lost its edge. In doubt it is lost.
+    #[test]
+    fn a_range_is_healthy_only_when_its_longer_tracker_is_there() {
+        use super::{ends_of, Edges, LineChange, StepLines};
+        let lines = || vec![StepLines { sheet: 1, rows: true, at: 2, count: 1, change: LineChange::Deleted }];
+        let lost = |formula: &str, trackers: &[&str], along: bool, unread: bool| {
+            let ends = || trackers.iter().map(|t| ends_of(t).unwrap());
+            let whole = ends().filter_map(|ends| if let [Some(first), Some(last)] = ends { Some([first, last]) } else { None }).collect();
+            let gone = ends().filter(|ends| ends.contains(&None)).collect();
+            Edges { lines: lines(), alone: true, along, lost: gone, whole, unread }.lost(formula, |_, name| name == "Plan")
+        };
+        let now = "SUM(goods[x],Plan!B2:B3)";
+        assert!(!lost(now, &["Plan!R3C2:R4C2", "Plan!R2C2:R3C2"], false, false));
+        assert!(lost(now, &["Plan!R3C2:R4C2", "#REF!:R2C2"], false, false), "both traces");
+        assert!(lost(now, &["Plan!R2C2:R3C2"], false, false), "neither trace");
+        assert!(lost(now, &["Plan!R3C2:R4C2"], false, true), "a lost one that cannot be read");
+        assert!(lost(now, &["#REF!:R2C2"], false, false));
+        assert!(!lost("SUM(goods[x],Plan!B4:B5)", &["#REF!:R2C2"], false, false), "further down");
+        assert!(!lost("SUM(goods[x],Other!B2:B3)", &["#REF!:R2C2"], false, false), "another sheet");
+        // It went along when the row was put back.
+        let along = "SUM(goods[x],Plan!B3:B4)";
+        assert!(!lost(along, &["Plan!R3C2:R4C2"], true, false));
+        assert!(lost(along, &["#REF!:R2C2"], true, false));
+        assert!(lost(now, &["Plan!R3C2:R4C2"], true, false), "it cannot stand there");
+    }
+
     #[test]
     fn the_corners_in_a_tracker() {
         let corner = |row: u32, column: u32| Some((Some(row), Some(column)));
