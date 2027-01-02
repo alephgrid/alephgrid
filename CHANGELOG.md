@@ -6,6 +6,15 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Fixed
+
+- **Stopping one read could stop another person's read.** When somebody cancelled a query, closed the page or
+  ran out of time, another read of the same workbook could stop with it. Key figures then came back without a
+  value, evidence for a change was shown as not checked, or an agent's tool call failed for no reason. Now only
+  the read that was meant stops. The same could happen to a change that the server made itself, such as storing
+  results of functions, and is fixed too. All reads now wait in one line. When 256 requests for pages and tool
+  calls wait in the whole server, the next one is told to try again shortly.
+
 ## 0.7.1-rc.1 - 2027-01-02
 
 ### Read before upgrading

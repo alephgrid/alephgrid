@@ -129,11 +129,11 @@ and the number of series is fixed. Every counter is present from the first scrap
 | `alephgrid_allocation_start_seconds` | histogram | | request to ready |
 | `alephgrid_allocation_stops_total` | counter | `reason`: deleted, evicted, requested, shutdown, restarting | evicted = idle, or closed to make room |
 | `alephgrid_allocations_lost_total` | counter | | allocations of a previous process marked lost at start |
-| `alephgrid_jobs_waiting` | gauge | `lane`: read, write | jobs queued in open workbooks |
+| `alephgrid_jobs_waiting` | gauge | `lane`: read, write | jobs queued in open workbooks, with the server's own reads |
 | `alephgrid_jobs_running` | gauge | | jobs running |
 | `alephgrid_job_wait_seconds` | histogram | `class`: interactive, bulk; `lane` | time in the workbook's queue |
 | `alephgrid_job_duration_seconds` | histogram | `class`, `lane` | run time (queries, imports, exports, edits, fetches) |
-| `alephgrid_jobs_total` | counter | `class`; `outcome`: ok, failed, cancelled, deadline_exceeded, rejected | rejected = the queue was full |
+| `alephgrid_jobs_total` | counter | `class`; `outcome`: ok, failed, cancelled, deadline_exceeded, rejected | rejected = the queue was full, or too many reads waited in the whole server |
 | `alephgrid_websocket_connections` | gauge | | open sessions |
 | `alephgrid_websocket_connections_total` | counter | | sessions opened |
 | `alephgrid_imports_total` | counter | `result`: ok, failed | file imports |
@@ -582,7 +582,9 @@ upgrading. Before 1.0, a minor version may migrate the storage format (see CHANG
 ### A job is stuck
 
 Bulk jobs (imports, queries, sorts, copies, exports) stop by themselves at `--job-timeout`
-(1 hour by default), interactive requests at `--request-timeout` (30 s).
+(1 hour by default), interactive requests at `--request-timeout` (30 s). Copying a whole workbook
+(a duplicate, a version, a backup) has no such limit, because it takes as long as the disk needs. It
+is only given up after a day and `--job-timeout`.
 
 1. The person who started it cancels it in the UI, or anyone who can edit the workbook calls
    `DELETE /api/workbooks/{id}/jobs/{job}`. Only that job is interrupted. A job stopped by a

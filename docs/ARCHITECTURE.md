@@ -259,6 +259,13 @@ first, bulk jobs that waited 2 s go before them, connections take turns; queues 
 workbook and per connection, jobs have deadlines and can be cancelled. Each connection's unsent
 replies are bounded (backpressure, then disconnect). DuckDB parallelizes each query internally.
 
+Reads that the server makes on a thread of its own (opening a workbook, the checks before an agent's
+change, key figures, copies of a workbook) take their turn among the same jobs
+(`WorkbookHandle::read_blocking`). The workbook's queue is never full for them, and no bulk read
+starts beside one. So nothing uses a reader without a slot. Cancelling a job, or its deadline,
+interrupts that job only, and only while it is on its connection. Two long reads can still take both
+readers: a copy of a large workbook beside a query, for example. Other reads then wait.
+
 ## Security model
 
 * By default (`--auth local`) it binds to `127.0.0.1` with no sign-in: only you can reach it,
