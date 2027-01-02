@@ -471,6 +471,159 @@ test("the question about a typed value goes when a later one is saved in the sam
   await expect(note(page)).toBeHidden();
 });
 
+test("a typed value that is refused is not lost with its question: another message comes before the page has read again what the cell holds", async ({ page }) => {
+  const { ws, line } = await far(page, "theirs 901"), now = () => cells(ws, 901, 1), late: string[] = [];
+  // The page reads this one cell when the value is refused. The answer is kept back.
+  line.retell = (said) => {
+    const { result } = JSON.parse(said);
+    if (result?.row_start !== 900 || result.column_start !== 1) return said;
+    late.push(said);
+    return "{}";
+  };
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "mine");
+  await expect(question(page, why("B901"))).toBeVisible();
+  await goToCell(page, "C901");
+  await paste(page, "p1\np2");
+  await expect(page.locator(".toast", { hasText: "Pasted 2 cells" })).toBeVisible();
+  await expect(note(page)).toContainText("Plan!B901, “mine”. Not saved: B901 is not empty");
+  await expect.poll(() => late.length).toBe(1);
+  // It comes now. The person was told what is there, so the same question does not come again.
+  line.retell = (said) => said;
+  line["page"].send(late[0]);
+  await correct(page, "Plan!B901", "mine");
+  await expect.poll(now).toEqual(["mine"]);
+  await expect(note(page)).toBeHidden();
+  line.release();
+});
+
+for (const [then, act, holds] of [
+  ["Overwrite enters the first one", overwrite, "one"],
+  ["nobody answers the question", (page) => page.clock.fastForward(60_000), "theirs 901"],
+] as [string, Act, string][]) test(`three values typed into one cell at once: the question is about the first one, and the note has only the last one, also when ${then}`, async ({ page }) => {
+  await page.clock.install();
+  const { ws, line } = await far(page, "theirs 901"), now = () => cells(ws, 901, 1);
+  const last = async () => {
+    await expect(note(page)).toContainText("Plan!B901, “three”. Not saved");
+    await expect(note(page)).not.toContainText(/And \d+ more/);
+  };
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  // The first one is answered when all three are typed.
+  line.intercept("sheet_set");
+  await type(page, "one");
+  await expect.poll(() => line.caught?.op).toBe("sheet_set");
+  for (const value of ["two", "three"]) {
+    await page.keyboard.press("ArrowUp");
+    await type(page, value);
+  }
+  line.pass();
+  await last();
+  await expect(question(page, why("B901"))).toBeVisible();
+  expect(await now()).toEqual(["theirs 901"]);
+  line.release();
+  await expect(selected(page)).toHaveAttribute("aria-label", "B902: empty");
+  await act(page);
+  await expect(question(page)).toHaveCount(0);
+  await expect.poll(now).toEqual([holds]);
+  await expect(status(page)).toHaveText("Saved");
+  // The first one is older, so it does not take the place of the last one, and does not come back beside it.
+  await last();
+  await correct(page, "Plan!B901", "three");
+  await expect.poll(now).toEqual(["three"]);
+  await expect(note(page)).toBeHidden();
+  await expect(question(page)).toHaveCount(0);
+});
+
+for (const [when, late] of [["was refused before that", false], ["is refused only after that", true]] as const) test(`Overwrite pressed from another sheet enters the older value, and a newer one of the same cell stays in the note: it ${when}`, async ({ page }) => {
+  const { ws, line } = await far(page, "theirs 901"), now = () => cells(ws, 901, 1);
+  const newer = () => expect(note(page)).toContainText("Plan!B901, “two”. Not saved: B901 is not empty");
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "one");
+  await expect(question(page, why("B901"))).toBeVisible();
+  if (late) line.intercept("sheet_set");
+  await page.keyboard.press("ArrowUp");
+  await type(page, "two");
+  if (late) await expect.poll(() => line.caught?.op).toBe("sheet_set"); else await newer();
+  await tab(page, "Other").click();
+  await expect(open(page)).toHaveText("Other");
+  await overwrite(page);
+  if (late) line.pass();
+  await newer();
+  await expect.poll(now).toEqual(["one"]);
+  await expect(status(page)).toHaveText("Saved");
+  await newer();
+  line.release();
+  // Its sheet is opened again for it. The person knows what they entered there, so nothing is asked.
+  await correct(page, "Plan!B901", "two");
+  await expect(open(page)).toHaveText("Plan");
+  await expect.poll(now).toEqual(["two"]);
+  await expect(note(page)).toBeHidden();
+  await expect(question(page)).toHaveCount(0);
+});
+
+for (const [what, op, setUp] of [
+  ["an ordinary cell", "sheet_set", async (page) => { const { ws, line } = await far(page, "theirs 901"); return { line, now: () => cells(ws, 901, 1) }; }],
+  ["a record", "edit", async (page) => { const { line, records } = await big(page); return { line, now: () => records(901, 1, CITY) }; }],
+] as [string, string, (page: Page) => Promise<{ line: Line; now: () => Promise<unknown[]> }>][]) test(`a value typed into ${what}, and Delete there before the answer: when the value is refused, Delete asks in its turn, and Overwrite clears the cell`, async ({ page }) => {
+  const { line, now } = await setUp(page);
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  line.intercept(op);
+  await type(page, "mine");
+  await expect.poll(() => line.caught?.op).toBe(op);
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Delete");
+  line.pass();
+  // The question is about Delete now: the one about the value went, and the value is in the note.
+  await expect(note(page)).toContainText("B901, “mine”. Not saved: B901 is not empty");
+  await expect(question(page, why("B901"))).toBeVisible();
+  expect(await now()).toEqual(["theirs 901"]);
+  await overwrite(page);
+  await expect.poll(now).toEqual([null]);
+  // Delete came later than the value, so that one is given up.
+  await expect(note(page)).toBeHidden();
+  await expect(question(page)).toHaveCount(0);
+  line.release();
+});
+
+for (const stays of [true, false]) test(`leaving the workbook while the question about a typed value waits asks first, and the value is ${stays ? "still there when the person stays" : "given up when they leave"}`, async ({ page }) => {
+  await page.clock.install();
+  const { ws, line } = await far(page, "theirs 901"), now = () => cells(ws, 901, 1), asked: string[] = [];
+  page.on("dialog", (d) => { asked.push(d.type()); void d.dismiss(); });
+  const toList = () => menuCommand(page, "File", "All workbooks"), gone = () => page.waitForURL((u) => !u.pathname.startsWith("/w/"));
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "mine");
+  await expect(question(page, why("B901"))).toBeVisible();
+  line.release();
+  if (stays) {
+    // The browser asks before the page is closed or read again,
+    await page.evaluate(() => { location.reload(); });
+    await expect.poll(() => asked).toEqual(["beforeunload"]);
+  }
+  // and the page asks on the way to the list of workbooks.
+  await toList();
+  const leave = page.getByRole("alertdialog", { name: "Leave without this entry?" });
+  await expect(leave).toContainText("“mine” in Plan!B901 was not saved");
+  await leave.getByRole("button", { name: stays ? "Cancel" : "Leave anyway" }).click();
+  if (!stays) {
+    await gone();
+    expect(await now()).toEqual(["theirs 901"]);
+    return;
+  }
+  // The question goes by itself, and the value does not.
+  await page.clock.fastForward(60_000);
+  await correct(page, "Plan!B901", "mine");
+  await expect.poll(now).toEqual(["mine"]);
+  // Nothing waits any more, so nothing is asked.
+  await toList();
+  await gone();
+  expect(asked).toEqual(["beforeunload"]);
+});
+
 // ------------------------------------------------------------------ cells that the page reads only when somebody goes there
 
 /** Plan is 3,000 rows long, and somebody else filled the cells from B901 down with `values`. The page reads them only
