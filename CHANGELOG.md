@@ -12,6 +12,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   numbers, and the Table is the same as before. This also holds for the first read of a linked Table. One thread does
   the work, as before, when the file has one row group, when the row groups are large for the memory limit, or when a
   column of the file is named `file_row_number`. The step that reads an Arrow file first still uses one thread.
+  An import that runs out of memory with every thread is tried once more with one. The first read of a linked Table
+  and an agent's import from a data lake are not tried again: they are refused.
 
 ### Fixed
 
