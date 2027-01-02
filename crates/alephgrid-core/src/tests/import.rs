@@ -897,6 +897,54 @@ fn a_file_of_long_text_that_repeats_comes_in_under_a_small_limit() {
     assert_eq!(t.wb.history(0, 10).unwrap().iter().map(|h| h.op.as_str()).collect::<Vec<_>>(), ["import"]);
 }
 
+/// Makes the next import run out of memory in its first try: the limit falls when the import begins,
+/// and is back when another try begins.
+#[cfg(debug_assertions)]
+fn short_of_memory(wb: &Workbook, meanwhile: impl FnOnce() + 'static) {
+    let (low, back) = (wb.conn.try_clone().unwrap(), wb.conn.try_clone().unwrap());
+    crate::faults::run_at("import", move || {
+        low.execute_batch("SET memory_limit = '4MB'").unwrap();
+        meanwhile();
+        crate::faults::run_at("import", move || back.execute_batch("SET memory_limit = '2GB'").unwrap());
+    });
+}
+
+/// The sizes in a file do not tell all that the threads need. An import that runs out of memory with
+/// every thread is taken back and done once more with one.
+#[cfg(debug_assertions)]
+#[test]
+fn an_import_that_runs_out_of_memory_is_tried_once_more_with_a_window() {
+    const ROWS: u64 = 300_000;
+    let mut t = on_disk(8, "2GB");
+    let path = parquet_file(t.dir.path(), "short.parquet", &many_kinds(ROWS), 10_000);
+    short_of_memory(&t.wb, || ());
+    t.wb.import_file(&path, Some("short")).unwrap();
+    let windows: Vec<bool> = made_by(&t.wb, "short").iter().map(|statement| has_window(&t.wb, statement)).collect();
+    assert_eq!(windows, [false, true]);
+    assert_ids_are_places(&t.wb, "short", ROWS);
+    assert_stored_by_id(&t.wb, "short");
+    assert_eq!(t.wb.revision().unwrap(), 1, "the try that failed is no change");
+    assert_eq!(t.wb.list_tables().unwrap().len(), 1);
+
+    // A person who stopped the import meanwhile gets no second try.
+    let stop = std::sync::Arc::new(crate::import::ImportStop::default());
+    let theirs = stop.clone();
+    short_of_memory(&t.wb, move || assert!(theirs.stop()));
+    t.wb.stoppable(&stop, |wb| wb.import_file(&path, Some("stopped"))).unwrap_err();
+    t.wb.conn.execute_batch("SET memory_limit = '2GB'").unwrap();
+    assert_eq!(made_by(&t.wb, "stopped").len(), 1);
+
+    // Inside a larger change the import is refused, and so is the whole change.
+    short_of_memory(&t.wb, || ());
+    let refused = t.wb.mutating("larger", None, |wb| wb.import_file(&path, Some("inside"))).unwrap_err();
+    assert!(crate::import::out_of_memory(&refused), "{refused:#}");
+    t.wb.conn.execute_batch("SET memory_limit = '2GB'").unwrap();
+    assert_eq!(made_by(&t.wb, "inside").len(), 1);
+    assert_eq!((t.wb.revision().unwrap(), t.wb.list_tables().unwrap().len()), (1, 1));
+    t.wb.import_file(&path, Some("after")).unwrap();
+    assert_ids_are_places(&t.wb, "after", ROWS);
+}
+
 /// How long the statement of an import takes with a window and with the file's own row numbers, and
 /// the whole import as it is now (`--ignored --nocapture`).
 #[test]
