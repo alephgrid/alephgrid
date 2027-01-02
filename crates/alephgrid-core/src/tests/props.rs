@@ -16,6 +16,10 @@ enum Op {
     EditRecord(usize, usize, Option<Result<i32, String>>),
     Insert(u64, u64),
     Delete(u64, u64),
+    /// Insert rows, then delete the records at these model indexes (modulo length), as one change.
+    InsertAndDelete(u64, u64, usize, usize),
+    /// Take the position index away, so that the next use works without it.
+    Forget,
     Reopen,
     SortedCheck,
 }
@@ -46,6 +50,8 @@ fn op_strategy(hot: bool) -> impl Strategy<Value = Op> {
         2 => (0usize..64, 0usize..2, value_strategy()).prop_map(|(r, c, v)| Op::EditRecord(r, c, v)),
         3 => (at, 0u64..4).prop_map(|(a, n)| Op::Insert(a, n)),
         2 => (0u64..12, 0u64..4).prop_map(|(a, n)| Op::Delete(a, n)),
+        2 => (0u64..12, 1u64..4, 0usize..64, 0usize..64).prop_map(|(a, n, i, j)| Op::InsertAndDelete(a, n, i, j)),
+        1 => Just(Op::Forget),
         1 => Just(Op::Reopen),
         1 => Just(Op::SortedCheck),
     ]
@@ -70,6 +76,13 @@ fn expected_json(model: &Model) -> Vec<Vec<Value>> {
             ]
         })
         .collect()
+}
+
+/// The records, in order, that [`Op::InsertAndDelete`] deletes once its rows are in `model`.
+fn two_records(model: &Model, i: usize, j: usize) -> Vec<i64> {
+    let n = model.rows.len();
+    let at = std::collections::BTreeSet::from([i % n, j % n]);
+    at.into_iter().map(|p| model.rows[p].0).collect()
 }
 
 fn new_row(model: &mut Model) -> (i64, Row) {
@@ -126,7 +139,13 @@ fn apply_model(model: &mut Model, op: &Op) -> bool {
             model.rows.drain(start..end);
             true
         }
-        Op::Reopen | Op::SortedCheck => true,
+        Op::InsertAndDelete(at, n, i, j) => {
+            apply_model(model, &Op::Insert(*at, *n));
+            let gone = two_records(model, *i, *j);
+            model.rows.retain(|(id, _)| !gone.contains(id));
+            true
+        }
+        Op::Forget | Op::Reopen | Op::SortedCheck => true,
     }
 }
 
@@ -162,6 +181,22 @@ fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
             }
             Op::Insert(at, n) => t.wb.insert_rows(view, *at, *n).map(|_| ()),
             Op::Delete(start, n) => t.wb.delete_rows(view, *start, *n).map(|_| ()),
+            Op::InsertAndDelete(at, n, i, j) => {
+                let mut between = model.clone();
+                apply_model(&mut between, &Op::Insert(*at, *n));
+                let gone = two_records(&between, *i, *j);
+                let m = Mutation { id: None, op: "test", actor: None, summary: "two changes of rows".into() };
+                t.wb.mutate(m, None, |wb| {
+                    wb.insert_rows(view, *at, *n)?;
+                    wb.delete_records(view, 0, &gone)?;
+                    Ok(Value::Null)
+                })
+                .map(|_| ())
+            }
+            Op::Forget => {
+                super::roworder::forget(&t.wb, "t");
+                Ok(())
+            }
             Op::Reopen => {
                 t.reopen();
                 view = t.wb.open_view(spec("t")).unwrap().view_id;
@@ -186,7 +221,7 @@ fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
             }
         };
         prop_assert_eq!(result.is_ok(), expected_ok, "op {:?} result {:?}", op, result.err());
-        let mutating = !matches!(op, Op::Reopen | Op::SortedCheck);
+        let mutating = !matches!(op, Op::Forget | Op::Reopen | Op::SortedCheck);
         if expected_ok {
             apply_model(&mut model, op);
         }

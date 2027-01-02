@@ -235,7 +235,9 @@ impl Workbook {
         }
         tables.sort();
         tables.dedup();
-        self.after_commit.extend(tables.into_iter().map(AfterCommit::ForgetTable));
+        for table in tables {
+            self.once_committed(AfterCommit::ForgetTable(table));
+        }
         self.replace_sheets()?;
         self.load_waiting();
         // The grids go too, with the rows that were still shown.

@@ -48,6 +48,7 @@ mod slicers;
 mod sortlists;
 pub mod tablelook;
 mod rangetable;
+mod roworder;
 pub mod sheetrules;
 pub mod sheetcharts;
 pub mod chartdata;
