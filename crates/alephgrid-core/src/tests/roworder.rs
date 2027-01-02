@@ -375,11 +375,12 @@ fn rows_at_the_edge_of_a_bucket_are_counted_once() {
     }
 }
 
-/// Keys from all over a Table, in many chunks that are not side by side. With 200 such stretches or
-/// fewer each can be counted alone; with more, some of the rows between them are counted too.
+/// Keys from all over a Table, in many chunks. Rows between two of them are read along when they fill
+/// eight chunks or fewer, and the smallest of the wider gaps too when there are more than 200 stretches
+/// without them. Rows read along count for the keys after them, and for no other.
 #[test]
 fn many_keys_far_apart_have_the_right_places() {
-    const ROWS: usize = 20_000;
+    const ROWS: usize = 40_000;
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(&format!("CREATE TABLE main.t AS SELECT i AS _rf_id, i * {ORD_GAP} AS _rf_ord FROM range({ROWS}) r(i) ORDER BY hash(i);")).unwrap();
     let keys = sorted(&conn).unwrap();
@@ -389,11 +390,17 @@ fn many_keys_far_apart_have_the_right_places() {
     let chunk_of = |key: i64| chunks.partition_point(|c| c.0 <= key) - 1;
 
     let even = |n: usize, step: usize| -> Vec<usize> { (0..n).map(|i| i * step).collect() };
-    let growing: Vec<usize> = (0..300).map(|i| i * i / 5).collect();
-    for (what, places, over) in [("200 keys, 100 rows apart", even(200, 100), false), ("300 keys, further and further apart", growing, true), ("500 keys, 40 rows apart", even(500, 40), true)] {
+    let cases: [(&str, Vec<usize>, usize); 4] = [
+        ("200 keys, 100 rows apart", even(200, 100), 200),
+        ("300 keys, further and further apart", (0..300).map(|i| i * i / 5).collect(), 110),
+        ("500 keys, 40 rows apart", even(500, 40), 1),
+        // Over the limit of 200: the wider gaps are left out, and the others are read along.
+        ("300 keys, all far apart", (0..300).map(|i| 90 * i + i * i / 10).collect(), 300),
+    ];
+    for (what, places, far_apart) in cases {
         let plain: Vec<i64> = places.iter().map(|p| keys[*p]).collect();
-        let stretches = 1 + plain.windows(2).filter(|k| chunk_of(k[1]) > chunk_of(k[0]) + 1).count();
-        assert!(if over { stretches > 200 } else { stretches == 200 }, "{what}: {stretches} stretches; the case this test is about");
+        let stretches = 1 + plain.windows(2).filter(|k| chunk_of(k[1]) > chunk_of(k[0]) + 9).count();
+        assert_eq!(stretches, far_apart, "{what}: stretches with more than eight chunks between them; the case this test is about");
         // The keys beside them, and the first key of every third chunk, in no order.
         let firsts = plain.iter().step_by(3).map(|k| chunks[chunk_of(*k)].0);
         let mut more: Vec<i64> = plain.iter().flat_map(|k| [k + 1, *k, k - 1]).chain(firsts).collect();

@@ -505,24 +505,49 @@ fn time_to_place_many_records() {
     }
 }
 
-/// The rows each scan of a plan read, from its JSON.
-fn scanned(step: &Value, out: &mut Vec<u64>) {
-    match step {
-        Value::Array(steps) => steps.iter().for_each(|s| scanned(s, out)),
-        Value::Object(fields) => {
-            let below = fields.get("children").filter(|c| c.as_array().is_some_and(|c| !c.is_empty()));
-            match below {
-                Some(steps) => scanned(steps, out),
-                None => out.extend(["operator_rows_scanned", "rows_scanned"].iter().find_map(|k| fields.get(*k)?.as_u64())),
-            }
-        }
-        _ => {}
-    }
+/// Run `sql` with its plan, in this form.
+fn plan_of(wb: &Workbook, form: &str, sql: &str) -> String {
+    let rows = wb.raw_query(&format!("EXPLAIN ({form}) {sql}")).unwrap();
+    let Some(duckdb::types::Value::Text(plan)) = rows[0].last() else { panic!("{rows:?}") };
+    plan.clone()
 }
 
-/// The same with 50 million rows, where 200 spread records lie in 200 chunks with others between them.
-/// Prints how many rows each part of that statement read, and the plan of its first three parts. Run
-/// by hand: `cargo test -p alephgrid-core --lib time_to_place_records_far_apart -- --ignored --nocapture`
+/// The rows each scan of a Table read when `sql` ran. Every statement asked about here has one.
+#[track_caller]
+fn scanned(wb: &Workbook, sql: &str) -> Vec<u64> {
+    fn walk(part: &Value, out: &mut Vec<u64>) {
+        match part {
+            Value::Array(parts) => parts.iter().for_each(|p| walk(p, out)),
+            Value::Object(fields) => {
+                if fields.get("type").and_then(Value::as_str) == Some("TABLE_SCAN") {
+                    out.push(fields["rows_scanned"].as_u64().expect("a scan says how many rows it read"));
+                }
+                fields.values().for_each(|p| walk(p, out));
+            }
+            _ => {}
+        }
+    }
+    let plan = plan_of(wb, "ANALYZE, FORMAT json", sql);
+    let mut out = Vec::new();
+    walk(&serde_json::from_str(&plan).unwrap(), &mut out);
+    assert!(!out.is_empty(), "no scan found in the plan: {}", plan.chars().take(2_000).collect::<String>());
+    out
+}
+
+/// The measurement below goes by what this reads from a plan.
+#[test]
+fn the_scans_of_a_plan_are_found() {
+    let (t, _) = fresh(100_000);
+    let below = |n: u64| format!("SELECT count(*) FROM main.t WHERE _rf_ord < {}", n as i64 * crate::storage::ORD_GAP);
+    let read = scanned(&t.wb, &format!("{} UNION ALL {}", below(10), below(90_000)));
+    assert_eq!(read.len(), 2, "one scan for each part: {read:?}");
+    assert!(read.iter().all(|n| (10..=100_000).contains(n)) && read.iter().any(|n| *n >= 90_000), "{read:?}");
+}
+
+/// The same with 50 million rows. There 20 spread records have some 37 chunks between each two, so each
+/// is counted in a part of its own that reads only the rows near it. Of 200 the gaps are small enough to
+/// read along. Prints what both statements read, and the plan of the first three parts of the one for 20.
+/// Run by hand: `cargo test -p alephgrid-core --lib time_to_place_records_far_apart -- --ignored --nocapture`
 ///
 /// The Table has one column of its own, and the engine gets 1 GB of memory. The three columns are 1.2 GB
 /// before they are compressed, and the file is far smaller.
@@ -533,28 +558,26 @@ fn time_to_place_records_far_apart() {
     let mut t = TempWb::new();
     t.wb.configure(&[("memory_limit", "1GB".into())]).unwrap();
     with_a_hole(&mut t, MANY, &format!("SELECT i AS n FROM range({MANY}) r(i)"));
-    for (n, spread) in [(1, false), (200, false), (200, true), (10_000, true)] {
+    for (n, spread) in [(1, false), (200, false), (20, true), (200, true), (10_000, true)] {
         time_places(&t, MANY, n, spread);
     }
 
     let index = t.wb.db().index("t").unwrap();
-    let places = some_places(MANY, 200, true);
-    let chunks: Vec<u64> = index.chunks().iter().scan(0, |start, c| { let at = *start; *start += c.1; Some(at) }).collect();
-    let touched: Vec<usize> = places.iter().map(|p| chunks.partition_point(|s| s <= p)).collect();
-    assert!(touched.windows(2).all(|c| c[1] > c[0] + 1), "no two records lie in chunks side by side: the case this test is about");
-    let keys: Vec<i64> = places.iter().map(|p| index.ord_at(&t.wb.conn, "t", *p).unwrap()).collect();
     log_statements(&t.wb);
-    let statements = ran(&t.wb, || assert_eq!(index.positions(&t.wb.conn, "t", &keys).unwrap(), places));
-    let sql = statements.iter().max_by_key(|s| s.len()).unwrap();
-    let explain = |how: &str, sql: &str| -> String {
-        let rows = t.wb.raw_query(&format!("EXPLAIN ({how}) {sql}")).unwrap();
-        let Some(duckdb::types::Value::Text(plan)) = rows[0].last() else { panic!("{rows:?}") };
-        plan.clone()
-    };
-    let (mut read, at) = (Vec::new(), Instant::now());
-    scanned(&serde_json::from_str(&explain("ANALYZE, FORMAT json", sql)).unwrap(), &mut read);
-    println!("{} statements; the longest, run once with its plan: {:.1} ms", statements.len(), at.elapsed().as_secs_f64() * 1e3);
-    println!("{} scans read {} of {MANY} rows; at least {:?} and at most {:?} each", read.len(), read.iter().sum::<u64>(), read.iter().min(), read.iter().max());
-    let first: Vec<&str> = sql.split(" UNION ALL ").take(3).collect();
-    println!("the plan of its first parts:\n{}", explain("ANALYZE", &first.join(" UNION ALL ")));
+    for n in [20, 200] {
+        let places = some_places(MANY, n, true);
+        let keys: Vec<i64> = places.iter().map(|p| index.ord_at(&t.wb.conn, "t", *p).unwrap()).collect();
+        let statements = ran(&t.wb, || assert_eq!(index.positions(&t.wb.conn, "t", &keys).unwrap(), places));
+        let sql = statements.iter().max_by_key(|s| s.len()).unwrap();
+        let parts: Vec<&str> = sql.split(" UNION ALL ").collect();
+        let read = scanned(&t.wb, sql);
+        let total: u64 = read.iter().sum();
+        println!("{n} records spread over the Table: {} statements; the longest has {} parts, and its {} scans read {total} of {MANY} rows, {:?} to {:?} each", statements.len(), parts.len(), read.len(), read.iter().min().unwrap(), read.iter().max().unwrap());
+        assert_eq!(read.len(), parts.len(), "one scan for each part");
+        if n == 20 {
+            println!("the plan of its first parts:\n{}", plan_of(&t.wb, "ANALYZE", &parts[..parts.len().min(3)].join(" UNION ALL ")));
+            // A chunk has at most about 131,000 rows, and a few more are read around it.
+            assert!(read.iter().all(|r| *r <= 200_000), "each part reads only its own range: {read:?}");
+        }
+    }
 }
