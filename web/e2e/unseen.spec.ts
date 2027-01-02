@@ -728,6 +728,118 @@ for (const stays of [true, false]) test(`leaving the workbook while the question
   expect(asked).toEqual(["beforeunload"]);
 });
 
+// ------------------------------------------------------------------ Undo, before the person knows that an entry was refused
+
+/** The message of an Undo or a Redo, whatever became of it. */
+const flipped = (page: Page) => page.locator(".toast").filter({ hasText: /undone|redone/i });
+const UNDO = "ControlOrMeta+z", REDO = "ControlOrMeta+Shift+z";
+
+// Undo is for what was entered just before it. When that is refused it is not there, and nothing older goes in its place.
+// The cell C2 gets a value first. Then something is entered in B901, which is not empty, and nobody saw that.
+for (const [what, op, entry, act, undo, setUp] of [
+  ["a typed value", "sheet_set", "one", (page) => type(page, "one"), (page) => page.keyboard.press(UNDO), "a cell"],
+  ["a typed value, in the menu", "sheet_set", "one", (page) => type(page, "one"), (page) => menuCommand(page, "Edit", /^Undo/), "a cell"],
+  ["Delete", "sheet_set", null, (page) => page.keyboard.press("Delete"), (page) => page.keyboard.press(UNDO), "a cell"],
+  ["a typed value of a record", "edit", "one", (page) => type(page, "one"), (page) => page.keyboard.press(UNDO), "a record"],
+] as [string, string, string | null, Act, Act, string][]) test(`Undo chosen while ${what} is being saved, which is refused then: what this person entered before that stays`, async ({ page }) => {
+  let line: Line, before: () => Promise<unknown[]>, there: () => Promise<unknown[]>;
+  if (setUp === "a cell") {
+    const all = await far(page, "theirs 901");
+    line = all.line; before = () => cells(all.ws, 2, 1, { column: C }); there = () => cells(all.ws, 901, 1);
+  } else {
+    const all = await big(page);
+    line = all.line; before = () => all.records(2, 1, NOTE); there = () => all.records(901, 1, CITY);
+  }
+  await goToCell(page, "C2");
+  await type(page, "keep");
+  await expect.poll(before).toEqual(["keep"]);
+  await expect(status(page)).toHaveText("Saved");
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  line.intercept(op);
+  await act(page);
+  await expect.poll(() => line.caught?.op).toBe(op);
+  await undo(page);
+  line.pass();
+  await expect(flipped(page)).toBeVisible();
+  expect(await before()).toEqual(["keep"]);
+  await expect(flipped(page)).toContainText("Nothing was undone");
+  expect(await there()).toEqual(["theirs 901"]);
+  if (entry) await expect(note(page)).toContainText(`B901, “${entry}”. Not saved: B901 is not empty`);
+  line.release();
+  // The person knows now, so the next Undo is for the step before.
+  await page.keyboard.press(UNDO);
+  await expect.poll(before).toEqual([null]);
+});
+
+test("Redo pressed while a typed value is being saved, which is refused then: what this person took back before that stays away", async ({ page }) => {
+  const { ws, line } = await far(page, "theirs 901"), before = () => cells(ws, 2, 1, { column: C });
+  line.release();
+  await goToCell(page, "C2");
+  await type(page, "keep");
+  await expect.poll(before).toEqual(["keep"]);
+  await page.keyboard.press(UNDO);
+  await expect.poll(before).toEqual([null]);
+  await goToCell(page, "C2");
+  await expect(selected(page)).toHaveAttribute("aria-label", "C2: empty");
+  await expect(flipped(page)).toHaveCount(0);
+  line.hold();
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  line.intercept("sheet_set");
+  await type(page, "one");
+  await expect.poll(() => line.caught?.op).toBe("sheet_set");
+  await page.keyboard.press(REDO);
+  line.pass();
+  await expect(flipped(page)).toBeVisible();
+  expect(await before()).toEqual([null]);
+  await expect(flipped(page)).toContainText("Nothing was redone");
+  expect(await cells(ws, 901, 1)).toEqual(["theirs 901"]);
+  await expect(note(page)).toContainText("B901, “one”. Not saved: B901 is not empty");
+  line.release();
+});
+
+test("Undo pressed while a text is being saved that its column refuses then: the value entered before that stays", async ({ page }) => {
+  const { line, now } = await costs(page);
+  await type(page, "5");
+  await expect.poll(now).toEqual([5, 20, 30]);
+  await expect(status(page)).toHaveText("Saved");
+  await page.keyboard.press("ArrowUp");
+  line.intercept("edit");
+  await type(page, "abc");
+  await expect.poll(() => line.caught?.op).toBe("edit");
+  await page.keyboard.press(UNDO);
+  line.pass();
+  await expect(flipped(page)).toBeVisible();
+  expect(await now()).toEqual([5, 20, 30]);
+  await expect(flipped(page)).toContainText("Nothing was undone");
+});
+
+// What was saved is taken back as ever.
+for (const both of [false, true]) test(`Undo pressed while ${both ? "two values are being saved, of which the first is refused, takes back the second" : "a value is being saved takes back that one"}, and nothing else`, async ({ page }) => {
+  const { ws, line } = await far(page, "theirs 901");
+  const now = async () => [...await cells(ws, 2, 1, { column: C }), ...await cells(ws, 901, 1), ...await cells(ws, 901, 1, { column: D })];
+  await goToCell(page, "C2");
+  await type(page, "keep");
+  await expect.poll(now).toEqual(["keep", "theirs 901", null]);
+  await goToCell(page, both ? "B901" : "D901");
+  await unread(page, both ? "B901" : "D901");
+  line.intercept("sheet_set");
+  if (both) {
+    await type(page, "one");
+    for (const key of ["ArrowUp", "ArrowRight", "ArrowRight"]) await page.keyboard.press(key);
+  }
+  await type(page, "two");
+  await expect.poll(() => line.caught?.op).toBe("sheet_set");
+  await page.keyboard.press(UNDO);
+  line.pass();
+  await expect(flipped(page)).toContainText("Edit undone");
+  expect(line.sent.flatMap((x) => x.inputs ?? []).map((x) => x.value)).toEqual(both ? ["keep", "one", "two"] : ["keep", "two"]);
+  expect(await now()).toEqual(["keep", "theirs 901", null]);
+  if (both) await expect(note(page)).toContainText("Plan!B901, “one”. Not saved: B901 is not empty");
+  line.release();
+});
+
 // ------------------------------------------------------------------ cells that the page reads only when somebody goes there
 
 /** Plan is 3,000 rows long, and somebody else filled the cells from B901 down with `values`. The page reads them only
