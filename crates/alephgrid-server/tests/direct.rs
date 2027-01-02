@@ -629,7 +629,7 @@ async fn a_pivot_does_not_show_masked_values() {
     let id = {
         let lease = server.state.get(&wb).unwrap();
         let name = "Cells".to_string();
-        lease.with_reader(move |r| {
+        lease.read_blocking(alephgrid_server::state::ReadFor::server(), move |r| {
             let sheets = r.sheets();
             let index = sheets.list().iter().find(|s| s.name == name).unwrap().index;
             sheets.sheet_id(index)

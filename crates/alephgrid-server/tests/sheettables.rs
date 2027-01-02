@@ -458,7 +458,7 @@ async fn issue_309_a_fetch_while_results_are_stored_has_marks_or_the_new_values(
         let (go_on, may) = std::sync::mpsc::channel::<()>();
         let own = h.clone();
         let store = tokio::task::spawn_blocking(move || {
-            let results = own.with_reader(|r| r.waiting_results()).unwrap().expect("the largest waits");
+            let results = own.read_blocking(alephgrid_server::state::ReadFor::server(), |r| r.waiting_results()).unwrap().expect("the largest waits");
             own.with_engine(move |wb| {
                 alephgrid_core::faults::run_at("set_waiting", move || {
                     there.send(()).unwrap();
