@@ -70,7 +70,7 @@ impl Book {
     }
 
     fn marked(&self, cell: &str) -> bool {
-        self.t.wb.sheets().fetch(self.calc, 0, 20, 20).unwrap().stale.contains(&at(cell))
+        self.t.wb.sheets().fetch(self.calc, 0, 90, 20).unwrap().stale.contains(&at(cell))
     }
 
     fn make(&mut self) -> anyhow::Result<()> {
