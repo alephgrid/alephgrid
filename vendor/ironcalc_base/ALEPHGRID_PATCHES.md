@@ -375,6 +375,15 @@ Regression: `sheet_data/test.rs` (`bounds_follow_every_change`, `bounds_are_not_
 
 Check: run `cargo build -p alephgrid-server` twice; the second run compiles nothing.
 
+2 January 2027: the script now watches `HEAD` only. `refs` and `packed-refs` belong to the whole repository,
+not to one worktree, so a commit, a fetch or a tag in any worktree built the engine, the core and the server
+again in every other one. `HEAD` changes when another branch or commit is checked out. After a new commit on
+the same branch `INFO("release")` can name the commit before it until the next full build; a release is built
+from a fresh checkout of its tag and is exact.
+
+Check: build, make a commit on another branch of the same repository, build again; the second run compiles
+nothing.
+
 ## Sheet ids are not used twice (25 December 2026)
 
 - `sheet_ids.rs`, `model.rs`, `new_empty.rs`: the model remembers the highest id a sheet ever had, and a new
