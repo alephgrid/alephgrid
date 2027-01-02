@@ -69,6 +69,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     sheet again, and read it when it is back. If one of them was changed since, Undo of the new name is refused.
   - When a deleted sheet cannot come back because another one has its name, the message names the step to undo
     first. If you rename the other sheet by hand instead, formulas that say this name go on reading that sheet.
+    The sheet does not come back either when another one had its name since, was deleted too, and formulas may
+    have read that one.
   - **Steps of earlier versions say less.** They do not say which formulas named a sheet before it got its name,
     or which formulas over a Table read a cell before another one was pasted over it. This version looks for
     that in the other undo steps, and refuses when they do not tell. The exception: a formula named a sheet that

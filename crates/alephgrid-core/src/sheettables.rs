@@ -215,6 +215,11 @@ pub(crate) fn home_of(conn: &Connection, table: &str) -> Result<Option<Home>> {
     Ok(homes(conn)?.into_iter().find(|h| h.table == table))
 }
 
+/// Whether a sheet shows a Table.
+pub(crate) fn has_tables(conn: &Connection, sheet_id: u32) -> Result<bool> {
+    Ok(homes(conn)?.iter().any(|h| h.sheet_id == sheet_id))
+}
+
 fn add_home(conn: &Connection, table: &str, sheet_id: u32, source: &TableSource) -> Result<()> {
     let view = ViewSpec { table: table.to_string(), ..Default::default() };
     conn.execute(

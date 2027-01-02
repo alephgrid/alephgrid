@@ -3105,6 +3105,29 @@ impl<'a> Model<'a> {
         Ok(formula_index)
     }
 
+    /// Alephgrid patch: a cell gets one of the formulas of its sheet, by its number. See `waiting`.
+    pub(crate) fn set_cell_with_shared_formula(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        formula_index: i32,
+    ) -> Result<(), String> {
+        self.prepare_cell_for_user_input(sheet, row, column)?;
+        let style = self.get_cell_style_index(sheet, row, column)?;
+        let formulas = self.parsed_formulas.get(sheet as usize);
+        let Some((_, result)) = formulas.and_then(|f| f.get(formula_index as usize)) else {
+            return Err(format!("There is no formula {formula_index} on this sheet"));
+        };
+        let is_dynamic = !matches!(result, StaticResult::Scalar);
+        let worksheet = self.workbook.worksheet_mut(sheet)?;
+        if is_dynamic {
+            worksheet.set_cell_with_dynamic_formula(row, column, formula_index, style, 1, 1)
+        } else {
+            worksheet.set_cell_with_formula(row, column, formula_index, style)
+        }
+    }
+
     // FIXME
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_cell_with_array_formula(

@@ -26,6 +26,7 @@ use ironcalc::base::new_empty::copy_name;
 use ironcalc::base::{Along, NameGiven, StepCell, StepDiffs, StepSheet};
 
 use crate::comesback::{ranges_of, sheets_named, Flip};
+use crate::links::cells_read;
 use crate::model::Conflict;
 use crate::steps::{sheet_steps, Footprint, SheetStep};
 use crate::storage;
@@ -527,6 +528,11 @@ impl<'l> Log<'l> {
         past.reads(says, name, (&was, &is), own, |at| Ok(self.whole()?.gone(at)), reads)
     }
 
+    /// The sheets that had this name at some time since `revision`.
+    fn had(&self, name: &str, revision: u64) -> BTreeSet<u32> {
+        self.past.since(revision).flat_map(|turn| [called(&turn.before, name), called(&turn.play().0, name)]).flatten().collect()
+    }
+
     /// Every name that a sheet had since `revision`, in lowercase.
     pub(crate) fn names_of(&self, sheet: u32, revision: u64) -> BTreeSet<String> {
         let had = self.past.since(revision).map(|turn| &turn.before).chain([&self.past.now]);
@@ -658,6 +664,7 @@ impl Workbook {
     /// Refused when nothing tells it.
     pub(crate) fn goes_along<'f>(&self, flip: &Flip, foot: &'f Footprint) -> Result<Vec<Along<'f>>> {
         let changes = changes_of(flip.diffs);
+        self.expect_readers_known(flip, &changes)?;
         let renames = renames(&changes, flip.undo());
         if renames.is_empty() {
             return Ok(Vec::new());
@@ -672,6 +679,39 @@ impl Workbook {
             false => self.goes_as_before(flip, rename, &gone),
         });
         each.collect()
+    }
+
+    /// What reads a sheet waits for it when it is deleted. Another sheet that has the name for a time is read
+    /// instead, and what reads it follows its cells. When that one goes too, all of this waits on, and so does
+    /// what read only the second sheet, under the same name. The first sheet cannot come back then.
+    fn expect_readers_known(&self, flip: &Flip, changes: &[StepSheet]) -> Result<()> {
+        let brings = |change: &StepSheet| match change {
+            StepSheet::Removed { .. } => flip.undo(),
+            StepSheet::Added { .. } | StepSheet::Copied { .. } => !flip.undo(),
+            StepSheet::Renamed { .. } => false,
+        };
+        if !changes.iter().any(brings) {
+            return Ok(());
+        }
+        let log = Log::new(self, flip)?;
+        for (sheet, then) in log.comes() {
+            let Some(Some(name)) = then.get(&sheet) else { continue };
+            let mut others = log.had(name, flip.info.last);
+            others.remove(&sheet);
+            if others.is_empty() || !self.says(name)? {
+                continue;
+            }
+            for other in flip.others().filter(|o| o.turned_since(flip.info.last)) {
+                let went_along = !other.foot.moved.is_disjoint(&others) || {
+                    let changes = self.diffs_of(other.step)?.map(|diffs| changes_of(&diffs)).unwrap_or_default();
+                    renames(&changes, !other.done).iter().any(|r| !r.added && others.contains(&r.sheet) && same(r.gets, name))
+                };
+                if went_along {
+                    bail!(Conflict::values(format!("{}: another sheet was called “{name}” since (“{}”), and formulas that read “{name}” may mean that one; nothing was changed", flip.what, other.label)));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// All but what the step kept. Refused when that was changed since.
@@ -749,13 +789,20 @@ impl Workbook {
         flip.diffs.iter().any(|d| sheets.step_formulas(d, flip.undo()).iter().any(|f| names(&f.text, name)))
     }
 
-    /// Whether a formula or a name that is there says the name of a sheet. Of the formulas over Tables only one
-    /// with a range can wait for a sheet.
+    /// Whether a formula or a name that is there says the name of a sheet. No sheet can be deleted while a
+    /// formula over Tables reads a single cell of it. So only one with a range can wait, or one that became a
+    /// formula over Tables when the sheet of a Table got the name.
     fn says(&self, name: &str) -> Result<bool> {
         if self.sheets().any_formula(|text| names(text, name)) {
             return Ok(true);
         }
-        Ok(storage::table_cells(&self.conn)?.iter().any(|c| self.stands(c.slot) && ranges_of(&c.formula).iter().any(|r| same(&r.sheet, name))))
+        let sheet = self.sheets().every_sheet().into_iter().find(|(_, called)| same(called, name)).map(|(sheet, _)| sheet);
+        let of_a_table = match sheet {
+            Some(sheet) => crate::sheettables::has_tables(&self.conn, sheet)?,
+            None => false,
+        };
+        let says = |text: &str| ranges_of(text).iter().any(|r| same(&r.sheet, name)) || of_a_table && cells_read(text).iter().any(|c| same(&c.sheet, name));
+        Ok(storage::table_cells(&self.conn)?.iter().any(|c| self.stands(c.slot) && says(&c.formula)))
     }
 }
 

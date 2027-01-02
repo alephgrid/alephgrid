@@ -177,6 +177,32 @@ fn cells_that_share_a_formula_part() {
     assert_eq!(model.get_cell_content(1, 3, 2).unwrap(), "=Other!A3+1");
 }
 
+/// The host puts a reference of its own in the place of a formula that reads one of its Tables, and no step
+/// says so. The formula comes back, also one that fills cells below it.
+#[test]
+fn a_formula_that_the_host_replaced() {
+    let mut model = book();
+    let two = "=Report!A1:A2*2";
+    step(&mut model, |m| m.set_user_input(2, 1, 4, two).unwrap());
+    step(&mut model, |m| m.delete_sheet(0).unwrap());
+    let (renamed, given) = step(&mut model, |m| m.rename_sheet(0, "Report").unwrap());
+    let host = model.ensure_unrecorded_sheet("_rf_links").unwrap();
+    model.set_unrecorded_input(host, 1, 1, "5").unwrap();
+    model.set_unrecorded_input(host, 2, 1, "6").unwrap();
+    for (row, column) in [(1, 1), (3, 1), (2, 2)] {
+        model.set_unrecorded_input(1, row, column, "=_rf_links!$A$1").unwrap();
+    }
+    model.set_unrecorded_input(1, 1, 4, "=_rf_links!$A$1:$A$2").unwrap();
+    assert_eq!(model.get_formatted_cell_value(1, 2, 4).unwrap(), "6");
+
+    let along = [Along::But(&given[0])];
+    model.replay_step(&renamed, true, &along).unwrap();
+    assert_eq!(front(&model), as_typed());
+    assert_eq!(model.get_cell_content(1, 1, 4).unwrap(), two);
+    assert_eq!(model.get_formatted_cell_value(1, 2, 2).unwrap(), "#REF!");
+    assert_eq!(model.get_formatted_cell_value(1, 2, 4).unwrap(), "");
+}
+
 /// The host looks at its own steps first. Something that it missed is an error, and no wrong formula.
 #[test]
 fn what_was_changed_since_is_an_error() {

@@ -481,6 +481,9 @@ impl<'a> Model<'a> {
             along,
         };
         renaming.expect_names(&self.workbook.defined_names)?;
+        if let Along::But(given) = along {
+            self.waiting_formulas_back(given)?;
+        }
 
         // Parse all formulas with the old name
         // All internal formulas are R1C1

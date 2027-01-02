@@ -527,6 +527,9 @@ Regression: `test/user_model/test_formula_print.rs`; alephgrid-core `tests::form
   and defined names). It also takes what goes along (`Along`): every reference to the sheet, all but those of a
   `NameGiven`, or nothing. Cells that share a formula no longer do when only some of them go along.
   `rename_sheet_by_index` does what it did.
+- `waiting.rs`, `model.rs`: the host puts a reference to a sheet of its own in the place of a formula that reads a
+  Table, outside the undo history. A formula that waits becomes one when the sheet of a Table gets the name. Before the
+  name goes back, its cell gets the formula again that it held, by its number (`set_cell_with_shared_formula`).
 - `user_model/steps.rs`: `UserModel::take_names_given` gives what the new names of a change told. `replay_step` takes an
   `Along` for each new name of the step, and returns what each told this time. Alephgrid keeps that with the step, so
   undoing a new name leaves a formula alone that waits for a deleted sheet.

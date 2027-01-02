@@ -267,6 +267,33 @@ fn is_name(waiting: &WaitingName, name: &DefinedName) -> bool {
 }
 
 impl Model<'_> {
+    /// The host puts a reference to one of its own sheets in the place of a formula that reads one of its
+    /// Tables, and no step says so. What waits does that as soon as the sheet of a Table gets the name. Before
+    /// the name goes, the cells get their formulas back, which are still among those of their sheet.
+    pub(crate) fn waiting_formulas_back(&mut self, given: &NameGiven) -> Result<(), String> {
+        for waiting in &given.formulas {
+            let mut sheets = self.workbook.worksheets.iter().zip(0..);
+            let Some((worksheet, sheet)) = sheets.find(|(w, _)| w.sheet_id == waiting.sheet) else {
+                continue;
+            };
+            if worksheet.name.starts_with(HOST_SHEETS) {
+                continue;
+            }
+            let by_the_host = |(row, column): &(i32, i32)| {
+                let number = worksheet.cell(*row, *column).and_then(|cell| cell.get_formula());
+                let text = number.and_then(|f| worksheet.shared_formulas.get(usize::try_from(f).ok()?));
+                text.is_some_and(|text| text.starts_with(HOST_SHEETS))
+            };
+            let cells = waiting.cells.iter();
+            let cells = cells.flat_map(|(row, column, rows)| (*row..row + rows).map(|row| (row, *column)));
+            let cells: Vec<(i32, i32)> = cells.filter(by_the_host).collect();
+            for (row, column) in cells {
+                self.set_cell_with_shared_formula(sheet, row, column, waiting.formula as i32)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Gives sheets other names in what the defined names of a sheet say (`of`, its stable id). `called` has
     /// the name that is there and the one to take its place. They change all at once, so two of them can
     /// change places.
