@@ -740,10 +740,11 @@ async fn overlapping_long_reads_do_not_starve_a_waiting_query() {
     expect_every_figure(status, &answer, value);
     let fourth = read_figures(&server, &wb);
     // At the same time: the answer is noted when it comes, and the fifth read asked for at once.
-    let ((reply, answered), fifth) = tokio::join!(async { (ws.reply(query).await.unwrap(), Instant::now()) }, async {
+    let ((reply, answered), (fifth,)) = tokio::join!(async { (ws.reply(query).await.unwrap(), Instant::now()) }, async {
         let (status, answer, _) = third.await.unwrap();
         expect_every_figure(status, &answer, value);
-        read_figures(&server, &wb)
+        // In a tuple: it is not waited for here.
+        (read_figures(&server, &wb),)
     });
     assert_eq!(reply["result"]["rows"], json!([[42]]), "{reply}");
     let (status, answer, ended) = fourth.await.unwrap();
