@@ -35,7 +35,7 @@ impl Piece {
 }
 
 /// The condition for keys from `lo` to `hi`.
-fn between(lo: i64, hi: i64) -> String {
+pub(super) fn between(lo: i64, hi: i64) -> String {
     match (lo, hi) {
         (i64::MIN, i64::MAX) => "TRUE".into(),
         (i64::MIN, _) => format!("{ORD} <= {hi}"),

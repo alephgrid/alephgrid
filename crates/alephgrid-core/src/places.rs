@@ -123,7 +123,7 @@ impl Reader {
                     continue;
                 }
                 if !p.records.is_empty() {
-                    let rows = self.view_places(table, &p.records)?;
+                    let rows: Vec<i64> = self.view_places(table, &p.records)?.into_iter().flatten().collect();
                     if rows.is_empty() {
                         continue;
                     }
@@ -170,23 +170,25 @@ impl Reader {
         Ok(out)
     }
 
-    /// The sheet rows where records of a Table show now, under its shared sort and filters.
-    pub(crate) fn view_places(&self, table: &str, records: &[i64]) -> Result<Vec<i64>> {
+    /// The sheet row where each of these records of a Table shows now, under its shared sort and
+    /// filters; `None` for one that is gone or hidden. Of more than [`MAX_PLACES`] only the first.
+    pub(crate) fn view_places(&self, table: &str, records: &[i64]) -> Result<Vec<Option<i64>>> {
         let records = &records[..records.len().min(MAX_PLACES)];
         let db = self.db();
         let view = db.shared.table_view(table).id;
         let sorted = db.with_view(view, |m| {
             let Some(p) = &m.perm else { return Ok(None) };
             let list = records.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-            let mut stmt = db.conn.prepare(&format!("SELECT _rf_pos FROM {} WHERE {ID} IN ({list})", p.qualified()))?;
-            let at = stmt.query_map([], |r| r.get::<_, i64>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(Some(at))
+            let mut stmt = db.conn.prepare(&format!("SELECT {ID}, _rf_pos FROM {} WHERE {ID} IN ({list})", p.qualified()))?;
+            let at = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?.collect::<std::result::Result<BTreeMap<_, _>, _>>()?;
+            Ok(Some(records.iter().map(|id| at.get(id).copied()).collect::<Vec<_>>()))
         })?;
         let at = match sorted {
             Some(at) => at,
-            None => self.record_places(table, records)?.into_iter().flatten().map(|n| n as i64).collect(),
+            None => self.record_places(table, records)?.into_iter().map(|n| n.map(|n| n as i64)).collect(),
         };
-        Ok(at.into_iter().map(|n| n + 1).collect())
+        // The header is above them.
+        Ok(at.into_iter().map(|n| n.map(|n| n + 1)).collect())
     }
 
     /// Whole rows and columns that later steps, still in effect, moved. `None`: one of them

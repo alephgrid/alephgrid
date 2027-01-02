@@ -312,11 +312,10 @@ fn find_position(db: &Db, m: &Materialized, column: &Column, from: u64, up: bool
         )?;
         return Ok(at.map(|p| p as u64));
     }
-    let from = db.index(table)?.ord_at(db.conn, table, from)?;
+    let index = db.index(table)?;
+    let from = index.ord_at(db.conn, table, from)?;
     let ord: Option<i64> = db.conn.query_row(&format!("SELECT {pick}(b.{ORD}) FROM ({base}) b WHERE b.{ORD} {side} {from} AND {test}"), [], |r| r.get(0))?;
-    let Some(ord) = ord else { return Ok(None) };
-    let before: i64 = db.conn.query_row(&format!("SELECT count(*) FROM main.{} WHERE {ORD} < {ord}", ident(table)), [], |r| r.get(0))?;
-    Ok(Some(before as u64))
+    ord.map(|ord| index.position(db.conn, table, ord)).transpose()
 }
 
 /// Where a jump from `at` lands. `find(from, blank)` gives the first cell from `from` on, in
@@ -701,14 +700,7 @@ impl Reader {
             if !db.table_exists(table)? {
                 bail!("no table named {table:?}");
             }
-            if records.is_empty() {
-                return Ok(Vec::new());
-            }
-            let index = db.index(table)?;
-            let list = records.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-            let mut stmt = db.conn.prepare(&format!("SELECT _rf_id, _rf_ord FROM main.{} WHERE _rf_id IN ({list})", crate::sql::ident(table)))?;
-            let ords: std::collections::HashMap<i64, i64> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
-            records.iter().map(|id| ords.get(id).map(|&ord| index.position(db.conn, table, ord)).transpose()).collect()
+            db.places(table, records)
         })
     }
 

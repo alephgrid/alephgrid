@@ -9,12 +9,14 @@
 //!
 //! An index is counted, not sorted (`build.rs`). Readers that need the same one share one build,
 //! and a change keeps its own until it commits (`shared.rs`). Rows put at the end need the last
-//! order key and no index ([`Db::end_of`]).
+//! order key and no index ([`Db::end_of`]). Where many records stand is asked in one statement
+//! ([`Db::places`]).
 
 mod build;
 mod position;
 mod shared;
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -27,7 +29,7 @@ pub(crate) use shared::{Asks, Forgetting, OwnOrders, RowOrders};
 
 use crate::reads::Db;
 use crate::sql::ident;
-use crate::storage::{self, TableMeta, ORD, ORD_GAP};
+use crate::storage::{self, TableMeta, ID, ORD, ORD_GAP};
 use crate::Workbook;
 use shared::Tail;
 
@@ -76,6 +78,24 @@ impl Db<'_> {
                 Ok(index)
             }
         }
+    }
+
+    /// How many rows of `table` are above each of these records in its own order, or `None` for a
+    /// record it does not have. To be asked inside a snapshot or a change, so that the records and
+    /// the index are of one moment.
+    pub fn places(&self, table: &str, records: &[i64]) -> Result<Vec<Option<u64>>> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list = records.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+        let mut stmt = self.conn.prepare(&format!("SELECT {ID}, {ORD} FROM main.{} WHERE {ID} IN ({list})", ident(table)))?;
+        let keys: HashMap<i64, i64> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        if keys.is_empty() {
+            return Ok(vec![None; records.len()]);
+        }
+        let found: Vec<i64> = records.iter().filter_map(|id| keys.get(id).copied()).collect();
+        let mut places = self.index(table)?.positions(self.conn, table, &found)?.into_iter();
+        Ok(records.iter().map(|id| keys.get(id).and_then(|_| places.next())).collect())
     }
 
     fn ready_index(&self, table: &str, gen: i64) -> Option<Arc<PosIndex>> {
