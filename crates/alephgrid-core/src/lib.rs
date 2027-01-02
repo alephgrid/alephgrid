@@ -25,6 +25,7 @@ mod flashfill;
 mod labelcarry;
 mod labelpast;
 mod exportnotes;
+mod exportorder;
 mod tablekeep;
 mod tableuse;
 mod forecast;

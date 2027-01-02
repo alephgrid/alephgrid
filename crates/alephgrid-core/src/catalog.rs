@@ -53,6 +53,8 @@ pub struct Shared {
     scratch_seq: AtomicU64,
     pub(crate) lookups: Mutex<LookupCache>,
     pub(crate) results: crate::results::ResultsStore,
+    /// When an export looks whether it needs a sort.
+    pub(crate) exports: crate::exportorder::ExportWay,
     /// Values formulas in ordinary cells read from Tables.
     pub(crate) routed: Mutex<crate::formula_route::RouteCache>,
     /// Results of worker (Python) functions (phase 8).
@@ -305,6 +307,7 @@ impl Shared {
             scratch_seq: AtomicU64::new(0),
             lookups: Mutex::new(LookupCache::default()),
             results: crate::results::ResultsStore::new(),
+            exports: crate::exportorder::ExportWay::new(),
             routed: Mutex::default(),
             checked_formulas: Mutex::new(Default::default()),
             sheets_base: AtomicU64::new(NO_TRANSACTION),

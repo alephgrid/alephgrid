@@ -1418,19 +1418,25 @@ impl Db<'_> {
     /// The view's rows for export and copying, with exact values: stale stored results are
     /// never written out.
     pub fn view_select(&self, m: &Materialized, limit: Option<usize>) -> Result<String> {
-        let base = self.view_base(m, false)?;
-        let cols: Vec<String> = m.columns.iter().map(|c| format!("b.{}", ident(&c.name))).collect();
-        let cols = cols.join(", ");
+        let rows = self.view_rows(m)?;
         Ok(match &m.perm {
             None => {
                 let limit = limit.map(|l| format!("LIMIT {l}")).unwrap_or_default();
-                format!("SELECT {cols} FROM ({base}) b ORDER BY b.{ORD} {limit}")
+                format!("{rows} ORDER BY b.{ORD} {limit}")
             }
             Some(p) => {
                 let limit = limit.map(|l| format!("WHERE p._rf_pos < {l}")).unwrap_or_default();
-                format!("SELECT {cols} FROM ({base}) b JOIN {} p USING ({ID}) {limit} ORDER BY p._rf_pos", p.qualified())
+                format!("{rows} JOIN {} p USING ({ID}) {limit} ORDER BY p._rf_pos", p.qualified())
             }
         })
+    }
+
+    /// The view's visible columns for every row of its Table, with exact values: no filter and no
+    /// order yet. The Table is `b`.
+    fn view_rows(&self, m: &Materialized) -> Result<String> {
+        let base = self.view_base(m, false)?;
+        let cols: Vec<String> = m.columns.iter().map(|c| format!("b.{}", ident(&c.name))).collect();
+        Ok(format!("SELECT {} FROM ({base}) b", cols.join(", ")))
     }
 
     // ------------------------------------------------------------ queries
@@ -1693,7 +1699,11 @@ impl Db<'_> {
     }
 
     pub fn export_view(&self, id: u64, path: &Path, format: ExportFormat) -> Result<()> {
-        self.with_view(id, |m| self.copy_to(&self.view_select(m, None)?, path, format))
+        self.with_view(id, |m| match &m.perm {
+            None => self.export_in_table_order(&m.spec.table, self.view_rows(m)?, &format!("b.{ORD}"), path, format),
+            // A sort or a filter of its own: the order is the view's, not the Table's.
+            Some(_) => self.write_export(&self.view_select(m, None)?, path, format),
+        })
     }
 
     pub fn export_table(&self, table: &str, path: &Path, format: ExportFormat) -> Result<()> {
@@ -1701,8 +1711,8 @@ impl Db<'_> {
             bail!(NotAllowed(format!("{table} is internal to Alephgrid")));
         }
         self.snapshot(|| {
-            let select = format!("SELECT * EXCLUDE ({ID}, {ORD}) FROM ({}) ORDER BY {ORD}", self.base_select(table)?);
-            self.copy_to(&select, path, format)
+            let plain = format!("SELECT * EXCLUDE ({ID}, {ORD}) FROM ({})", self.base_select(table)?);
+            self.export_in_table_order(table, plain, ORD, path, format)
         })
     }
 
