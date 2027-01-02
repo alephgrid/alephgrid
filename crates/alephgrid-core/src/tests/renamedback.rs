@@ -509,7 +509,11 @@ fn a_sheet_is_back_while_another_one_wants_its_name_again() {
 /// formula would read the first sheet when that comes back.
 #[test]
 fn a_formula_entered_for_another_sheet_of_that_name() {
-    for (place, text) in [("E1", "=Report!A1*100"), ("E1", "=SUM(goods[n],Report!A1:A2)")] {
+    let entered = [
+        ("a formula", Change("sheet_set", |wb| type_in(wb, "Front", &[("E1", "=Report!A1*100")]))),
+        ("a name", Change("sheet_define_name", |wb| wb.with_sheets(|s| s.define_name("first", None, "=Report!$A$1")))),
+    ];
+    for (what, change) in entered {
         for opens in [false, true] {
             let mut t = book();
             TABLES_OUT.run(&mut t.wb, "ana").unwrap();
@@ -517,15 +521,15 @@ fn a_formula_entered_for_another_sheet_of_that_name() {
             let start = sound(here(&mut t.wb));
             REPORT_OUT.run(&mut t.wb, "ana").unwrap();
             NEW_REPORT.run(&mut t.wb, "ben").unwrap();
-            t.wb.acting_as("ben", |wb| wb.mutating("sheet_set", None, |wb| type_in(wb, "Front", &[(place, text)]))).unwrap();
+            change.run(&mut t.wb, "ben").unwrap();
             REPORT_OUT.run(&mut t.wb, "ben").unwrap();
             if opens {
                 t.reopen();
             }
             let why = turn(&mut t, "ana", false).unwrap_err();
-            assert!(why.contains("formulas that read “Report” were written since (“edit”), when another sheet was called that"), "{text}: {why}");
+            assert!(why.contains("formulas that read “Report” were written since (“") && why.contains("”), when another sheet was called that"), "{what}: {why}");
             for who in ["ben", "ben", "ben", "ana"] {
-                turn(&mut t, who, false).unwrap_or_else(|why| panic!("{text}: {who}: {why}"));
+                turn(&mut t, who, false).unwrap_or_else(|why| panic!("{what}: {who}: {why}"));
             }
             same_as(&start, &mut t, "all undone");
         }
