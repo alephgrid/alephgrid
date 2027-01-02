@@ -103,6 +103,7 @@ pub fn class_label(class: Class) -> &'static str {
     match class {
         Class::Interactive => "interactive",
         Class::Bulk => "bulk",
+        Class::Long => "long",
     }
 }
 
@@ -153,11 +154,14 @@ impl Metrics {
         for r in STOP_REASONS {
             m.add("alephgrid_allocation_stops_total", &[("reason", r)], 0);
         }
-        for class in [Class::Interactive, Class::Bulk] {
+        for class in [Class::Interactive, Class::Bulk, Class::Long] {
             for outcome in JOB_OUTCOMES {
                 m.add("alephgrid_jobs_total", &[("class", class_label(class)), ("outcome", outcome)], 0);
             }
             for lane in [Lane::Read, Lane::Write] {
+                if (class, lane) == (Class::Long, Lane::Write) {
+                    continue; // Only reads are long.
+                }
                 let labels = [("class", class_label(class)), ("lane", lane_label(lane))];
                 m.histogram("alephgrid_job_wait_seconds", &labels);
                 m.histogram("alephgrid_job_duration_seconds", &labels);

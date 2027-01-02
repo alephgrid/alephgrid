@@ -851,12 +851,7 @@ fn follow_up(state: &Shared, handle: &std::sync::Arc<crate::state::WorkbookHandl
     }
     handle.recalculate_later(a.queued, a.revision, state.config.job_timeout);
     handle.compute_functions_later();
-    let h = handle.clone();
-    tokio::task::spawn_blocking(move || {
-        if let Err(e) = if a.structural { h.refresh_summary() } else { h.touch(false) } {
-            tracing::warn!("updating workbook metadata: {e:#}");
-        }
-    });
+    handle.note_change_later(a.structural);
 }
 
 /// Take back a step the same connection made.

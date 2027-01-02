@@ -12,12 +12,15 @@
 //!
 //! **Every read on a reader connection has a slot here**: a request's
 //! (`WorkbookHandle::run`), and a read that a thread of the server makes and waits for
-//! (`WorkbookHandle::read_blocking`, [`Who`]). Who holds reader k holds slot k. The second kind
-//! differs in two ways. The queue of its workbook is never full for it; but one that waits keeps
-//! a thread, so only [`STANDING_ROOM`] of them wait in the whole process. And it counts as bulk
-//! work while it runs, so no bulk job starts beside it and takes the last reader; it can itself
-//! start beside one. So two long reads can still take both readers: one of these beside a bulk
-//! job, or two of these.
+//! (`WorkbookHandle::read_blocking`, [`Who`]). Who holds reader k holds slot k. The queue of its
+//! workbook is never full for the second kind.
+//!
+//! Some of those reads are **long** ([`Class::Long`]: key figures, the evidence of a change,
+//! copies of a workbook). Somebody waits for them, so they take turns with interactive reads and
+//! can start beside a bulk job. But no bulk job starts beside one, which would take the last
+//! reader. So that they do not keep bulk jobs out one after the other, none starts while an aged
+//! bulk job waits only because of long reads: it waits for those that run already, and for no
+//! later one. Two long reads, or one beside a bulk job, can still take both readers.
 //!
 //! The scheduler only grants slots; the caller runs the job and releases its slot.
 //! Queues are bounded per workbook and per session. A job can be withdrawn while it waits
@@ -29,7 +32,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
@@ -46,6 +50,8 @@ pub enum Lane {
 pub enum Class {
     Interactive,
     Bulk,
+    /// A read that can take long and that somebody waits for. No request of a connection has it.
+    Long,
 }
 
 /// A bulk job waiting this long goes before interactive ones.
@@ -71,8 +77,9 @@ pub type Key = (u64, u64);
 /// One job of this process. Requests choose their [`Key`], and two can choose the same.
 pub type JobId = u64;
 
-/// For whom a thread of the server reads and waits (`WorkbookHandle::read_blocking`). Each has
-/// turns of its own, and none of them counts for the limits of a workbook's queue.
+/// For whom the server reads (`ReadFor`). Each has turns of its own, and others for its long
+/// reads, so that those do not stand before its short ones. None of them counts for the limits
+/// of a workbook's queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Who {
     /// Nobody asked: opening, summaries, functions, backups.
@@ -84,28 +91,41 @@ pub enum Who {
 }
 
 impl Who {
-    pub(crate) fn session(self) -> u64 {
-        WAITED_FOR.start + self as u64
+    pub(crate) fn session(self, class: Class) -> u64 {
+        OWN_READS.start + self as u64 + if class == Class::Long { 3 } else { 0 }
     }
 }
 
 /// The sessions of [`Who`]. Connections count up from 1 and never get here.
-const WAITED_FOR: std::ops::Range<u64> = u64::MAX - 3..u64::MAX;
+const OWN_READS: std::ops::Range<u64> = u64::MAX - 6..u64::MAX;
 
-/// Threads that may stand in [`Ticket::wait`] at once, in all workbooks. Jobs that were given a
-/// slot need a thread of the same pool (512) to run and to give it back: if waiting threads took
-/// all of them, everyone would wait until the first gives up. Reads of the server itself count,
-/// but are not refused.
-pub const STANDING_ROOM: usize = 256;
+/// Threads of the blocking pool (512) that may wait for a slot for people, and as many for
+/// agents, in all workbooks. A job that was given a slot needs a thread of that pool to run and
+/// to give the slot back. If waiting threads had them all, everyone would wait until the first
+/// gives up; so these two together leave 128.
+///
+/// Counted: [`Ticket::wait`] for a person or an agent, and an agent's computing read for as long
+/// as it runs (it keeps one thread beside the one that reads). Not counted and never refused: the
+/// server's own reads. They run on threads of their own or keep none while they wait, but for a
+/// backup, which has one.
+pub const STANDING_ROOM: usize = 192;
 
 /// A thread that waits for a slot.
-struct Standing;
+pub(crate) struct Standing(Option<&'static AtomicUsize>);
 
 impl Standing {
-    fn begin(who: u64) -> Result<Standing, JobError> {
-        let before = STANDING.fetch_add(1, Ordering::SeqCst);
-        let standing = Standing;
-        if before >= STANDING_ROOM && who != Who::Server.session() {
+    pub(crate) fn begin(who: Who) -> Result<Standing, JobError> {
+        static PEOPLE: AtomicUsize = AtomicUsize::new(0);
+        static AGENTS: AtomicUsize = AtomicUsize::new(0);
+        let count = match who {
+            Who::Server => return Ok(Standing(None)),
+            Who::Person => &PEOPLE,
+            Who::Agent => &AGENTS,
+        };
+        let before = count.fetch_add(1, Ordering::SeqCst);
+        // Made first: dropping it takes the refused one off again.
+        let standing = Standing(Some(count));
+        if before >= STANDING_ROOM {
             return Err(JobError::Overloaded(format!("this server is busy ({before} reads waiting); try again shortly")));
         }
         Ok(standing)
@@ -114,11 +134,11 @@ impl Standing {
 
 impl Drop for Standing {
     fn drop(&mut self) {
-        STANDING.fetch_sub(1, Ordering::SeqCst);
+        if let Some(count) = self.0 {
+            count.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
-
-static STANDING: AtomicUsize = AtomicUsize::new(0);
 
 /// How often a thread that waits for a slot looks whether it was cancelled.
 pub(crate) const LOOK: Duration = Duration::from_millis(100);
@@ -150,12 +170,13 @@ struct Waiting {
     class: Class,
     since: Instant,
     grant: oneshot::Sender<usize>,
+    /// The thread that stands in [`Ticket::wait`] for it.
+    stands: Option<Thread>,
 }
 
 struct Running {
     id: JobId,
-    /// No bulk job may take the last slot beside it.
-    bulk: bool,
+    class: Class,
     /// It uses the connection of its slot now.
     on_connection: bool,
     /// Stopped before it used the connection: it does not begin.
@@ -163,7 +184,7 @@ struct Running {
 }
 
 struct LaneState {
-    /// Waiting jobs per class, per session, in arrival order.
+    /// Waiting jobs, per session, in arrival order: bulk jobs ([1]) and all others ([0]).
     queues: [BTreeMap<u64, VecDeque<Waiting>>; 2],
     /// Session served last per class (round-robin cursor).
     last: [u64; 2],
@@ -190,8 +211,8 @@ impl LaneState {
         self.queues.iter().flat_map(|q| q.values()).map(|d| d.len()).sum()
     }
 
-    fn running_bulk(&self) -> usize {
-        self.slots.iter().flatten().filter(|r| r.bulk).count()
+    fn running_class(&self, is: impl Fn(Class) -> bool) -> usize {
+        self.slots.iter().flatten().filter(|r| is(r.class)).count()
     }
 
     fn slot_of(&self, id: JobId) -> Option<usize> {
@@ -204,22 +225,33 @@ impl LaneState {
 
     /// Next job by the rules above, removed from its queue.
     fn next(&mut self) -> Option<Waiting> {
-        let bulk_ok = self.running_bulk() < self.bulk_slots;
+        // Long reads count: a bulk job beside one would take the last slot.
+        let bulk_ok = self.running_class(|c| c != Class::Interactive) < self.bulk_slots;
         let oldest_bulk = self.queues[1].values().filter_map(|d| d.front()).map(|w| w.since).min();
         let aged = oldest_bulk.is_some_and(|t| t.elapsed() >= AGING);
+        let long_ok = self.long_may_start(aged);
         let order: &[usize] = if aged && bulk_ok { &[1, 0] } else if bulk_ok { &[0, 1] } else { &[0] };
         for &c in order {
-            if let Some(w) = self.pop_round_robin(c) {
+            if let Some(w) = self.pop_round_robin(c, long_ok) {
                 return Some(w);
             }
         }
         None
     }
 
-    fn pop_round_robin(&mut self, class: usize) -> Option<Waiting> {
+    /// Whether a long read may start, when an `aged` bulk job waits or not. While bulk jobs
+    /// themselves hold all slots they may have, a long read takes nothing from the one that
+    /// waits. Otherwise only long reads keep it out, and another would prolong that.
+    fn long_may_start(&self, aged: bool) -> bool {
+        !aged || self.running_class(|c| c == Class::Bulk) >= self.bulk_slots
+    }
+
+    fn pop_round_robin(&mut self, class: usize, long_ok: bool) -> Option<Waiting> {
         let q = &mut self.queues[class];
         let after = self.last[class];
-        let session = q.range((Bound::Excluded(after), Bound::Unbounded)).find(|(_, d)| !d.is_empty()).or_else(|| q.iter().find(|(_, d)| !d.is_empty())).map(|(s, _)| *s)?;
+        // Long reads have sessions of their own, so nothing else waits behind one.
+        let ready = |d: &VecDeque<Waiting>| d.front().is_some_and(|w| long_ok || w.class != Class::Long);
+        let session = q.range((Bound::Excluded(after), Bound::Unbounded)).find(|(_, d)| ready(d)).or_else(|| q.iter().find(|(_, d)| ready(d))).map(|(s, _)| *s)?;
         let d = q.get_mut(&session)?;
         let w = d.pop_front();
         if d.is_empty() {
@@ -250,8 +282,6 @@ impl Inner {
 
 pub struct Scheduler {
     inner: Mutex<Inner>,
-    /// A job got a slot; threads in [`Ticket::wait`] look whether it is theirs.
-    granted: Condvar,
     limits: Limits,
     /// Stops a sheet evaluation running on the writer lane (SEC.07); DuckDB's interrupt
     /// does not reach it.
@@ -280,7 +310,6 @@ impl Scheduler {
                 total: 0,
                 unlimited: 0,
             }),
-            granted: Condvar::new(),
             limits,
             sheet_cancel: Mutex::new(None),
         })
@@ -300,7 +329,7 @@ impl Scheduler {
     pub fn submit(self: &Arc<Self>, key: Key, lane: Lane, class: Class) -> Result<Ticket, JobError> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let limited = !WAITED_FOR.contains(&key.0);
+        let limited = !OWN_READS.contains(&key.0);
         let (tx, rx) = oneshot::channel();
         {
             let mut inner = self.lock();
@@ -319,8 +348,8 @@ impl Scheduler {
             inner.total += 1;
             inner.unlimited += usize::from(!limited);
             *inner.per_session.entry(key.0).or_default() += 1;
-            let ci = class as usize;
-            inner.lane(lane).queues[ci].entry(key.0).or_default().push_back(Waiting { id, key, class, since: Instant::now(), grant: tx });
+            let ci = usize::from(class == Class::Bulk);
+            inner.lane(lane).queues[ci].entry(key.0).or_default().push_back(Waiting { id, key, class, since: Instant::now(), grant: tx, stands: None });
             self.pump(&mut inner, lane);
         }
         Ok(Ticket { sched: self.clone(), id, key, lane, grant: Some(rx), slot: None, done: false, queued_at: Instant::now() })
@@ -330,13 +359,12 @@ impl Scheduler {
         let l = inner.lane(lane);
         while let Some(free) = l.slots.iter().position(|s| s.is_none()) {
             let Some(w) = l.next() else { break };
-            let bulk = w.class == Class::Bulk || WAITED_FOR.contains(&w.key.0);
-            l.slots[free] = Some(Running { id: w.id, bulk, on_connection: false, stopped: false });
+            l.slots[free] = Some(Running { id: w.id, class: w.class, on_connection: false, stopped: false });
             if w.grant.send(free).is_err() {
                 // Withdrawn just now: give the slot to the next job.
                 l.slots[free] = None;
-            } else {
-                self.granted.notify_all();
+            } else if let Some(thread) = w.stands {
+                thread.unpark();
             }
         }
     }
@@ -356,7 +384,7 @@ impl Scheduler {
             }
         }
         inner.total = inner.total.saturating_sub(1);
-        if WAITED_FOR.contains(&key.0) {
+        if OWN_READS.contains(&key.0) {
             inner.unlimited = inner.unlimited.saturating_sub(1);
         }
         if let Some(n) = inner.per_session.get_mut(&key.0) {
@@ -416,15 +444,21 @@ impl Ticket {
     }
 
     /// [`Ticket::granted`] for a thread that may stand still. It needs no async runtime. Gives up
-    /// at `until`, soon after `cancel` is set, and at once when [`STANDING_ROOM`] is used up.
-    pub fn wait(&mut self, until: Instant, cancel: Option<&AtomicBool>) -> Result<usize, JobError> {
-        let sched = self.sched.clone();
+    /// at `until`, soon after `cancel` is set, and at once when `who` has no [`STANDING_ROOM`].
+    pub fn wait(&mut self, who: Who, until: Instant, cancel: Option<&AtomicBool>) -> Result<usize, JobError> {
         let mut standing = None;
-        let mut inner = sched.lock();
         loop {
-            if let Some(s) = inner.lane(self.lane).slot_of(self.id) {
-                self.slot = Some(s);
-                return Ok(s);
+            {
+                let mut inner = self.sched.lock();
+                let l = inner.lane(self.lane);
+                if let Some(s) = l.slot_of(self.id) {
+                    self.slot = Some(s);
+                    return Ok(s);
+                }
+                // Said under the lock: a slot given from here on wakes this thread.
+                if let Some(w) = l.queues.iter_mut().filter_map(|q| q.get_mut(&self.key.0)).flatten().find(|w| w.id == self.id) {
+                    w.stands = Some(std::thread::current());
+                }
             }
             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 return Err(JobError::Cancelled);
@@ -434,10 +468,10 @@ impl Ticket {
                 return Err(JobError::DeadlineExceeded);
             }
             if standing.is_none() {
-                standing = Some(Standing::begin(self.key.0)?);
+                standing = Some(Standing::begin(who)?);
             }
-            let pause = if cancel.is_some() { left.min(LOOK) } else { left };
-            inner = sched.granted.wait_timeout(inner, pause).unwrap_or_else(|e| e.into_inner()).0;
+            // It can wake for nothing, and then looks again.
+            std::thread::park_timeout(if cancel.is_some() { left.min(LOOK) } else { left });
         }
     }
 
@@ -681,13 +715,13 @@ mod tests {
         let s = sched(1, Limits { per_workbook: 1, per_session: 1 });
         let mut held = s.submit((1, 1), Lane::Read, Class::Interactive).unwrap();
         assert!(try_granted(&mut held).is_some());
-        let ask = |n| s.submit((Who::Server.session(), n), Lane::Read, Class::Interactive).expect("never refused because the queue is full");
+        let ask = |n| s.submit((Who::Server.session(Class::Interactive), n), Lane::Read, Class::Interactive).expect("never refused because the queue is full");
         let soon = || Instant::now() + Duration::from_millis(50);
-        assert_eq!(ask(1).wait(soon(), None), Err(JobError::DeadlineExceeded));
-        assert_eq!(ask(2).wait(soon() + Duration::from_secs(60), Some(&AtomicBool::new(true))), Err(JobError::Cancelled));
+        assert_eq!(ask(1).wait(Who::Server, soon(), None), Err(JobError::DeadlineExceeded));
+        assert_eq!(ask(2).wait(Who::Server, soon() + Duration::from_secs(60), Some(&AtomicBool::new(true))), Err(JobError::Cancelled));
         assert_eq!(s.load(), 1, "both left the queue");
         let mut waits = ask(3);
-        let waiter = std::thread::spawn(move || waits.wait(Instant::now() + Duration::from_secs(60), None));
+        let waiter = std::thread::spawn(move || waits.wait(Who::Server, Instant::now() + Duration::from_secs(60), None));
         while s.waiting().0 == 0 {
             std::thread::yield_now();
         }
@@ -696,10 +730,21 @@ mod tests {
         assert_eq!(s.load(), 0);
     }
 
+    /// As if every bulk job in the queue had waited for [`AGING`].
+    fn age_bulk(s: &Scheduler) {
+        for w in s.lock().read.queues[1].values_mut().flatten() {
+            w.since -= AGING;
+        }
+    }
+
+    fn own(s: &Arc<Scheduler>, who: Who, class: Class) -> Ticket {
+        s.submit((who.session(class), 1), Lane::Read, class).unwrap()
+    }
+
     #[test]
-    fn no_bulk_job_takes_the_last_reader_beside_a_read_that_a_thread_waits_for() {
+    fn no_bulk_job_takes_the_last_reader_beside_a_long_read() {
         let s = sched(2, Limits::default());
-        let mut copy = s.submit((Who::Person.session(), 1), Lane::Read, Class::Interactive).unwrap();
+        let mut copy = own(&s, Who::Person, Class::Long);
         let mut query = s.submit((1, 1), Lane::Read, Class::Bulk).unwrap();
         let mut page = s.submit((2, 1), Lane::Read, Class::Interactive).unwrap();
         assert!(try_granted(&mut copy).is_some());
@@ -707,8 +752,52 @@ mod tests {
         assert!(try_granted(&mut page).is_some());
         drop((copy, page));
         assert!(try_granted(&mut query).is_some());
-        // The other way round it does not wait.
-        let mut copy = s.submit((Who::Person.session(), 2), Lane::Read, Class::Interactive).unwrap();
+        // The other way round it does not wait, not even while another bulk job has waited long.
+        let mut next = s.submit((1, 2), Lane::Read, Class::Bulk).unwrap();
+        age_bulk(&s);
+        let mut copy = own(&s, Who::Person, Class::Long);
         assert!(try_granted(&mut copy).is_some());
+        assert_eq!(try_granted(&mut next), None);
+    }
+
+    #[test]
+    fn a_short_read_of_the_server_keeps_no_bulk_job_out() {
+        let s = sched(2, Limits::default());
+        let mut names = own(&s, Who::Agent, Class::Interactive);
+        let mut query = s.submit((1, 1), Lane::Read, Class::Bulk).unwrap();
+        assert!(try_granted(&mut names).is_some());
+        assert!(try_granted(&mut query).is_some());
+    }
+
+    #[test]
+    fn long_reads_that_overlap_keep_an_aged_bulk_job_out_once_at_most() {
+        let s = sched(2, Limits::default());
+        let mut first = own(&s, Who::Person, Class::Long);
+        assert!(try_granted(&mut first).is_some());
+        let mut query = s.submit((1, 1), Lane::Read, Class::Bulk).unwrap();
+        age_bulk(&s);
+        let mut second = own(&s, Who::Agent, Class::Long);
+        assert_eq!(try_granted(&mut second), None, "it would only keep the query out for longer");
+        let mut page = own(&s, Who::Person, Class::Interactive);
+        assert!(try_granted(&mut page).is_some(), "opening a workbook does not wait with it");
+        drop(page);
+        drop(first);
+        assert!(try_granted(&mut query).is_some());
+        assert!(try_granted(&mut second).is_some(), "beside a bulk job that runs it may start");
+    }
+
+    #[test]
+    fn a_short_read_does_not_stand_behind_long_ones_for_the_same_people() {
+        let s = sched(2, Limits::default());
+        let mut figures: Vec<Ticket> = (0..5).map(|_| own(&s, Who::Person, Class::Long)).collect();
+        assert!(try_granted(&mut figures[0]).is_some() && try_granted(&mut figures[1]).is_some());
+        let mut page = own(&s, Who::Person, Class::Interactive);
+        drop(figures.remove(0));
+        let next = try_granted(&mut figures[1]).is_some();
+        if next {
+            // Turns: at the latest the slot after that.
+            drop(figures.remove(0));
+        }
+        assert!(try_granted(&mut page).is_some());
     }
 }

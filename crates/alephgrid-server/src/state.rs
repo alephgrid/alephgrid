@@ -194,6 +194,8 @@ pub struct WorkbookHandle {
     engine: Mutex<Option<Workbook>>,
     readers: Vec<Mutex<Option<Reader>>>,
     control: Mutex<Option<Reader>>,
+    /// What the connections share (see [`WorkbookHandle::shared`]); gone once they are closed.
+    shared: Mutex<Option<Arc<alephgrid_core::catalog::Shared>>>,
     closed: Mutex<Option<Closed>>,
     /// Operations running now (writer or readers).
     active: AtomicUsize,
@@ -330,6 +332,7 @@ impl WorkbookHandle {
             named_jobs: Mutex::new(Vec::new()),
             recalcs: Mutex::new(Default::default()),
             meta: Mutex::new(meta),
+            shared: Mutex::new(Some(engine.shared_state())),
             engine: Mutex::new(Some(engine)),
             readers: readers.into_iter().map(|r| Mutex::new(Some(r))).collect(),
             control: Mutex::new(Some(control)),
@@ -391,10 +394,7 @@ impl WorkbookHandle {
                     Err(e) => {
                         // Cancelled or timed out before it started: say so for this ticket.
                         let why = match e.downcast_ref::<JobError>() { Some(JobError::Cancelled) => "cancelled".to_string(), _ => format!("{e:#}") };
-                        let _ = h.with_control(|r| {
-                            r.shared().results_failed(&table, ticket, &why);
-                            Ok(())
-                        });
+                        let _ = h.shared(|s| s.results_failed(&table, ticket, &why));
                     }
                 }
                 let _ = h.events.send(Event::TableChanged { table, origin: 0, revision });
@@ -447,18 +447,19 @@ impl WorkbookHandle {
             // None without a runtime, or with Python turned off: SQL functions still run.
             let runtime = self.functions.runtime_impl();
             let mut work: Vec<(CallContext, Vec<PendingCall>)> = Vec::new();
-            let sheet = self.functions.take_pending();
-            if !sheet.is_empty() {
-                work.push((CallContext::Sheet, sheet));
-            }
             // One scan finds many batches' worth (bounded), not one batch per scan. It reads whole
-            // Tables, and people wait for the results: it has the time of a long job and does
-            // not wait for one.
+            // Tables, and people wait for the results: it has the time of a bulk job and can run
+            // beside one.
             if runtime.is_some() {
-                let scan = ReadFor::server().within(self.long_job()).stopped_by(cancel);
+                let scan = ReadFor::server().long().within(self.long_job()).stopped_by(cancel);
                 for (_, calls) in self.read_blocking(scan, |r| r.missing_table_calls(BATCH_CALLS * 50))? {
                     work.push((CallContext::Table, calls));
                 }
+            }
+            // Nobody else has these calls once they are taken: after the scan, which can fail.
+            let sheet = self.functions.take_pending();
+            if !sheet.is_empty() {
+                work.insert(0, (CallContext::Sheet, sheet));
             }
             if work.is_empty() {
                 let mut j = self.fn_job.lock().unwrap();
@@ -468,7 +469,8 @@ impl WorkbookHandle {
                 }
                 return Ok(());
             }
-            let registry = self.read_blocking(ReadFor::server().stopped_by(cancel), |r| r.functions())?;
+            // A small read, but it may have to wait long, and the calls would be lost with it.
+            let registry = self.read_blocking(ReadFor::server().within(self.long_job()).stopped_by(cancel), |r| r.functions())?;
             for (context, calls) in work {
                 // Group by version, then cut into batches by count and size.
                 let mut groups: std::collections::BTreeMap<(String, u32), Vec<PendingCall>> = Default::default();
@@ -647,7 +649,7 @@ impl WorkbookHandle {
         debug_assert!(!Writing::now(), "a change waits for a reader");
         let job = of.job();
         let mut ticket = self.enqueue(&job, Lane::Read)?;
-        if let Err(why) = ticket.wait(job.deadline, of.cancel.as_deref()) {
+        if let Err(why) = ticket.wait(of.who, job.deadline, of.cancel.as_deref()) {
             self.count_job(job.class, if matches!(why, JobError::Overloaded(_)) { "rejected" } else { why.code() });
             bail!(why);
         }
@@ -675,20 +677,28 @@ impl WorkbookHandle {
         }
     }
 
-    /// Forget views of a connection. Needs no reader and waits for none: it only changes what the
-    /// connections share, and drops the rows kept for the views.
+    /// Use what the connections share without any of them. Only for what ends at once: the loops
+    /// that read people's messages call this, and a message that waited here would keep `cancel`
+    /// waiting too. Never the sheets: reading those can wait for a whole change.
+    fn shared<T>(&self, f: impl FnOnce(&alephgrid_core::catalog::Shared) -> T) -> Result<T> {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match shared {
+            Some(s) => Ok(f(&s)),
+            None => bail!(self.closed_message()),
+        }
+    }
+
+    /// Forget views of a connection. Uses no connection and waits for none. The rows kept for the
+    /// views go with the next read, or with [`WorkbookHandle::expire_views`].
     pub fn close_views(&self, views: impl IntoIterator<Item = u64>) {
-        let _ = self.with_control(|r| {
-            views.into_iter().for_each(|v| r.close_view(v));
-            Ok(())
-        });
+        let _ = self.shared(|s| views.into_iter().for_each(|v| s.close_view(v)));
     }
 
     /// Note that the stored results of `table` are to be worked out again; gives the ticket for
-    /// [`WorkbookHandle::recalculate_later`]. Needs no reader and waits for none.
+    /// [`WorkbookHandle::recalculate_later`]. Uses no connection and waits for none.
     pub fn results_queued(&self, table: &str) -> Result<u64> {
         self.check_open()?;
-        self.with_control(|r| Ok(r.shared().results_queued(table)))
+        self.shared(|s| s.results_queued(table))
     }
 
     /// How long a job may take that no request asked for.
@@ -1005,6 +1015,7 @@ impl WorkbookHandle {
             slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
         self.control.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(wb) = self.engine.lock().unwrap_or_else(|e| e.into_inner()).take() {
             checkpoint = wb.checkpoint();
         }
@@ -1045,23 +1056,55 @@ impl WorkbookHandle {
     }
 
     pub fn expire_views(&self, ttl_ms: u64) -> usize {
-        self.with_control(|c| Ok(c.shared().expire_views(ttl_ms))).unwrap_or(0)
+        let n = self.shared(|s| s.expire_views(ttl_ms)).unwrap_or(0);
+        // Also the rows of views that were closed since the last read.
+        let _ = self.with_control(|c| {
+            c.drop_unused();
+            Ok(())
+        });
+        n
     }
 
-    /// Recompute counts shown on the home screen and bump `updated_at`.
+    /// Recompute counts shown on the home screen and bump `updated_at`. For the start of the
+    /// program; a task uses [`WorkbookHandle::renew_summary`].
     pub fn refresh_summary(&self) -> Result<()> {
         self.keep_summary(self.read_blocking(ReadFor::server(), summary_of)?)
     }
 
-    /// [`WorkbookHandle::refresh_summary`] for a connection that opens, and the revision it opens
-    /// at. Keeps no thread while it waits: many can open at once.
+    /// [`WorkbookHandle::refresh_summary`] without keeping a thread while it waits for a reader.
+    pub async fn renew_summary(self: &Arc<Self>) -> Result<()> {
+        let summary = self.run(ReadFor::server().job(), None, None, Work::Read(Box::new(summary_of))).await?;
+        self.keep_summary_later(summary).await
+    }
+
+    /// After a change, in the background: the counts when it changed what there is
+    /// (`structural`), and the time of the change in any case.
+    pub fn note_change_later(self: &Arc<Self>, structural: bool) {
+        let h = self.clone();
+        tokio::spawn(async move {
+            let noted = if structural {
+                h.renew_summary().await
+            } else {
+                tokio::task::spawn_blocking(move || h.touch(false)).await.unwrap_or_else(|e| Err(e.into()))
+            };
+            if let Err(e) = noted {
+                tracing::warn!("updating workbook metadata: {e:#}");
+            }
+        });
+    }
+
+    /// The revision for a connection that opens. Renews the summary with the same read.
     pub async fn open_at(self: &Arc<Self>) -> Result<u64> {
         let (summary, revision) = self.run(ReadFor::server().job(), None, None, Work::Read(Box::new(|r: &Reader| Ok((summary_of(r), r.revision()?))))).await?;
         if let Ok(summary) = summary {
-            let h = self.clone();
-            let _ = tokio::task::spawn_blocking(move || h.keep_summary(summary)).await;
+            let _ = self.keep_summary_later(summary).await;
         }
         Ok(revision)
+    }
+
+    async fn keep_summary_later(self: &Arc<Self>, summary: Summary) -> Result<()> {
+        let h = self.clone();
+        tokio::task::spawn_blocking(move || h.keep_summary(summary)).await?
     }
 
     fn keep_summary(&self, summary: Summary) -> Result<()> {
@@ -1100,7 +1143,8 @@ pub struct Job {
 }
 
 /// For whom a thread reads, and how long that may take: see [`WorkbookHandle::read_blocking`].
-/// It goes before bulk jobs unless it is [`ReadFor::bulk`].
+/// It is a short one, like a page that is fetched, unless it is [`ReadFor::long`] or
+/// [`ReadFor::bulk`].
 #[derive(Debug, Clone)]
 pub struct ReadFor {
     who: Who,
@@ -1109,9 +1153,10 @@ pub struct ReadFor {
     cancel: Option<Arc<AtomicBool>>,
 }
 
-/// For small reads of the server itself. Nobody sends them again when they fail (an event then
-/// says revision 0), so this is longer than the reads they may wait for (`--request-timeout`).
-const SERVER_READ: Duration = Duration::from_secs(300);
+/// For small reads that nobody sends again when they fail: those of the server itself (an event
+/// then says revision 0), and the one that opens a workbook's page. Longer than most reads they
+/// may have to wait for.
+pub const PATIENT: Duration = Duration::from_secs(300);
 
 impl ReadFor {
     fn new(who: Who, limit: Duration) -> ReadFor {
@@ -1120,7 +1165,7 @@ impl ReadFor {
 
     /// A small read that nobody asked for.
     pub fn server() -> ReadFor {
-        ReadFor::new(Who::Server, SERVER_READ)
+        ReadFor::new(Who::Server, PATIENT)
     }
 
     /// A person's request, with the time that requests have.
@@ -1144,6 +1189,12 @@ impl ReadFor {
         self
     }
 
+    /// It can take long (seconds or more), and somebody waits for it: see [`Class::Long`].
+    pub fn long(mut self) -> ReadFor {
+        self.class = Class::Long;
+        self
+    }
+
     /// Nobody waits for it: it waits its turn among bulk jobs and never takes the last reader.
     pub fn bulk(mut self) -> ReadFor {
         self.class = Class::Bulk;
@@ -1159,7 +1210,7 @@ impl ReadFor {
     /// The same for [`WorkbookHandle::run`], which takes a cancel of its own.
     pub(crate) fn job(&self) -> Job {
         static N: AtomicU64 = AtomicU64::new(1);
-        Job { key: (self.who.session(), N.fetch_add(1, Ordering::Relaxed)), class: self.class, deadline: Instant::now() + self.limit }
+        Job { key: (self.who.session(self.class), N.fetch_add(1, Ordering::Relaxed)), class: self.class, deadline: Instant::now() + self.limit }
     }
 }
 
@@ -2285,7 +2336,7 @@ impl AppState {
         std::fs::create_dir_all(&dir)?;
         let copied = (|| -> Result<u64> {
             let target = dir.join(DB_FILE);
-            let revision = self.snapshot_to(&src, id, &target, ReadFor::person(self))?;
+            let revision = self.snapshot_to(&src, id, &target, ReadFor::person(self).long())?;
             // The copy is a new workbook: bind it to its own id.
             Workbook::open_locked(&target, &alephgrid_core::storage::Lockdown::default())?.rebind_identity(&new)?;
             Ok(revision)

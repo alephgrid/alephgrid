@@ -746,13 +746,14 @@ async fn duplicate_workbook(State(state): State<Shared>, Extension(p): Extension
 
 async fn get_workbook(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
     let (_, role) = entered(&state, &p, &id, Cap::View).await?;
-    let (meta, tables, sheets) = blocking(move || {
-        let h = state.get(&id)?;
-        let meta = h.meta.lock().unwrap().clone();
-        let (tables, sheets) = h.read_blocking(crate::state::ReadFor::person(&state), |r| Ok((r.list_tables()?, r.sheets().list())))?;
-        Ok((meta, tables, sheets))
-    })
-    .await?;
+    // The page does not ask again when this fails, so it may wait long. It keeps no thread
+    // meanwhile, and so is never refused because too many wait.
+    let read = crate::state::ReadFor::person(&state);
+    let read = read.within(state.config.request_timeout.max(crate::state::PATIENT));
+    let h = blocking(move || state.get(&id)).await?;
+    let meta = h.meta.lock().unwrap().clone();
+    let list = Work::Read(Box::new(|r: &alephgrid_core::Reader| Ok((r.list_tables()?, r.sheets().list()))));
+    let (tables, sheets) = h.run(read.job(), None, None, list).await?;
     Ok(Json(json!({ "workbook": meta, "role": role, "tables": tables, "sheets": sheets })))
 }
 
@@ -1161,8 +1162,7 @@ async fn import_file(
     let (imported, revision) = result?;
     state.auth.record(&p, "data_imported", &space, &id, json!({ "file": file_name, "bytes": size, "revision": revision }));
     state.quota.forget(&space.id);
-    let h2 = h.clone();
-    let _ = blocking(move || h2.refresh_summary()).await;
+    let _ = h.renew_summary().await;
     Ok(Json(imported))
 }
 
@@ -1428,8 +1428,7 @@ async fn import_upload(
     state.auth.record(&p, "data_imported", &space, &id, json!({ "file": file, "bytes": bytes, "revision": revision }));
     state.quota.forget(&space.id);
     state.remove_upload(&upload);
-    let h3 = h.clone();
-    let _ = blocking(move || h3.refresh_summary()).await;
+    let _ = h.renew_summary().await;
     Ok(Json(imported))
 }
 

@@ -346,7 +346,7 @@ pub async fn restore_version(State(state): State<Shared>, Extension(p): Extensio
         let staged = scratch.join(DB_FILE);
         let ready = (|| -> Result<()> {
             let open = s.get(&vv)?;
-            s.snapshot_to(&open, &vv, &staged, ReadFor::person(&s))?;
+            s.snapshot_to(&open, &vv, &staged, ReadFor::person(&s).long())?;
             alephgrid_core::versions::revision_of(&staged, &alephgrid_core::storage::Lockdown::default()).context("reading the version")?;
             Ok(())
         })();
@@ -384,7 +384,9 @@ pub async fn restore_version(State(state): State<Shared>, Extension(p): Extensio
     state.quota.forget(&space.id);
     let s = state.clone();
     let i = id.clone();
-    let _ = blocking(move || s.get(&i)?.refresh_summary()).await;
+    if let Ok(h) = blocking(move || s.get(&i)).await {
+        let _ = h.renew_summary().await;
+    }
     state.auth.record(&p, "version_restored", &space, &id, json!({ "version": v, "name": meta.name, "revision": revision }));
     Ok(Json(json!({ "revision": revision })))
 }
@@ -466,7 +468,9 @@ pub async fn use_template(State(state): State<Shared>, Extension(p): Extension<P
             let _ = blocking(move || s.delete(&id).and_then(|_| s.purge(Some(&id)))).await;
             return Err(e.into());
         }
-        let _ = blocking(move || s.get(&id)?.refresh_summary()).await;
+        if let Ok(h) = blocking(move || s.get(&id)).await {
+            let _ = h.renew_summary().await;
+        }
         state.auth.record(&p, "workbook_created", &space, &meta.id, json!({ "name": meta.name, "template": t }));
         return Ok(Json(meta));
     }

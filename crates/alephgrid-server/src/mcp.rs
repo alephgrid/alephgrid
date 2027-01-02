@@ -136,6 +136,11 @@ fn needs_time_zones(message: &str) -> bool {
     message.contains("extension 'icu") || message.contains("(TIMESTAMP WITH TIME ZONE -> ")
 }
 
+/// What to do about `e`: `hint`, unless the workbook or the server had no time for the request.
+fn hint_for(e: &anyhow::Error, hint: &'static str) -> &'static str {
+    if e.chain().any(|c| c.is::<crate::sched::JobError>()) { "try again shortly" } else { hint }
+}
+
 impl From<anyhow::Error> for ToolError {
     fn from(e: anyhow::Error) -> Self {
         let text = format!("{e:#}");
@@ -144,6 +149,8 @@ impl From<anyhow::Error> for ToolError {
         }
         let hint = match crate::ws::error_code(&e) {
             Some("not_found") => "check the workbook, table or sheet name with list_workbooks or describe_workbook",
+            Some("overloaded") => "try again shortly",
+            Some("deadline_exceeded") => "try again shortly, or ask for less at once",
             Some("forbidden") => "this connection is limited to the workbooks it was given and to what its person may do there",
             _ => "check the arguments against the tool's input schema; for SQL, see the table and column names from describe_workbook",
         };
@@ -605,6 +612,8 @@ fn scheduled<T: Send + 'static>(
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
     f: impl FnOnce(&alephgrid_core::Reader) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    // This thread stands still until the read is done.
+    let _standing = crate::sched::Standing::begin(crate::sched::Who::Agent)?;
     let _slot = state.job_slot(&agent.conn.space_id)?;
     let job = crate::http::http_job(crate::sched::Class::Bulk, state);
     let handle = lease.handle();
@@ -1983,7 +1992,7 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
                 // A proposal may not use a column masked for this connection (C1).
                 a.workbook(s, &wb)?;
                 let label = a.label();
-                s.get(&wb)?.read_blocking(ReadFor::agent(s), |r| r.check_query_refs(label, &sql)).map_err(|e| tool_err(format!("{e:#}"), "leave masked columns out of the query"))?;
+                s.get(&wb)?.read_blocking(ReadFor::agent(s), |r| r.check_query_refs(label, &sql)).map_err(|e| tool_err(format!("{e:#}"), hint_for(&e, "leave masked columns out of the query")))?;
                 // The query must run, read-only, now: the person approving sees a working query.
                 let req = Request::Query { workbook: wb.clone(), sql: sql.clone(), params: params.clone() };
                 let checked = compute(s, a, &req, None)?;
@@ -2024,7 +2033,7 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
                 tokio::task::spawn_blocking(move || s.get(&w)?.read_blocking(ReadFor::agent(&s), |r| r.check_proposal(label, &o)))
                     .await
                     .map_err(|e| tool_err(e.to_string(), "try again"))?
-                    .map_err(|e| tool_err(format!("{e:#}"), "leave masked columns out of the change; describe_workbook marks them"))?;
+                    .map_err(|e| tool_err(format!("{e:#}"), hint_for(&e, "leave masked columns out of the change; describe_workbook marks them")))?;
             }
             // A token issued with RFC 9396 authorization details proposes only what they cover.
             let details = match &a.token {
@@ -2169,7 +2178,7 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
                 taint,
                 because: vec![],
             };
-            let v = crate::governance::changesets::propose(state, &a.conn, &wb, p).await.map_err(|e| tool_err(format!("{e:#}"), "fix the proposal and try again"))?;
+            let v = crate::governance::changesets::propose(state, &a.conn, &wb, p).await.map_err(|e| tool_err(format!("{e:#}"), hint_for(&e, "fix the proposal and try again")))?;
             Ok(changesets_for_agent(state, &a, &wb, "propose", v).await)
         }
         "list_controls" => {
