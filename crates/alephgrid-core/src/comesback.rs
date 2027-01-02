@@ -39,7 +39,7 @@ use crate::model::{Conflict, FormulaLanguage};
 use crate::sheetlocks::Tabs;
 use crate::sheetnames::{same, Follows, Log, Names, Read, Says, When};
 use crate::sheets::{LINK_SHEET, MAX_ROWS, SPILL_PREFIX};
-use crate::steps::{all_parts, unknown_since, Footprint, Part, SheetStep, StepDraft, StepInfo, TOO_MUCH};
+use crate::steps::{all_parts, sheet_steps, unknown_since, Footprint, Part, SheetStep, StepDraft, StepInfo, TOO_MUCH};
 use crate::storage;
 use crate::table_formula::{lost_reference, references, rename_column, rename_table, rename_table_column, rewrite_cells, rewrite_ranges, CellRef, FormulaError, RangeForm, RangeRef, Reference, Remember};
 use crate::workbook::Workbook;
@@ -318,6 +318,89 @@ fn may_have_moved(diffs: &[StepDiffs], sheet: u32, cell: &CellRef) -> bool {
     let wrote = |(c, content): (StepCell, bool)| content && (c.sheet, c.row, c.column) == (sheet, row, column);
     // Without whole lines it moved cells in another way, and what it wrote does not say from where.
     lines.is_empty() || lines.iter().any(past) || diffs.iter().flat_map(StepDiffs::cells).any(wrote)
+}
+
+/// A corner of a range, as a tracker says it: the row and the column. A whole column has no row, and so on.
+type Corner = (Option<u32>, Option<u32>);
+
+/// The corners in a tracker: `Plan!R2C2:R3C2`, `#REF!:$B$2`, `#REF!:$B`. The inner `None`: that one was lost. The
+/// outer one: it cannot be read.
+fn ends_of(range: &str) -> Option<[Option<Corner>; 2]> {
+    let corner = |text: &str| -> Option<Option<Corner>> {
+        if text.ends_with("#REF!") {
+            return Some(None);
+        }
+        let text = text.rsplit('!').next()?;
+        if let Some((row, column)) = text.strip_prefix('R').and_then(|rest| rest.split_once('C')) {
+            return Some(Some((Some(row.parse().ok()?), Some(column.parse().ok()?))));
+        }
+        let plain: String = text.chars().filter(|c| *c != '$').collect();
+        let letters = plain.chars().take_while(char::is_ascii_uppercase).count();
+        let (column, row) = plain.split_at(letters);
+        if plain.is_empty() || letters > 3 {
+            return None;
+        }
+        let column = (letters > 0).then(|| column.bytes().fold(0, |n, c| n * 26 + u32::from(c - b'A') + 1));
+        Some(Some((if row.is_empty() { None } else { Some(row.parse().ok()?) }, column)))
+    };
+    if range == "#REF!" {
+        return Some([None, None]);
+    }
+    let (first, last) = range.rsplit_once(':')?;
+    Some([corner(first)?, corner(last)?])
+}
+
+/// What tells whether a range lost an edge with some rows or columns, in a version that let the formula say what it
+/// said before. That version gave it a new tracker, but the earlier ones are still to be found. So a range that now
+/// ends within the place of these lines is one of two. It was longer, and what it was before is there. Or it lost its
+/// edge, and the other edge is there beside a `#REF!`. When neither is there, or both, it counts as lost.
+struct Edges {
+    lines: Vec<StepLines>,
+    /// Nothing but one change to these lines moved the cells.
+    alone: bool,
+    lost: Vec<[Option<Corner>; 2]>,
+    whole: Vec<[Corner; 2]>,
+    /// There is a lost one that cannot be read.
+    unread: bool,
+}
+
+impl Edges {
+    /// Whether a formula over Tables may have lost one. `called`: whether a sheet has, or had, a name.
+    fn lost(&self, formula: &str, called: impl Fn(u32, &str) -> bool) -> bool {
+        ranges_of(formula).iter().any(|range| self.lines.iter().any(|l| called(l.sheet, &range.sheet) && self.lost_with(range, l)))
+    }
+
+    fn lost_with(&self, range: &RangeRef, l: &StepLines) -> bool {
+        let (rows, columns) = (range.form != RangeForm::Columns, range.form != RangeForm::Rows);
+        if !(if l.rows { rows } else { columns }) {
+            return false;
+        }
+        let corners = [(range.row, range.column), (range.end_row.min(MAX_ROWS), range.end_column)];
+        let place = |(row, column): (u32, u32)| i64::from(if l.rows { row } else { column });
+        let (at, count) = (i64::from(l.at), i64::from(l.count));
+        // With several changes the places of the later ones count from those of the first.
+        let alone = self.alone && self.lines.len() == 1;
+        let within = corners.map(|corner| place(corner) >= at && (!alone || place(corner) < at + count));
+        if !within[0] && !within[1] {
+            return false;
+        }
+        if !alone || self.unread {
+            return true;
+        }
+        // A whole row or column has no edge on the other side, and a tracker can say any there.
+        let same_corner = |(row, column): (u32, u32), moved: i64, there: Corner| {
+            let meets = |here: u32, moves: bool, there: Option<u32>| {
+                there.is_none_or(|there| i64::from(here) + if moves && i64::from(here) >= at { moved } else { 0 } == i64::from(there))
+            };
+            (!rows || meets(row, l.rows, there.0)) && (!columns || meets(column, !l.rows, there.1))
+        };
+        let lost = |ends: &[Option<Corner>; 2]| (0..2).all(|n| match ends[n] {
+            Some(there) => !within[n] && same_corner(corners[n], -count, there),
+            None => within[n],
+        });
+        let longer = |ends: &[Corner; 2]| (0..2).all(|n| same_corner(corners[n], count, ends[n]));
+        self.lost.iter().any(lost) || !self.whole.iter().any(longer)
+    }
 }
 
 /// The formula that undoing or redoing a part gives to a calculated column: the Table, the column, and
@@ -827,6 +910,15 @@ impl Workbook {
         let by_name = |name: &str| sheets.get(name.to_lowercase().as_str()).copied();
         // Whether another formula read a cell of a sheet, so that an earlier version followed it there.
         let mut others_read: BTreeMap<u32, bool> = BTreeMap::new();
+        // Rows and columns that an earlier version took while such a formula stood, and that were put back since.
+        let back: Vec<&SheetStep> = flip.others().filter(|o| !o.foot.moved.is_empty() && o.turned_since(at)).collect();
+        for other in &back {
+            let Some(edges) = self.diffs_of(other.step)?.and_then(|diffs| self.edges(&diffs, !other.done, back.len() == 1)) else { continue };
+            if loose.values().any(|formula| edges.lost(&formula.text, |sheet, name| log.names_of(sheet, at).contains(&name.to_lowercase()))) {
+                let (label, again, this) = (&other.label, if other.done { "Undo" } else { "Redo" }, if flip.undo() { "undo" } else { "redo" });
+                return flip.refuse(format!("cells that {reads} may have gone with “{label}”, and nothing tells which. {again} “{label}” first, and {this} this after that"));
+            }
+        }
         for formula in loose.values() {
             for cell in cells_read(&formula.text) {
                 let Some(sheet) = by_name(&cell.sheet) else { continue };
@@ -943,38 +1035,18 @@ impl Workbook {
 
     /// Before 0.8.0 a formula over Tables kept its address when a whole row or column went that was an edge of a
     /// range in it. Putting the row back moves that address on, and it is the one of other cells then. The text
-    /// does not tell that from a formula that is right.
+    /// does not tell that from a formula that is right, but what is left of its tracker does ([`Edges`]).
     fn expect_own_edges_known(&self, flip: &Flip) -> Result<()> {
         if flip.ours() {
             return Ok(());
         }
-        // What the step took out last, and would put back now.
-        let out = if flip.undo() { LineChange::Deleted } else { LineChange::Inserted };
-        let lines: Vec<StepLines> = flip.diffs.iter().flat_map(StepDiffs::lines).collect();
-        if !lines.iter().any(|l| l.change == out) || !self.sheets().lost_ranges() {
-            return Ok(());
-        }
-        // Formulas that were entered after that are right.
-        let mut known: BTreeSet<u32> = flip.kept().iter().filter_map(|t| if let TextOf::Slot(slot) = t.of { Some(slot) } else { None }).collect();
-        for later in flip.others().filter(|o| o.step > flip.info.last) {
-            let diffs = self.diffs_of(later.step)?.unwrap_or_default();
-            let sheets = self.sheets();
-            known.extend(diffs.iter().flat_map(|d| sheets.step_formulas(d, false)).filter_map(|f| slot_in(&f.text)));
-        }
-        let names: Vec<(u32, String)> = self.sheets().every_sheet();
-        let edge = |range: &RangeRef, l: &StepLines| {
-            let (here, all, (first, last)) = match l.rows {
-                true => (range.form != RangeForm::Columns, MAX_ROWS, (range.row, range.end_row)),
-                false => (range.form != RangeForm::Rows, u32::MAX, (range.column, range.end_column)),
-            };
-            // With several changes to the lines the places of the later ones count from those of the first.
-            let one = lines.iter().filter(|o| (o.sheet, o.rows) == (l.sheet, l.rows)).count() == 1;
-            let within = |at: u32| at < all && at as i32 >= l.at && (!one || (at as i32) < l.at + l.count);
-            here && (within(first) || within(last))
-        };
+        let Some(edges) = self.edges(flip.diffs, flip.undo(), true) else { return Ok(()) };
+        let mut known = self.entered_since(flip)?;
+        known.extend(flip.kept().iter().filter_map(|t| if let TextOf::Slot(slot) = t.of { Some(slot) } else { None }));
+        let names = self.sheets().every_sheet();
+        let called = |sheet: u32, name: &str| names.iter().any(|(id, called)| *id == sheet && same(called, name));
         for c in storage::table_cells(&self.conn)?.iter().filter(|c| self.stands(c.slot) && !known.contains(&c.slot)) {
-            let lost = |range: &RangeRef| lines.iter().any(|l| names.iter().any(|(id, name)| *id == l.sheet && same(name, &range.sheet)) && edge(range, l));
-            if !ranges_of(&c.formula).iter().any(lost) {
+            if !edges.lost(&c.formula, called) {
                 continue;
             }
             let place = self.sheets().slot_cells().into_iter().find(|p| p.slot == c.slot).map_or_else(|| "a sheet cell".into(), |p| p.cell.text((false, false)));
@@ -982,6 +1054,49 @@ impl Workbook {
             bail!(Conflict::moved(format!("{}: the formula in {place} may have read cells that it took away, and nothing tells which. Clear that cell, {turn} “{label}” in Change history, and enter the formula again.", flip.what)));
         }
         Ok(())
+    }
+
+    /// What tells whether a formula lost an edge with the rows and columns that undoing (`undo`) or redoing a step
+    /// puts back. `None`: it puts none back, or no formula ever lost one. `alone`: nothing else moved the cells.
+    fn edges(&self, diffs: &[StepDiffs], undo: bool, alone: bool) -> Option<Edges> {
+        let out = if undo { LineChange::Deleted } else { LineChange::Inserted };
+        let lines: Vec<StepLines> = diffs.iter().flat_map(StepDiffs::lines).collect();
+        if !lines.iter().any(|l| l.change == out) {
+            return None;
+        }
+        let (mut lost, mut whole, mut unread) = (Vec::new(), Vec::new(), false);
+        for formula in self.sheets().past_trackers() {
+            for part in formula.split("+ROWS(") {
+                let part = part.strip_prefix("ROWS(").unwrap_or(part);
+                match ends_of(part.strip_suffix(')').unwrap_or(part)) {
+                    Some([Some(first), Some(last)]) => whole.push([first, last]),
+                    Some(ends) => lost.push(ends),
+                    None => unread |= part.contains("#REF!"),
+                }
+            }
+        }
+        (unread || !lost.is_empty()).then_some(Edges { lines, alone, lost, whole, unread })
+    }
+
+    /// The formulas over Tables that were first entered after the step was last undone or redone. A step that moves
+    /// a cell writes the same formula again, and holds it as what was there before too. When nothing tells, a
+    /// formula is not among them.
+    fn entered_since(&self, flip: &Flip) -> Result<BTreeSet<u32>> {
+        let (mut seen, mut new) = (BTreeSet::new(), BTreeSet::new());
+        let mut steps = sheet_steps(&self.conn, 0)?;
+        steps.sort_by_key(|step| step.step);
+        for step in steps {
+            let Some(diffs) = self.diffs_of(step.step)? else { continue };
+            let sheets = self.sheets();
+            let slots = |undo: bool| -> BTreeSet<u32> { diffs.iter().flat_map(|d| sheets.step_formulas(d, undo)).filter_map(|f| slot_in(&f.text)).collect() };
+            let (before, after) = (slots(true), slots(false));
+            if step.step > flip.info.last {
+                new.extend(after.iter().copied().filter(|slot| !seen.contains(slot) && !before.contains(slot)));
+            }
+            seen.extend(before);
+            seen.extend(after);
+        }
+        Ok(new)
     }
 
     /// Before 0.8.0 a step that moved cells and brought or took a calculated column kept one text of its
@@ -1100,6 +1215,24 @@ impl Workbook {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_corners_in_a_tracker() {
+        let corner = |row: u32, column: u32| Some((Some(row), Some(column)));
+        for (text, ends) in [
+            ("Plan!R2C2:R3C2", Some([corner(2, 2), corner(3, 2)])),
+            ("'a+b'!R2C2:R3C2", Some([corner(2, 2), corner(3, 2)])),
+            ("'it''s: 1!'!$AB$2:#REF!", Some([corner(2, 28), None])),
+            ("#REF!:R2C2", Some([None, corner(2, 2)])),
+            ("#REF!:$B", Some([None, Some((None, Some(2)))])),
+            ("#REF!:$2", Some([None, Some((Some(2), None))])),
+            ("#REF!:#REF!", Some([None, None])),
+            ("#REF!", Some([None, None])),
+            ("#REF!:what", None),
+        ] {
+            assert_eq!(super::ends_of(text), ends, "{text}");
+        }
+    }
+
     use ironcalc::base::UserModel;
 
     use super::*;

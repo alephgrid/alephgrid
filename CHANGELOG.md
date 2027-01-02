@@ -71,8 +71,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - What an earlier version deleted comes back with the `#REF!` that the formulas have by then: those of a deleted
     sheet, and those that read deleted rows, columns or cells.
   - When an earlier version deleted the first or last row or column of a range that a formula over a Table reads,
-    the formula kept its address and showed an error, and Undo put it on other cells. Now Undo is refused, but not
-    yet when the formula was moved since (see Known issues). The message names the cell and says how to get both back.
+    the formula kept its address and showed an error, and Undo put it on other cells. Now Undo is refused, also
+    when the formula was moved since. The message names the cell and says how to get both back.
   - When you delete the first or last row or column of a range that a formula over a Table reads, the formula
     shows `#REF!` until you undo that or enter the range again. Before, it kept the old address and could
     show a wrong number later, with no mark.
@@ -191,13 +191,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   that other sheet the name of the deleted one. Undo of both here brings back the name, and refuses to bring back the
   deleted sheet, as nothing in the file tells which of the two sheets the formula read. (#504)
 - In 0.7.0 or 0.6.0 you deleted the first or last row or column of a range that a formula over a Table reads, and the
-  formula shows an error. When its cell was cut and pasted, moved by cells put in or deleted, or sorted after that, or
-  its sheet was deleted in the earlier version, Undo of the deletion still puts the formula on other cells. It then
-  shows a wrong number, with no mark. Clear such a formula before you undo the deletion, and enter it again after that.
-  (#503)
-- In a workbook with such a formula, Undo of rows or columns that an earlier version deleted can also be refused for a
-  formula that is right, when its range starts or ends at that place. The message names the cell. Clear it, undo the
-  deletion from Change history, and enter the formula again.
+  formula shows an error. It can show a number again without Undo, from the cells that stand at the old address now,
+  with no mark: when the Table changes, when the sheet gets another name, or when you type over the formula and undo
+  that. Enter the formula again.
 
 ## 0.7.1-rc.1 - 2027-01-02
 

@@ -713,12 +713,12 @@ impl Sheets {
             })
     }
 
-    /// Whether a range of a formula over Tables ever lost an edge. Its tracker did then, and a formula stays in
-    /// the list of its sheet when no cell holds it any more.
-    pub(crate) fn lost_ranges(&self) -> bool {
-        let Some(m) = &self.model else { return false };
+    /// Every tracker that the ranges of formulas over Tables ever had, as `ROWS(Plan!R2C2:R3C2)`: a formula stays
+    /// in the list of its sheet when no cell holds it any more. One that lost an edge says `ROWS(#REF!:R2C2)`.
+    pub(crate) fn past_trackers(&self) -> Vec<String> {
+        let Some(m) = &self.model else { return Vec::new() };
         let links = m.get_model().workbook.worksheets.iter().find(|w| w.name == LINK_SHEET);
-        links.is_some_and(|w| w.shared_formulas.iter().any(|f| f.starts_with("ROWS(") && f.contains("#REF!")))
+        links.into_iter().flat_map(|w| &w.shared_formulas).filter(|f| f.starts_with("ROWS(")).cloned().collect()
     }
 
     /// The result of calling `d` with `args` as cell inputs, as displayed, and its kind.
