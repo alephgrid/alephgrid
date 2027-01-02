@@ -107,8 +107,8 @@ renamed or deleted column, a move of a table on its sheet. The log is stored in 
 * **A deleted sheet whose name is taken** does not come back. The message names the step that gave the other
   sheet this name: undo that one first. If you rename the other sheet by hand instead, formulas that say the
   name go on reading that sheet. When the other sheet was deleted as well, the first one still does not come back
-  if formulas may have read the other one in between. Undo the later changes first. If the tab on its left is gone, the sheet comes back after the nearest one on
-  its left that is still there.
+  if formulas may have read the other one in between. Undo the later changes first. If the tab on its left is
+  gone, the sheet comes back after the nearest one on its left that is still there.
 * **A name that a sheet got goes back alone.** A formula that names a deleted sheet reads the next sheet that
   gets this name. Undo of that does not take the formula along: it waits for the deleted sheet again. It is
   refused when somebody changed or moved such a formula since.
