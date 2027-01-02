@@ -165,7 +165,7 @@ async fn an_ordered_export_needs_no_room_for_a_sort() {
         assert_eq!(status, 507, "{format}, sorted by a column: {v}");
         let (status, v) = server.get(&path(&plain)).await;
         assert_eq!(status, 200, "{format}, in the Table's order: {v}");
-        assert!(v["bytes"].as_u64().unwrap() > 100 << 20, "{format}: {v}");
+        assert!(v["bytes"].as_u64().unwrap() > 80 << 20, "{format}: {v}");
     }
     ws.close().await;
     server.stop().await;

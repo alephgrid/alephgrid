@@ -164,10 +164,22 @@ fn exported_rows_equal_the_sorted_export() {
     check_exports(&mut t, "after the workbook was opened again");
 }
 
-/// Every format, with four threads and with one: the engine writes a file in another way then.
+/// A workbook opened as the server opens it, with the Table `t` of [`ROWS`] rows and four threads.
+/// The engine has no threads of its own for files then, and it scans a Table in another way.
+fn as_the_server_opens_it() -> TempWb {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = Lockdown { allowed: vec![dir.path().to_path_buf()], settings: vec![("threads".into(), "4".into())] };
+    let mut wb = Workbook::open_locked(&dir.path().join("wb.duckdb"), &lock).unwrap();
+    assert_eq!((wb.setting("async_threads").unwrap(), wb.setting("threads").unwrap()), ("0".into(), "4".into()));
+    wb.create_table_from_query("t", &rows_sql(ROWS)).unwrap();
+    TempWb { dir, wb }
+}
+
+/// Every format, with four threads and with one: the engine writes a file in another way then. With
+/// the server's settings; the other tests here have the engine's own.
 #[test]
 fn every_format_and_one_thread_give_the_rows_in_order() {
-    let mut t = with_rows(ROWS);
+    let mut t = as_the_server_opens_it();
     let view = t.wb.open_view(spec("t")).unwrap().view_id;
     for n in [4, 1] {
         threads(&t, n);
@@ -278,14 +290,13 @@ fn tables_with_formulas_are_exported_in_order() {
     }
 }
 
-/// Run `export` on a reader in its own thread, and `meanwhile` here when the order was looked at and
-/// the file is not begun.
-fn before_the_copy(t: &mut TempWb, export: impl FnOnce(&Reader) -> anyhow::Result<()> + Send + 'static, meanwhile: impl FnOnce(&mut Workbook)) {
+/// Run `export` on a reader in its own thread, and `meanwhile` here when it comes to `point`.
+fn while_an_export_waits(t: &mut TempWb, point: &'static str, export: impl FnOnce(&Reader) -> anyhow::Result<()> + Send + 'static, meanwhile: impl FnOnce(&mut Workbook)) {
     let reader = t.wb.reader().unwrap();
     let (reached, wait_reached) = std::sync::mpsc::channel();
     let (resume, wait_resume) = std::sync::mpsc::channel::<()>();
     let job = std::thread::spawn(move || {
-        crate::faults::run_at("export_copy", move || {
+        crate::faults::run_at(point, move || {
             reached.send(()).unwrap();
             let _ = wait_resume.recv();
         });
@@ -298,15 +309,19 @@ fn before_the_copy(t: &mut TempWb, export: impl FnOnce(&Reader) -> anyhow::Resul
     }
     drop(resume);
     job.join().unwrap().unwrap();
-    assert!(stopped, "the export has no point \"export_copy\" between the proof and the copy");
+    assert!(stopped, "the export never came to the point {point:?}");
 }
 
-/// Somebody inserts and deletes rows after the order was proved and before the file is written. The
-/// file holds the Table of the proof. With a proof and a copy in two snapshots it would hold the new
-/// rows at the end.
+/// Somebody inserts and deletes rows while an export runs: just before the order is proved, and
+/// just before the file is written. The file holds the Table as it was when the export began.
+///
+/// Both moments are needed. With the proof and the copy in two snapshots, a change at the first one
+/// is not in the proof and is in the copy, with the new rows at the end. At the second one the
+/// snapshot of the copy can be fixed already, and the file is right by luck.
 #[test]
 fn a_change_between_the_proof_and_the_copy_is_not_in_the_file() {
-    for whole_table in [false, true] {
+    for (point, whole_table) in [("export_proof", false), ("export_proof", true), ("export_copy", false), ("export_copy", true)] {
+        let what = format!("a change at {point}, whole Table: {whole_table}");
         let mut t = with_rows(ROWS);
         let view = t.wb.open_view(spec("t")).unwrap().view_id;
         let format = ExportFormat::Parquet;
@@ -314,13 +329,14 @@ fn a_change_between_the_proof_and_the_copy_is_not_in_the_file() {
         write_sorted(&t.wb, "t", ALL, "_rf_ord", &want, format);
         let out = got.clone();
         let export = move |r: &Reader| if whole_table { r.export_table_parquet("t", &out) } else { r.export_view(view, &out, format) };
-        before_the_copy(&mut t, export, |wb| {
+        while_an_export_waits(&mut t, point, export, |wb| {
             wb.insert_rows(view, 1_000, 3).unwrap();
             wb.delete_rows(view, 400_000, 50).unwrap();
         });
-        assert!(falls(&t.wb, "t") > 0, "the change is in the workbook");
-        same_rows(&t.wb, &got, &want, format, "a change before the copy");
-        check_exports(&mut t, "after that change");
+        assert!(falls(&t.wb, "t") > 0, "the change is in the workbook: {what}");
+        same_rows(&t.wb, &got, &want, format, &what);
+        // The next export has the change.
+        check_table(&t, "t", format, &format!("after {what}"));
     }
 }
 
@@ -343,37 +359,46 @@ fn an_error_in_the_proof_ends_the_export() {
     assert_eq!((copies.get(), out.exists()), (1, true));
 }
 
-/// A person cancels at some moment of an export. It ends with an error or is complete, and the same
-/// connection exports the right rows afterwards. Opened as the server does: with the engine's
-/// other way to write files a cancelled one can wait for ever.
+/// A person cancels an export, at four moments from the proof on. As in the server, the stop is sent
+/// again until the export has ended: one that falls between two statements is lost. The export ends
+/// with an error or is complete, and the same connection exports the right rows afterwards. Opened as
+/// the server does: with the engine's other way to write files a cancelled one can wait for ever.
 #[test]
 fn a_cancelled_export_leaves_a_connection_that_works() {
-    let dir = tempfile::tempdir().unwrap();
-    let lock = Lockdown { allowed: vec![dir.path().to_path_buf()], settings: vec![("threads".into(), "4".into())] };
-    let mut wb = Workbook::open_locked(&dir.path().join("wb.duckdb"), &lock).unwrap();
-    wb.create_table_from_query("t", &rows_sql(ROWS)).unwrap();
-    let view = wb.open_view(spec("t")).unwrap().view_id;
+    let mut t = as_the_server_opens_it();
+    let view = t.wb.open_view(spec("t")).unwrap().view_id;
     let format = ExportFormat::Parquet;
-    let mut r = wb.reader().unwrap();
+    let mut r = t.wb.reader().unwrap();
+    let mut cancelled = 0;
     for wait in [0, 5, 20, 80] {
-        let (stop, out) = (r.interrupt_handle(), file(dir.path(), format));
+        let (stop, out) = (r.interrupt_handle(), file(t.dir.path(), format));
+        let (proving, wait_proving) = std::sync::mpsc::channel();
         let job = std::thread::spawn(move || {
+            crate::faults::run_at("export_proof", move || proving.send(()).unwrap());
             let done = r.export_view(view, &out, format);
             (r, done)
         });
+        wait_proving.recv().expect("the export never came to the point \"export_proof\"");
         std::thread::sleep(std::time::Duration::from_millis(wait));
-        stop.interrupt();
+        while !job.is_finished() {
+            stop.interrupt();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
         let (back, done) = job.join().unwrap();
         r = back;
         if let Err(e) = done {
+            cancelled += 1;
             assert!(format!("{e:#}").to_lowercase().contains("interrupt"), "after {wait} ms: {e:#}");
         }
-        assert!(!r.release(), "no transaction stays open");
-        let (got, want) = (file(dir.path(), format), file(dir.path(), format));
-        write_sorted(&wb, "t", ALL, "_rf_ord", &want, format);
+        // A stop can hit the end of the transaction too. The server does this before the connection
+        // is used again.
+        r.release();
+        let (got, want) = (file(t.dir.path(), format), file(t.dir.path(), format));
+        write_sorted(&t.wb, "t", ALL, "_rf_ord", &want, format);
         r.export_view(view, &got, format).unwrap();
-        same_rows(&wb, &got, &want, format, "after a cancelled export");
+        same_rows(&t.wb, &got, &want, format, "after a cancelled export");
     }
+    assert!(cancelled > 0, "no export was cancelled");
 }
 
 /// The names of the steps the engine plans for `select`, from the top, and whether each has at most
