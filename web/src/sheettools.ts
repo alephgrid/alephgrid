@@ -1,5 +1,6 @@
 // What the dialogs of the Data menu share: the sheet they work on, fields that hold cells, and
 // the shape of a dialog that asks, runs once and says what it did.
+import type { Seen } from "./aim";
 import type { Rpc } from "./api";
 import { columnLetter } from "./format";
 import { icon } from "./icons";
@@ -21,6 +22,11 @@ export interface SheetHost {
   text(row: number, column: number): string;
   /** A number written the way a cell of the open sheet shows its own. */
   like(at: CellSpot, n: number): string;
+  /** How these rows of sheet `id` lay when the dialog was opened, which every change of cells tells the server (see
+   *  aim.ts). It fails when they are not there any more. */
+  layout(id: number, at: { row: number; rows?: number }): Seen<number>;
+  /** What a cell of the open sheet had then, as far as it was read: the change is refused when it has something else. */
+  had(at: CellSpot): string | undefined;
   /** Read the open sheet again, with its sizes and groups. */
   changed(): Promise<void>;
   /** Do `work`, which moves rows or columns: what the person does meanwhile waits for it. */

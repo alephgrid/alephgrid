@@ -40,7 +40,7 @@ the Rust types and are the precise definition of every request, event and result
 { "event": "agents_changed", "origin": 3, "revision": 17 }  // how agents may write changed, or one was stopped or resumed
 { "event": "agent_activity", "connection": "…", "agent": "…", "tool": "read_range", "ok": true, "done": false, "sheet": "Q1", "range": "B2:C9" }  // a call started; again with done: true when it ends
 { "event": "workbook_deleted", "origin": 0 }  // moved to the trash; the server then closes the socket
-{ "event": "workbook_closed", "reason": "idle" | "stopped" | "shutdown" }  // reconnect to reopen
+{ "event": "workbook_closed", "reason": "idle" | "stopped" | "shutdown" | "restarting" }  // reconnect to reopen, and to send again what was not acknowledged
 { "event": "committed", "origin": 3, "revision": 18 }  // a change with nothing to refresh
 { "event": "resync", "revision": 19 }  // refresh what is shown: a broad change, or events dropped for this slow client
 { "event": "progress", "request": 9, "percentage": 41.5 }  // a long request of this connection
@@ -74,8 +74,8 @@ connection are queued in the order they arrive.
 
 Every request is a job for its workbook. Reads (`tables`, `view_info`, `fetch`, `stats`, `sheets`,
 `sheet_fetch`, `saved_views`, `history`; and, as bulk reads, `open_view`, `update_view`, `query`)
-run on reader connections and never wait for a change; one reader is always kept for interactive
-reads. Changes run one at a time. Interactive jobs go before bulk ones (imports, queries, copies,
+run on reader connections and never wait for a change; bulk reads always leave one reader for
+interactive reads. Changes run one at a time. Interactive jobs go before bulk ones (imports, queries, copies,
 `create_*`), except bulk jobs that have waited 2 s; connections take turns.
 
 * At most 32 requests per connection and 256 per workbook may wait or run; beyond that the reply is
@@ -85,7 +85,7 @@ reads. Changes run one at a time. Interactive jobs go before bulk ones (imports,
   `--request-timeout` (interactive, default 30 s) or `--job-timeout` (bulk, default 1 h). A request
   past its deadline fails with `deadline_exceeded`; a running one is interrupted.
 * `{"op": "cancel", "request": 9}` cancels this connection's request 9 (result: whether it was
-  found). A waiting request is removed, a running one interrupted; it then fails with
+  found). A waiting request is removed, a running one interrupted, and no other; it then fails with
   `code: "cancelled"`. A change that already committed stays committed.
 * Closing the connection cancels its waiting and running requests.
 

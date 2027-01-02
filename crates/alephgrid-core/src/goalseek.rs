@@ -17,6 +17,22 @@ const MAX_CELLS: usize = 500_000;
 const MAX_TRIES: u32 = 200;
 const MAX_TIME: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
+thread_local! {
+    /// On this thread time is up after so many tries, and not by the clock: a test must not go by the speed of
+    /// the machine.
+    pub(crate) static TIME_FOR_TRIES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+fn time_is_up(until: Instant, tries: u32) -> bool {
+    #[cfg(test)]
+    if let Some(most) = TIME_FOR_TRIES.get() {
+        return tries > most;
+    }
+    let _ = tries;
+    Instant::now() > until
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct GoalSought {
     /// The number to write, or the nearest that was found.
@@ -29,6 +45,10 @@ pub struct GoalSought {
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<f64>,
+    /// Time was up before the search came to its end: there may be an answer that was not reached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub late: bool,
 }
 
 /// A cell, from 0.
@@ -164,9 +184,10 @@ impl Reader {
         drop(bytes);
         copy.set_evaluation_limits(crate::limits::SHEET_EVALUATION_CELLS, None);
         let until = Instant::now() + MAX_TIME;
-        let mut late = false;
+        let (mut late, mut tries) = (false, 0);
         let mut result = |x: f64| -> Option<f64> {
-            if Instant::now() > until {
+            tries += 1;
+            if time_is_up(until, tries) {
                 late = true;
                 return None;
             }
@@ -185,7 +206,7 @@ impl Reader {
         let Some((value, result, found)) = better.or(sought) else {
             bail!(if late { "this takes too long to work out" } else { "the formula gives no number to start from" });
         };
-        Ok(GoalSought { value, result, found, before })
+        Ok(GoalSought { value, result, found, before, late: late && !found })
     }
 }
 

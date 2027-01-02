@@ -24,7 +24,7 @@ use ts_rs::TS;
 use crate::auth::{bad_request, not_found, refused, Cap, Principal, Space, SpaceRole};
 use crate::http::{blocking, http_job, ApiResult};
 use crate::sched::Class;
-use crate::state::{dir_size, read_meta, AppState, Shared, Work, WorkbookMeta, DB_FILE, EXPORTS};
+use crate::state::{dir_size, read_meta, AppState, ReadFor, Shared, Work, WorkbookMeta, DB_FILE, EXPORTS};
 use crate::templates::{BuiltInTemplate, BUILT_IN};
 
 /// Versions of one workbook.
@@ -141,6 +141,9 @@ impl AppState {
     /// Which formulas are kept back from `p`, who reads `id` with `role`. A version has the
     /// protection of the day it was saved. For those who only read its workbook, it shows no
     /// formula at all once the workbook hides one: no more than they see today.
+    ///
+    /// It can run while a reader of the version is held, and waits for one of its workbook. That
+    /// is safe in this order only: see [`Self::expect_as_protected`].
     pub(crate) fn hiding_from(&self, p: &Principal, id: &str, role: SpaceRole) -> Result<Hiding> {
         if !role.read_only() {
             return Ok(Hiding::Nothing);
@@ -149,7 +152,7 @@ impl AppState {
         if !self.require_workbook(p, &of, Cap::View)?.1.read_only() {
             return Ok(Hiding::Hidden);
         }
-        let hides = self.get(&of)?.with_reader(|r| Ok(r.has_hidden_formulas()))?;
+        let hides = self.get(&of)?.read_blocking(ReadFor::person(self), |r| Ok(r.has_hidden_formulas()))?;
         Ok(if hides { Hiding::Every } else { Hiding::Hidden })
     }
 
@@ -165,10 +168,15 @@ impl AppState {
 
     /// Refuse to make a workbook of the earlier copy `id` when the workbook it was saved from
     /// masks or hides something since that the copy does not.
+    ///
+    /// Readers of two workbooks are held at once, always the copy's first. So who holds a reader
+    /// and waits for another waits for an older workbook, never the other way, and no two can
+    /// wait for each other.
     pub(crate) fn expect_as_protected(&self, id: &str) -> Result<()> {
         let Some(of) = self.kept(id).and_then(|k| k.version_of.or(k.template_of)).filter(|of| self.workbook_is_here(of)) else { return Ok(()) };
         let (live, copy) = (self.get(&of)?, self.get(id)?);
-        if live.with_reader(|live| copy.with_reader(|copy| copy.protects_less_than(live)))? {
+        let of = ReadFor::person(self);
+        if copy.read_blocking(of.clone(), |copy| live.read_blocking(of, |live| copy.protects_less_than(live)))? {
             return Err(refused("the workbook this was saved from masks or hides more since, and a copy would show it. Nothing was made. Save it again, or open the version and copy what you need"));
         }
         Ok(())
@@ -338,7 +346,7 @@ pub async fn restore_version(State(state): State<Shared>, Extension(p): Extensio
         let staged = scratch.join(DB_FILE);
         let ready = (|| -> Result<()> {
             let open = s.get(&vv)?;
-            s.snapshot_to(&open, &vv, &staged)?;
+            s.snapshot_to(&open, &vv, &staged, ReadFor::person(&s).long())?;
             alephgrid_core::versions::revision_of(&staged, &alephgrid_core::storage::Lockdown::default()).context("reading the version")?;
             Ok(())
         })();
@@ -376,7 +384,9 @@ pub async fn restore_version(State(state): State<Shared>, Extension(p): Extensio
     state.quota.forget(&space.id);
     let s = state.clone();
     let i = id.clone();
-    let _ = blocking(move || s.get(&i)?.refresh_summary()).await;
+    if let Ok(h) = blocking(move || s.get(&i)).await {
+        let _ = h.renew_summary().await;
+    }
     state.auth.record(&p, "version_restored", &space, &id, json!({ "version": v, "name": meta.name, "revision": revision }));
     Ok(Json(json!({ "revision": revision })))
 }
@@ -458,7 +468,9 @@ pub async fn use_template(State(state): State<Shared>, Extension(p): Extension<P
             let _ = blocking(move || s.delete(&id).and_then(|_| s.purge(Some(&id)))).await;
             return Err(e.into());
         }
-        let _ = blocking(move || s.get(&id)?.refresh_summary()).await;
+        if let Ok(h) = blocking(move || s.get(&id)).await {
+            let _ = h.renew_summary().await;
+        }
         state.auth.record(&p, "workbook_created", &space, &meta.id, json!({ "name": meta.name, "template": t }));
         return Ok(Json(meta));
     }

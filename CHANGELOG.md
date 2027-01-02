@@ -6,8 +6,36 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Changed
+
+- **The import of a Parquet or Arrow file can use every thread.** The rows take their ids from the file's own row
+  numbers, and the Table is the same as before. This also holds for the first read of a linked Table. One thread does
+  the work, as before, when the file has one row group, when the row groups are large for the memory limit, or when a
+  column of the file is named `file_row_number`. The step that reads an Arrow file first still uses one thread.
+  An import that runs out of memory with every thread is tried once more with one. The first read of a linked Table
+  and an agent's import from a data lake are not tried again: they are refused.
+  Measured is the step that makes the Table, the middle of three runs. On a laptop with 8 cores and 8 GB, in a
+  development build: 2 million rows of 7 columns took 0.43 s before and 0.10 s now with 8 threads, and 0.50 s and
+  0.16 s with 4. On a large machine, in the database's own command line and not in Alephgrid: 100 million rows took
+  129 s before, 38 s with 4 threads and 22 s with 8. A file with very many columns gains less, or nothing when the
+  memory limit is small. With very small row groups as well, it can take a little longer than before: about 2 s more
+  in an import of 17 to 18 s, for 1,000 columns in 200 row groups of 2,048 rows.
+
 ### Fixed
 
+- **A file or query with a column named `_rf_id` keeps its row order.** The Table was ordered by the values of that
+  column, or the import was refused when they were text. A Table that was made this way before keeps its order;
+  import the file again to get the right one.
+- **Stopping one read could stop another person's read.** When somebody cancelled a query, closed the page or
+  ran out of time, another read of the same workbook could stop with it. Key figures then came back without a
+  value, evidence for a change was shown as not checked, or an agent's tool call failed for no reason. Now
+  only the read that was meant stops. The same could happen to a change that the server made itself, such as
+  storing results of functions, and is fixed too. All reads now wait in one line. So opening, sorting or
+  filtering a Table, a query, an export, totals and find no longer start while the workbook is being copied,
+  its key figures or the evidence of a change are worked out, or missing function results are searched for.
+  They wait until that has ended. Opening the workbook does not wait for it. An agent that lists its workbooks
+  still gets the others when one is too busy to answer. When 192 requests of people, or 192 reads of agents,
+  wait in the whole server, the next one is told to try again shortly.
 - **What-if tools no longer show numbers that did not follow the value they stand for** (#443). Goal seek, data
   tables, scenario reports and the solver try values on a copy of the sheets. There, what a formula takes from a
   Table kept its present value. So a result that depends on the tried cell through a Table was wrong, with no mark.
@@ -17,6 +45,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   The same goes for results of another data table and for the cells of a pivot table. A formula over a Table and a
   pivot table that go by a marked result of a data table are marked now too, and so is what reads them. The
   advanced filter refuses a criteria formula that reads a Table: it compared with an error or with empty cells.
+- **Goal seek says when its time was up.** After ten seconds it stops. It then said *No answer was found*, as if
+  there were none, which a slow computer or a large workbook could bring about. Now it says that there may be one.
 - **Data tables and pivot tables that read each other follow in one change, however many there are** (#446). A pivot
   table over the results of a data table showed the numbers from before the last change, with no mark, until
   something else changed. So did the later ones in a row of more than four pivot tables.
@@ -30,6 +60,61 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   with every change, with no mark. It follows again when the formulas allow it.
 - **A SQL function or query that needs something Alephgrid does not have says so.** It told you to install an
   extension of the database, which nobody can do here.
+- **A change made while the server closes an unused workbook is saved** (#439). The server closes a workbook
+  that was not used for a while, or when it needs room for another one. A change made at that moment could be
+  lost, after 30 seconds on a team server and after 60 minutes on your own computer, and the panel still said
+  "Everything is saved". Now the page opens the workbook again by itself and saves the change. If somebody
+  else changed the cell of a value you typed meanwhile, the page says so and offers *Overwrite*. If the page
+  cannot connect for 90 seconds (60 minutes on your own computer), also because the computer slept, it says
+  "Not saved" and what was lost, and the panel no longer says that everything is saved. With nothing to save,
+  the workbook stays closed until you use it, as before.
+  - What you typed in a cell and did not finish stays there. The panel says that it is not saved yet, and after
+    *Open again* you go on in the same cell. Before, it could be lost, and the panel said "Everything is
+    saved".
+  - A formula that was still being checked when the connection was lost, for any reason, is now checked again
+    when the page is connected, and then saved. One that cannot be read is not saved: it is back in its cell,
+    with the reason. Before, a message appeared and the formula was gone.
+  - An entry that comes back to you to be corrected remembers what its cell showed when you typed it, and
+    where the cell was. If somebody else changed the cell since, the page asks before it replaces that. If rows
+    or columns were moved since, a note says so. Before, the corrected entry could replace their value or land
+    in another row, also when the connection was never lost.
+- **What waited behind a lost change no longer replaces what somebody else entered** (#449).
+  A change that cannot be sent in time is lost, as before. But what you did after it was still done: a fill
+  copied the cell without your value over what somebody else had entered meanwhile, a row was deleted together
+  with their new value, and Undo took back an older step. Then the page said "Saved". Now a fill, a paste of
+  copied cells, a format, rows and columns that you put in or delete, a change of the sheets, Undo and Redo are
+  lost together with the change before them. Values that you typed are still saved, unless somebody else
+  changed their cells. A value that you typed into the cell of the lost one, or after an Undo that was lost, is
+  not saved at once: a note gives it back to you, and you can enter it again.
+  - The message, the status and the panel name everything that was lost. The page says "Not saved" until
+    something is saved that you changed after the loss.
+  - Rows and columns that you put in or delete wait until the values that you typed before are saved. Before,
+    such a value could land in another row.
+- **A command is for what you saw when you gave it** (#456). While a menu was open, or while an entry made
+  before was still being saved, somebody else could put in, delete or move rows or columns. *Delete row*,
+  *Clear contents*, *Insert row above*, *Delete column* and other commands then changed what had come to that
+  place. A record that somebody else had just added could be deleted in place of the one you chose. Now the page
+  remembers what was there when you pressed the key or opened the menu. Records of a Table are found wherever they
+  are by then. When ordinary cells were moved meanwhile, nothing is changed, and the page says so.
+  - A paste of cells that you cut could move other cells, when rows or columns of the sheet had been moved since.
+    Now the page asks you to cut them again. *Cut* after a copy that did not succeed no longer moves the cells of
+    the copy before it.
+- **What the page has not read yet is not replaced without a question** (#458). After you open a sheet or go to
+  a far cell, its cells are "loading" for a moment. What you typed, pasted or filled there at once replaced
+  whatever the cells held, also what somebody else had just entered, and *Delete* cleared it. Now the page knows
+  what it read last in each cell. If somebody else changed the cell since, or if it is not empty and was never
+  on your screen, nothing is changed. The page says so and offers *Overwrite*. It does not ask about a value that
+  you entered there yourself. It does ask when your own sort, *Remove duplicates* or the Undo of a paste brought
+  something into the cell that you have not seen there.
+  - When several values that you typed in a row cannot be saved, the page asks about the first one. The others
+    are kept in a note, and you can enter them again. So is the value of a question that you do not answer, when
+    another message takes its place or after 16 seconds. Before, all these values were lost. *Close* gives the
+    value up. If you leave the workbook while the question is there, the page asks first.
+  - The question goes when you enter something else in its cell. Before, it stayed, and *Overwrite* then put the
+    older value over the newer one.
+  - *Undo* and *Redo* that you press while a typed value, *Delete*, a paste or a fill is still being saved are for
+    that change. When it is refused, they do nothing and say so. They do not take back something older.
+  - After *Overwrite* the keyboard is in the cells again. Before, what you typed next went nowhere.
 
 ### Faster
 
@@ -50,6 +135,21 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - A data table or pivot table with `INDIRECT` or `OFFSET` on the way can keep older numbers, marked as out of date,
   although it could follow: a data table beside a pivot table whose source also uses one of them, and a pivot table
   over a random number that is read through `INDIRECT`. (#478)
+- When somebody else sorts ordinary cells while you have a menu open, the page does not notice it. *Delete row*
+  then deletes the row that stands in that place now. (#481)
+- A paste, a fill or a move of cells replaces what somebody else enters in its cells at the same moment, without a
+  question. Undo brings it back. (#482)
+- *Remove duplicates*, *Split text to columns* and *Group rows* go by the place that you had selected. When somebody
+  else puts in, deletes or moves rows or columns before they are done, they change the cells, or group the rows,
+  that stand there now. (#473)
+- After a value is refused, the status can say "Saved" for a moment, until the message about it is there. (#483)
+- After you sort ordinary cells or press Undo, rows far down show their old values for a moment. What you type there
+  is not saved at once. The page asks, and says that somebody else changed the cell, although you did. What you
+  paste there replaces the value without a question. Undo brings it back. (#485)
+- *Undo* takes back an older change when you press it right after you entered a column name that is refused, or a
+  formula beside a Table, also one without a mistake. (#495)
+- When you enter a formula with a mistake, press Undo and type at once, what you type goes into the formula, which is
+  open again in its cell. (#496)
 
 ## 0.7.1-rc.1 - 2027-01-02
 

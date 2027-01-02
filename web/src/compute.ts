@@ -164,11 +164,12 @@ export function waitForCompute(workbook: string, host: HTMLElement, leave: () =>
   });
 }
 
-/** What the paused screen says: what was released and what is kept. */
-export function pausedText(s: RuntimeStatus | null): string {
+/** What the paused screen says: what was released and what is kept. `unsaved`: what was lost or still
+ *  waits in the page, in words; empty when everything is saved. */
+export function pausedText(s: RuntimeStatus | null, unsaved: string): string {
   const idle = s ? minutes(s.policy.idle_timeout_ms) : "a while";
-  const kept = s ? ` (${bytes(s.storage_bytes)} on disk)` : "";
-  return `This workbook was closed to free memory: it was not used for ${idle}, or the server needed room for another workbook. Everything is saved${kept}. Opening it again takes a moment.`;
+  const size = s ? ` (${bytes(s.storage_bytes)} on disk)` : "";
+  return `This workbook was closed to free memory: it was not used for ${idle}, or the server needed room for another workbook. ${unsaved || `Everything is saved${size}.`} Opening it again takes a moment.`;
 }
 
 /**

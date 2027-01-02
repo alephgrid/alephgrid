@@ -219,7 +219,7 @@ pub async fn sample(State(state): State<Shared>, Extension(p): Extension<Princip
     };
     // The library lists its tables and rows.
     let (s, w) = (state.clone(), wb.clone());
-    blocking(move || s.get(&w)?.refresh_summary()).await?;
+    blocking(move || s.get(&w)).await?.renew_summary().await?;
     // The built-in connection: it reads this workbook only and proposes; its token is never
     // shown or kept.
     let (s, pp, sp, w) = (state.clone(), p.clone(), space.clone(), wb.clone());

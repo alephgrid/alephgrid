@@ -242,7 +242,7 @@ async fn reads_beside_a_busy_writer_queue_one_replacement() {
     let spec = json!({ "table": "names" }).to_string();
     let exported = server.request(Method::GET, &format!("/api/workbooks/{wb}/export")).query(&[("format", "csv"), ("spec", spec.as_str())]).send().await.unwrap().status().as_u16();
     // As `recalculate_later` does it; a refusal would be stored as the reason why it failed.
-    let ticket = h.with_reader(|r| Ok(r.shared().results_queued("t"))).unwrap();
+    let ticket = h.results_queued("t").unwrap();
     let job = Job { key: (0, 1 << 50), class: Class::Bulk, deadline: std::time::Instant::now() + std::time::Duration::from_secs(60) };
     let recalculated = h.run(job, None, None, Work::Read(Box::new(move |r: &alephgrid_core::Reader| r.recalculate("t", Some(ticket))))).await;
     let refused = recalculated.err().map(|e| e.to_string());
