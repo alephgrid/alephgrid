@@ -48,7 +48,9 @@ fn r5_honest_simulations() {
     for (what, f) in [("error now and then", "=IF(RAND()<0.3,NA(),OFFSET($A$1,0,4))"), ("plain", "=RAND()+OFFSET($A$1,0,4)")] {
         let (mut b, mut marks) = (book(), 0);
         b.set("E1", "1");
-        pivot(&mut b, 3, "=1", f);
+        // The formula comes after the pivot: one is not made over a source that shows an error just then.
+        pivot(&mut b, 3, "=1", "1");
+        b.set("G5", f);
         for i in 0..12 {
             b.set("H1", &i.to_string());
             // A sum over a source that shows an error is refused, and the pivot says so. That is another matter.
