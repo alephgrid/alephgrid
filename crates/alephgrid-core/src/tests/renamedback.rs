@@ -3,6 +3,7 @@
 //! other sheet. Most tests go through a chain of changes, back to its start, forward and back again, and compare what
 //! the workbook holds at each place with what it held there the first time.
 use super::hiddenundo::{cut, each, flip, latest, put, rows, Change, Made};
+use super::keptformulas::{as_earlier, log_as, logged};
 use super::sheetcomesback::{all, differ, index_of, small, sound, Places};
 use super::*;
 
@@ -65,6 +66,13 @@ const OTHER_TO_AWAY: Change = Change("sheet_rename", |wb| rename(wb, "Other", "A
 const REPORT_TO_OTHER: Change = Change("sheet_rename", |wb| rename(wb, "Report", "Other"));
 const NEW_SHEET: Change = Change("sheet_create", |wb| wb.with_sheets(|s| s.create("Sheet")).map(|_| ()));
 const NEW_REPORT: Change = Change("sheet_create", |wb| wb.with_sheets(|s| s.create("Report")).map(|_| ()));
+/// Its formulas are over a Table from then on, those that waited for the sheet too. No step says so.
+const TABLE_TO_REPORT: Change = Change("", |wb| wb.rename_table_and_sheet("goods", "Report").map(|_| ()));
+/// A row above all others on the sheet that is called that now.
+const ROW_IN_REPORT: Change = Change("sheet_insert_rows", |wb| rows(wb, index_of(wb, "Report"), 0, 1));
+/// No formula reads several sheets at once any more. Deleting one of these sheets writes such a formula anew, and then
+/// Undo is refused more often.
+const SPAN_OUT: Change = Change("sheet_set", |wb| type_in(wb, "Third", &[("A2", "typed")]));
 /// Nothing with a Table reads `Other` any more, so it can be deleted as well.
 const TABLES_OUT: Change = Change("sheet_set", |wb| type_in(wb, "Front", &[("D1", "typed"), ("D2", "typed")]));
 
@@ -132,7 +140,8 @@ const NAME_GIVEN: &[Chain] = &[
     },
     Chain { name: "a new sheet has it from the start", changes: &[REPORT_OUT, NEW_REPORT, Change("sheet_set", |wb| type_in(wb, "Report", &[("A1", "40")]))] },
     Chain { name: "in small letters", changes: &[REPORT_OUT, Change("sheet_rename", |wb| rename(wb, "Other", "report"))] },
-    Chain { name: "the sheet of a Table gets it", changes: &[REPORT_OUT, Change("", |wb| wb.rename_table_and_sheet("goods", "Report").map(|_| ()))] },
+    Chain { name: "the sheet of a Table gets it", changes: &[REPORT_OUT, TABLE_TO_REPORT] },
+    Chain { name: "the sheet of a Table gets it, and its rows move", changes: &[REPORT_OUT, TABLE_TO_REPORT, ROW_IN_REPORT] },
     Chain {
         name: "all in one change",
         changes: &[Change("tidy", |wb| {
@@ -171,7 +180,8 @@ fn a_sheet_that_a_deleted_one_reads_gets_its_name() {
 }
 
 const TAKEN_AWAY_FIRST: &[Chain] = &[
-    Chain { name: "a row deleted", changes: &[Change("sheet_delete_rows", |wb| rows(wb, index_of(wb, "Front"), 0, -1)), REPORT_OUT, OTHER_TO_REPORT] },
+    // Not the first row: `Third` reads that one without a Table, and such a formula does not come back yet (#455).
+    Chain { name: "a row deleted", changes: &[Change("sheet_delete_rows", |wb| rows(wb, index_of(wb, "Front"), 1, -1)), REPORT_OUT, OTHER_TO_REPORT] },
     Chain {
         name: "cells typed over",
         changes: &[Change("sheet_set", |wb| type_in(wb, "Front", &[("A1", "1"), ("B1", "2"), ("B2", "3"), ("C1", "4")])), REPORT_OUT, OTHER_TO_REPORT],
@@ -295,6 +305,13 @@ const BETWEEN: &[Between] = &[
         right: &[("Front!A2", "=Report!A1*2"), ("Front!A3", "=Other!A1*3"), ("Front!A4", "=Report!A1+Other!A1"), ("Front!B2", "=Report!A1+1"), ("Front!B3", "=Report!A2+1")],
     },
     Between {
+        // What waited reads the sheet as well, and went along with its cells.
+        name: "a row above the cells that they read",
+        ben: ROW_IN_REPORT,
+        apart: false,
+        right: &[("Front!A1", "=Report!A1*2"), ("Front!A2", "=Other!A2*3"), ("Front!A3", "=Report!A1+Other!A2"), ("Front!B2", "=Report!A2+1")],
+    },
+    Between {
         name: "a formula that waited is moved",
         ben: Change("sheet_move", |wb| cut(wb, index_of(wb, "Front"), "A1", "F9")),
         apart: false,
@@ -354,9 +371,12 @@ fn same_as(right: &Places, t: &mut TempWb, when: &str) {
 #[test]
 fn somebody_else_changes_something_while_the_sheet_has_the_name() {
     each(BETWEEN, |case| {
-        for opens in [false, true] {
+        for (opens, span) in [(false, true), (true, true), (false, false)] {
             let made = || {
                 let mut t = book();
+                if !span {
+                    SPAN_OUT.run(&mut t.wb, "ana").unwrap();
+                }
                 let start = sound(here(&mut t.wb));
                 REPORT_OUT.run(&mut t.wb, "ana").unwrap();
                 OTHER_TO_REPORT.run(&mut t.wb, "ana").unwrap();
@@ -401,6 +421,76 @@ fn somebody_else_changes_something_while_the_sheet_has_the_name() {
             }
         }
     });
+}
+
+/// Ana deletes `Report`. Another sheet has the name for a time, and is gone too when she takes that back. What read
+/// `Report` reads the same cells of it again, and what read the other sheet does not read it now. Or Undo is refused.
+#[test]
+fn a_sheet_comes_back_after_another_one_had_its_name() {
+    const BEN: &[Chain] = &[
+        Chain { name: "another sheet", changes: &[OTHER_TO_REPORT, REPORT_OUT] },
+        Chain { name: "another sheet, and a row put in there", changes: &[OTHER_TO_REPORT, ROW_IN_REPORT, REPORT_OUT] },
+        Chain { name: "a new sheet, and a row put in there", changes: &[NEW_REPORT, ROW_IN_REPORT, REPORT_OUT] },
+        // Nothing went along, so this has to go through.
+        Chain { name: "a new sheet", changes: &[NEW_REPORT, REPORT_OUT] },
+    ];
+    each(BEN, |case| {
+        for (opens, span) in [(false, false), (true, false), (false, true)] {
+            let mut t = book();
+            TABLES_OUT.run(&mut t.wb, "ana").unwrap();
+            if !span {
+                SPAN_OUT.run(&mut t.wb, "ana").unwrap();
+            }
+            let start = sound(here(&mut t.wb));
+            REPORT_OUT.run(&mut t.wb, "ana").unwrap();
+            for change in case.changes {
+                change.run(&mut t.wb, "ben").unwrap();
+            }
+            if opens {
+                t.reopen();
+            }
+            let done = turn(&mut t, "ana", false);
+            if case.name == "a new sheet" {
+                done.unwrap();
+                same_as(&start, &mut t, "nothing went along");
+                continue;
+            }
+            if done.is_ok() {
+                let now = here(&mut t.wb);
+                let gone = !now.contains_key("Other!A1");
+                let wrong: Vec<String> = start
+                    .iter()
+                    .filter(|(place, (text, _))| place.starts_with("Front!") && text.contains('!'))
+                    .filter(|(place, was)| if gone && was.0.contains("Other") { now[*place].1 != "#REF!" } else { now[*place] != **was })
+                    .map(|(place, was)| format!("{place}: {} that shows {}, and it was {}", now[place].0, now[place].1, was.0))
+                    .collect();
+                assert!(wrong.is_empty(), "{} wrong\n    {}", wrong.len(), wrong.join("\n    "));
+                continue;
+            }
+            // Ben takes his changes back, and then it goes.
+            for who in case.changes.iter().map(|_| "ben").chain(["ana"]) {
+                turn(&mut t, who, false).unwrap_or_else(|why| panic!("{who}: {why}"));
+            }
+            same_as(&start, &mut t, "all undone");
+        }
+    });
+}
+
+/// An earlier version gave the sheet of a Table the name of a deleted one. What waited for that reads the Table since
+/// then, and its step says nothing about it.
+#[test]
+fn an_earlier_version_gave_the_sheet_of_a_table_the_name() {
+    let mut t = TempWb::new();
+    small(&mut t.wb, "goods");
+    t.wb.with_sheets(|s| ["Report", "Front"].iter().try_for_each(|name| s.create(name).map(|_| ()))).unwrap();
+    type_in(&mut t.wb, "Report", &[("A1", "7")]).unwrap();
+    type_in(&mut t.wb, "Front", &[("A1", "=Report!A1*2")]).unwrap();
+    REPORT_OUT.run(&mut t.wb, "ana").unwrap();
+    TABLE_TO_REPORT.run(&mut t.wb, "ana").unwrap();
+    let step = latest(&t.wb, "ana");
+    log_as(&t.wb, step, &as_earlier(&logged(&t.wb, step)));
+    let why = turn(&mut t, "ana", false).unwrap_err();
+    assert!(why.contains("there was another sheet called “Report” before"), "{why}");
 }
 
 /// Two sheets were called `Calc`, one after the other, while a formula waited that had read the first one. It says

@@ -3,7 +3,7 @@
 //! reads what it read before the step, or Undo is refused, says why, and changes nothing. What is right is taken from
 //! a workbook that is made here. See `tests/fixtures/undo070/README.md`.
 use super::hiddenundo::{each, flip, latest, put, rows};
-use super::sheetcomesback::{all, differ, index_of, sound};
+use super::sheetcomesback::{all, differ, index_of, sound, Places};
 use super::*;
 
 type Make = fn(&mut Workbook) -> anyhow::Result<()>;
@@ -176,11 +176,14 @@ fn what_an_earlier_version_took_away_comes_back_as_it_was() {
             put(wb, 1, &[("A2", "20")])?;
             rows(wb, 1, 0, 1)
         };
+        // All names here belong to a sheet. One that is listed as one of the workbook is that of a deleted sheet, and
+        // waits like the formulas of that sheet.
+        let there = |wb: &mut Workbook| -> Places { all(wb).into_iter().filter(|(_, (_, shows))| shows != "a name of the workbook").collect() };
         let (before, moved) = (sound(all(&mut made(&[case.before]).wb)), all(&mut made(&[case.before, later]).wb));
         let mut wrong = Vec::new();
         'ways: for opens in ["", ", opened again each time"] {
             let mut t = case.open();
-            let closed = all(&mut t.wb);
+            let closed = there(&mut t.wb);
             for (when, redo, right) in [("undone", false, &before), ("redone", true, &closed), ("undone once more", false, &before)] {
                 for _ in 0..case.steps() {
                     if !opens.is_empty() {
@@ -192,7 +195,7 @@ fn what_an_earlier_version_took_away_comes_back_as_it_was() {
                         continue 'ways;
                     }
                 }
-                wrong.extend(differ(right, &all(&mut t.wb), &[""]).iter().map(|d| format!("{when}{opens}: {d}")));
+                wrong.extend(differ(right, &there(&mut t.wb), &[""]).iter().map(|d| format!("{when}{opens}: {d}")));
             }
             later(&mut t.wb).unwrap();
             wrong.extend(differ(&moved, &all(&mut t.wb), &[""]).iter().map(|d| format!("a number typed and a row put in after that{opens}: {d}")));

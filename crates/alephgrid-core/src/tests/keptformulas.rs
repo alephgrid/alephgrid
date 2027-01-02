@@ -243,16 +243,16 @@ struct Earlier {
     names: bool,
 }
 
-fn logged(wb: &Workbook, step: u64) -> String {
+pub(super) fn logged(wb: &Workbook, step: u64) -> String {
     wb.conn.query_row("SELECT sheets FROM _rf_steps WHERE step = ?", [step as i64], |r| r.get(0)).unwrap()
 }
 
-fn log_as(wb: &Workbook, step: u64, sheets: &str) {
+pub(super) fn log_as(wb: &Workbook, step: u64, sheets: &str) {
     wb.conn.execute("UPDATE _rf_steps SET sheets = ? WHERE step = ?", duckdb::params![sheets, step as i64]).unwrap();
 }
 
 /// A step of now as 0.7.0 would have written it.
-fn as_earlier(sheets: &str) -> String {
+pub(super) fn as_earlier(sheets: &str) -> String {
     serde_json::to_string(&serde_json::from_str::<Earlier>(sheets).unwrap()).unwrap()
 }
 
@@ -294,7 +294,16 @@ fn a_step_that_an_earlier_version_undid_in_between() {
         let kept = logged(&t.wb, step);
         assert!(kept.contains("\"texts\":["), "{kept}");
         log_as(&t.wb, step, &as_earlier(&kept));
-        flip(&mut t.wb, "ana", None, false).unwrap().unwrap();
+        let was = fingerprint(&t.wb);
+        let undone = flip(&mut t.wb, "ana", None, false);
+        if change.0 == "sheet_move" {
+            // Nothing in the log of an earlier version tells which formula read the cell that was pasted over.
+            let e = undone.unwrap_err();
+            assert!(format!("{e:#}").contains("a cell was pasted over Plan!C3, and nothing tells which formulas over Tables read the one that was there before"), "{e:#}");
+            assert_eq!(fingerprint(&t.wb), was);
+            continue;
+        }
+        undone.unwrap().unwrap();
         log_as(&t.wb, step, &kept);
         t.reopen();
         let was = fingerprint(&t.wb);
