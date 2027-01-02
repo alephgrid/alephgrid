@@ -9,6 +9,7 @@ use ts_rs::TS;
 use crate::datatables::CellSpot;
 use crate::goalseek::CellPlace;
 use crate::sheetfollow::{line_after, SheetThing};
+use crate::sheets::blind::Judge;
 use crate::sheets::whatif::{as_text, input, Held, Trial};
 use crate::sheets::{column_name, CellArea, SheetInfo, SheetInput, StylePatch};
 use crate::workbook::Workbook;
@@ -257,6 +258,7 @@ impl Workbook {
         if results.is_empty() || results.len() > MAX_RESULTS {
             bail!("name 1 to {MAX_RESULTS} result cells");
         }
+        let judge = Judge::of(&self.db())?;
         let (bytes, home, formats) = {
             let s = self.sheets();
             for r in results {
@@ -278,8 +280,9 @@ impl Workbook {
         let changing_formats: Vec<String> = { let s = self.sheets(); changing.iter().map(|(r, c)| s.number_format(sheet, *r, *c)).collect::<Result<_>>()? };
         let mut trial = Trial::open(&bytes)?;
         let now: Vec<Held> = changing.iter().map(|(r, c)| trial.held(at(*r, *c))).collect();
-        // One column for the present state and one for each scenario.
+        // One column for the present state and one for each scenario, each with the cells it changes.
         let mut columns: Vec<(Vec<Held>, Vec<Held>)> = vec![(now.clone(), results.iter().map(|r| trial.held(at(r.row, r.column))).collect())];
+        let mut moved: Vec<Vec<CellPlace>> = Vec::new();
         for s in &all.scenarios {
             for ((r, c), v) in changing.iter().zip(&now) {
                 trial.put(at(*r, *c), &v.input())?;
@@ -290,7 +293,21 @@ impl Workbook {
             if !trial.work_out() {
                 bail!(crate::limits::TooLarge("the workbook takes too long to work out for a scenario report".into()));
             }
-            columns.push((changing.iter().map(|(r, c)| trial.held(at(*r, *c))).collect(), results.iter().map(|r| trial.held(at(r.row, r.column))).collect()));
+            let tried: Vec<Held> = changing.iter().map(|(r, c)| trial.held(at(*r, *c))).collect();
+            // A cell that keeps its value moves nothing.
+            moved.push(changing.iter().zip(tried.iter().zip(&now)).filter(|(_, (a, b))| a != b).map(|((r, c), _)| at(*r, *c)).collect());
+            columns.push((tried, results.iter().map(|r| trial.held(at(r.row, r.column))).collect()));
+        }
+        {
+            // Only now, and only to judge: others read the sheets while the scenarios are worked out.
+            let sheets = self.sheets();
+            for (tried, (_, sums)) in moved.iter().zip(&mut columns[1..]) {
+                for (r, sum) in results.iter().zip(sums) {
+                    if let Some(why) = judge.why(&sheets, tried, &[at(r.row, r.column)]) {
+                        *sum = Held::Text(why.note());
+                    }
+                }
+            }
         }
         let label = |r: u32, c: u32| -> Result<String> {
             // The text to the left says what a cell is.

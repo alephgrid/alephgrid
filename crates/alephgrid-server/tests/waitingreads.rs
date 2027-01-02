@@ -1950,3 +1950,67 @@ async fn issue_393_one_data_table_does_not_make_a_large_workbook_inexact() {
     assert_eq!([&changed["exact"], &opened["exact"]], [&json!(true), &json!(true)], "after a change, and in a file that arrives so: {changed} {opened}");
     server.stop().await;
 }
+
+// ------------------------------------------- #443: a data table that cannot follow through a Table formula
+
+/// In `Calc!I1:J3`, for 100 and 900 in `A1`: 1200 and 2800. Then `D1` begins to read the Table with `A1`,
+/// and right would be 900 and 100, which a data table cannot work out. The results stay, and an agent is
+/// told of every read over them that they are not final; of `F1:G1` beside them it is not. The same after
+/// *Recalculate* and when the workbook was opened again.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_443_a_data_table_that_cannot_follow_is_not_passed_off_as_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = governed(dir.path()).await;
+    let wb = server.create_workbook("What if").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "big", "sql": "SELECT i AS k, 1.0::DOUBLE AS amount FROM range(1, 1001) r(i)" })).await;
+    ws.ok("sheet_create", json!({ "name": "Calc" })).await;
+    let sheets = ws.ok("sheets", json!({})).await;
+    let calc = sheets.as_array().unwrap().iter().find(|s| s["name"] == "Calc").unwrap()["index"].as_u64().unwrap();
+    let cell = |row: u32, column: u32, value: &str| json!({ "row": row, "column": column, "value": value });
+    let inputs = [cell(0, 0, "0"), cell(0, 3, "=$A$1*2+SUM(big[amount])"), cell(0, 9, "=D1"), cell(1, 8, "100"), cell(2, 8, "900"), cell(0, 5, "5"), cell(0, 6, "=F1*2")];
+    ws.ok("sheet_set", json!({ "sheet": calc, "inputs": inputs })).await;
+    ws.ok("sheet_data_table_set", json!({ "sheet": calc, "table": { "area": { "row": 0, "column": 8, "rows": 3, "columns": 2 }, "column_input": { "row": 0, "column": 0 } } })).await;
+    ws.ok("create_table_from_query", json!({ "name": "offers", "sql": "SELECT i AS id FROM range(1, 4) t(i)" })).await;
+    ws.ok("add_formula_column", json!({ "table": "offers", "name": "price", "formula": "=[@id]+Calc!$J$2", "language": "sheet" })).await;
+    let results = json!({ "workbook": wb, "sheet": "Calc", "range": "J2:J3" });
+    let query = json!({ "workbook": wb, "sql": "SELECT sum(price) AS total FROM offers" });
+    let mut mcp = agent(&server, &wb).await;
+    for (tool, args) in [("read_range", &results), ("run_query", &query)] {
+        let before = mcp.read(&mut None, tool, args.clone()).await;
+        assert_eq!(before["exact"], true, "before the change, {tool}: {before}");
+    }
+    ws.ok("sheet_set", json!({ "sheet": calc, "inputs": [cell(0, 3, "=SUMIFS(big[amount],big[k],\">\"&$A$1)")] })).await;
+
+    let mut failed = Vec::new();
+    for when in ["changed", "recalculated", "opened again"] {
+        if when == "recalculated" {
+            ws.ok("sheet_data_tables_recalculate", json!({ "sheet": calc })).await;
+        }
+        if when == "opened again" {
+            ws.close().await;
+            server = with_the_file(server, dir.path(), &wb, "SELECT 1").await;
+            ws = server.ws(&wb).await;
+            mcp = agent(&server, &wb).await;
+        }
+        for (tool, args) in [("read_sheet", json!({ "workbook": wb, "sheet": "Calc", "range": "I1:J3" })), ("read_range", results.clone()), ("run_query", query.clone())] {
+            let answer = mcp.read(&mut None, tool, args).await;
+            let text = answer.to_string();
+            // 3 times 1200, and 1 + 2 + 3.
+            let kept = if tool == "run_query" { text.contains("3606") } else { text.contains("1200") && text.contains("2800") };
+            if answer["exact"] != false || !kept {
+                failed.push(format!("{when}: {tool}: {answer}"));
+            }
+        }
+        let beside = mcp.read(&mut None, "read_range", json!({ "workbook": wb, "sheet": "Calc", "range": "F1:G1" })).await;
+        if beside["exact"] != true {
+            failed.push(format!("{when}: F1:G1 has nothing to do with it: {beside}"));
+        }
+        let told = ws.ok("sheet_data_tables", json!({ "sheet": calc })).await;
+        if !told[0]["reason"].as_str().is_some_and(|why| why.contains("Calc!D1 reads a Table")) {
+            failed.push(format!("{when}: the list of data tables gives no reason: {told}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    server.stop().await;
+}

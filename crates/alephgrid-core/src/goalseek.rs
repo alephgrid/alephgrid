@@ -9,6 +9,7 @@ use ironcalc::base::UserModel;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::sheets::blind::Judge;
 use crate::Reader;
 
 /// Sheets with more cells are not copied for this.
@@ -132,6 +133,7 @@ impl Reader {
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => bail!("another goal seek is running in this workbook; try again in a few seconds"),
         };
+        let judge = Judge::of(&self.db())?;
         let (bytes, before, hidden) = {
             let s = self.sheets();
             s.info(cell.sheet)?;
@@ -152,6 +154,9 @@ impl Reader {
                 _ if content.is_empty() => None,
                 _ => bail!("the cell to change holds a text; choose one that holds a number"),
             };
+            if let Some(why) = judge.why(&s, &[by], &[cell]) {
+                bail!("{}", why.refusal("Goal seek"));
+            }
             (m.to_bytes(), before, s.hidden_formulas())
         };
         let mut copy = UserModel::from_bytes(&bytes, "en").map_err(|e| anyhow!(e))?;
