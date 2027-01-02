@@ -19,7 +19,8 @@ use anyhow::{anyhow, bail, Result};
 use duckdb::Connection;
 use serde_json::Value;
 
-use crate::catalog::{PosIndex, Shared, SCRATCH};
+use crate::catalog::{Shared, SCRATCH};
+use crate::roworder::PosIndex;
 use crate::faults;
 use crate::formula;
 use crate::import::{self, ColumnType, FilePreview, PreviewColumn};
@@ -654,10 +655,9 @@ impl Workbook {
     fn apply_after_commit(&mut self) {
         for action in std::mem::take(&mut self.after_commit) {
             match action {
-                AfterCommit::Index(table, mut index) => {
+                AfterCommit::Index(table, index) => {
                     if let Ok(meta) = storage::table_meta(&self.conn, &table) {
-                        index.gen = meta.gen;
-                        if let Ok(index) = index.split_large(&self.conn, &table) {
+                        if let Ok(index) = index.at(meta.gen).split_large(&self.conn, &table) {
                             self.shared.store_index(&table, index);
                         }
                     }
@@ -1920,7 +1920,7 @@ impl Workbook {
         let t = ident(&table);
         let meta = storage::table_meta(&self.conn, &table)?;
         let index = self.db().index(&table)?;
-        let rows = index.rows;
+        let rows = index.rows();
         let at = at.min(rows);
         let k = count as i64;
         let next_id = meta.next_id;
@@ -1964,7 +1964,7 @@ impl Workbook {
     /// window's order keys change.
     fn rebalance_insert(&mut self, table: &str, index: &PosIndex, at: u64, count: u64, next_id: i64) -> Result<()> {
         let t = ident(table);
-        let rows = index.rows;
+        let rows = index.rows();
         let mut w = count.max(16);
         loop {
             let a = at.saturating_sub(w);

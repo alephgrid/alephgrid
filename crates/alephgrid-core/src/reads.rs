@@ -15,9 +15,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use duckdb::Connection;
 use serde_json::Value;
 
-use crate::catalog::{Materialized, PosIndex, Shared, ViewEntry};
+use crate::catalog::{Materialized, Shared, ViewEntry};
 use crate::limits;
 use crate::model::*;
+use crate::roworder::PosIndex;
 use crate::sheets::times::{date_in, filter_date};
 use crate::sql::{formula_to_sql, id_list, ident, lit};
 use crate::sqlpolicy::{self, CheckedSelect, NotAllowed, QueryParam};

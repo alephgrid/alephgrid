@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, Result};
 use duckdb::OptionalExt;
 use serde_json::Value;
 
-use crate::catalog::PosIndex;
+use crate::roworder::PosIndex;
 use crate::model::*;
 use crate::reads::{is_internal, user_error};
 use crate::sql::ident;
@@ -471,7 +471,7 @@ impl Workbook {
     fn append_staged(&mut self, table: &str, pairs: &[(&Column, String)]) -> Result<u64> {
         let meta = storage::table_meta(&self.conn, table)?;
         let index: std::sync::Arc<PosIndex> = self.db().index(table)?;
-        let rows = index.rows;
+        let rows = index.rows();
         let base = if index.is_dense() {
             rows as i64 * ORD_GAP
         } else if rows == 0 {
