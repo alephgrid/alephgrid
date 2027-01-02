@@ -42,6 +42,7 @@ mod pagesetup;
 mod shapes;
 mod sheetfollow;
 mod sheetlocks;
+mod sheetnames;
 pub mod versions;
 mod sheetpivots;
 mod sheetshows;

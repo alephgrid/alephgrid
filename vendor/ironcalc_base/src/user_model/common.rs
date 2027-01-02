@@ -19,6 +19,7 @@ use crate::{
         Alignment, ArrayKind, BorderItem, Cell, CellType, Col, Color, HorizontalAlignment,
         MergedCell, SheetProperties, SheetState, Style, Theme, VerticalAlignment,
     },
+    waiting::Along,
 };
 
 use crate::user_model::history::{
@@ -796,7 +797,10 @@ impl<'a> UserModel<'a> {
         if old_value == new_name {
             return Ok(());
         }
-        self.model.rename_sheet_by_index(sheet, new_name)?;
+        let given = self
+            .model
+            .rename_sheet_with(sheet, new_name, Along::References)?;
+        self.history.names_given.push(given);
         self.push_diff_list(vec![Diff::RenameSheet {
             index: sheet,
             old_value,

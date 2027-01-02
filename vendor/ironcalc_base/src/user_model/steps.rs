@@ -12,7 +12,9 @@ use bitcode::{Decode, Encode};
 
 use crate::expressions::token::Error;
 use crate::formatter::{format::format_number_for_mark, lexer::is_likely_date_number_format};
+use crate::spans::HOST_SHEETS;
 use crate::types::{ArrayKind, Cell, FormulaValue, SheetState, Worksheet};
+use crate::waiting::{Along, NameGiven};
 use crate::UserModel;
 
 use super::history::{Diff, DiffList};
@@ -87,12 +89,19 @@ pub struct StepCell {
 /// What a step did to the sheets of the workbook and their names, one after the other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepSheet {
-    /// A sheet that was not there. Of a copy only the id is kept.
+    /// A sheet that was not there.
     Added {
         /// The sheet's stable id.
         sheet: u32,
         /// What it was called.
-        name: Option<String>,
+        name: String,
+    },
+    /// A copy of a sheet. What it was called follows from the names of that time (`copy_name`).
+    Copied {
+        /// The stable id of the copy.
+        sheet: u32,
+        /// The stable id of the sheet that it was made from.
+        of: u32,
     },
     /// A sheet that is gone.
     Removed {
@@ -120,11 +129,13 @@ pub struct StepFormula {
     pub sheet: Option<u32>,
     /// The defined name.
     pub name: Option<String>,
-    /// Its text, with addresses as they were typed or as in `R[1]C2`. One that is kept with the
-    /// formulas of its sheet says the new name of a sheet that was renamed since.
+    /// Its text, with addresses as they were typed or as in `R[1]C2`.
     pub text: String,
     /// It is in a sheet, row or column that the step deleted.
     pub taken: bool,
+    /// It is kept with the formulas of a sheet that is there, and says the new name of a sheet that was
+    /// renamed since.
+    pub follows: bool,
 }
 
 /// The sheet a diff is about, by index, for diffs about one sheet that exists before and
@@ -185,6 +196,19 @@ fn is_formula(cell: &Cell) -> bool {
     matches!(cell, Cell::CellFormula { .. } | Cell::ArrayFormula { .. })
 }
 
+/// The cells that undoing a diff about one sheet puts back, and whether they went with their row or column.
+fn cells_back(diff: &Diff) -> Vec<(&Cell, bool)> {
+    match diff {
+        Diff::SetCellValue { old_value, .. } => old_value.as_ref().iter().map(|cell| (cell, false)).collect(),
+        Diff::SetArrayValue { old_values: cells, .. }
+        | Diff::RangeClearContents { old_value: cells, .. }
+        | Diff::RangeClearAll { old_value: cells, .. } => cells.iter().flatten().flatten().map(|cell| (cell, false)).collect(),
+        Diff::DeleteRows { old_data, .. } => old_data.iter().flat_map(|row| row.data.values()).map(|cell| (cell, true)).collect(),
+        Diff::DeleteColumns { old_data, .. } => old_data.iter().flat_map(|column| column.data.values()).map(|cell| (cell, true)).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// A formula that would fill cells and has no room.
 fn is_blocked_spill(cell: &Cell) -> bool {
     matches!(cell, Cell::ArrayFormula { kind: ArrayKind::Dynamic, v: FormulaValue::Error { ei: Error::SPILL, .. }, .. })
@@ -195,6 +219,8 @@ struct Sheets<'s> {
     then: Vec<u32>,
     now: Vec<u32>,
     created: std::slice::Iter<'s, u32>,
+    /// Those of `now` that the host keeps for itself. It adds them when it needs them, and no step says so.
+    hosts: BTreeSet<u32>,
 }
 
 const GONE: &str = "a sheet it changed no longer exists";
@@ -232,14 +258,14 @@ impl Sheets<'_> {
         Ok(place)
     }
 
-    fn reorder(&mut self, from: u32, to: u32) -> Result<(), String> {
-        if self.then != self.now || from as usize >= self.then.len() || to as usize >= self.then.len() {
+    /// Move the sheet at `from` to `to`: the places for that among the sheets of now.
+    fn reorder(&mut self, from: u32, to: u32) -> Result<(u32, u32), String> {
+        let known = |ids: &[u32]| ids.iter().copied().filter(|id| !self.hosts.contains(id)).collect::<Vec<_>>();
+        if known(&self.then) != known(&self.now) || to as usize >= self.then.len() {
             return Err(MOVED.to_string());
         }
-        let id = self.then.remove(from as usize);
-        self.then.insert(to as usize, id);
-        self.now.clone_from(&self.then);
-        Ok(())
+        let id = self.id(from)?;
+        Ok((self.remove(from)?, self.insert(to, id)?))
     }
 
     /// `diff` with the positions sheets have now.
@@ -275,9 +301,9 @@ impl Sheets<'_> {
             }
             Diff::MoveSheet { sheet_index, new_index } => {
                 if undo {
-                    self.reorder(*new_index, *sheet_index)?;
+                    (*new_index, *sheet_index) = self.reorder(*new_index, *sheet_index)?;
                 } else {
-                    self.reorder(*sheet_index, *new_index)?;
+                    (*sheet_index, *new_index) = self.reorder(*sheet_index, *new_index)?;
                 }
             }
             Diff::CreateDefinedName { scope, .. } | Diff::DeleteDefinedName { scope, .. } => {
@@ -390,13 +416,33 @@ impl StepDiffs {
         let mut out = Vec::new();
         let mut created = self.created.iter();
         self.walk(|diff, ids| match diff {
-            Diff::NewSheet { name, .. } => out.extend(created.next().map(|sheet| StepSheet::Added { sheet: *sheet, name: Some(name.clone()) })),
-            Diff::DuplicateSheet { .. } => out.extend(created.next().map(|sheet| StepSheet::Added { sheet: *sheet, name: None })),
+            Diff::NewSheet { name, .. } => out.extend(created.next().map(|sheet| StepSheet::Added { sheet: *sheet, name: name.clone() })),
+            Diff::DuplicateSheet { source_index, .. } => {
+                let of = ids.get(*source_index as usize).copied().unwrap_or(0);
+                out.extend(created.next().map(|sheet| StepSheet::Copied { sheet: *sheet, of }));
+            }
             Diff::DeleteSheet { old_data, .. } => out.push(StepSheet::Removed { sheet: old_data.sheet_id, name: old_data.name.clone() }),
             Diff::RenameSheet { index, old_value, new_value } => {
                 out.extend(ids.get(*index as usize).map(|sheet| StepSheet::Renamed { sheet: *sheet, from: old_value.clone(), to: new_value.clone() }))
             }
             _ => {}
+        });
+        out
+    }
+
+    /// How many times it gave a sheet another name.
+    pub fn renames(&self) -> usize {
+        self.lists.iter().flatten().filter(|diff| matches!(diff, Diff::RenameSheet { .. })).count()
+    }
+
+    /// The formulas that undoing the step puts back into cells of a sheet that it left there: the sheet's
+    /// stable id, and the number among the formulas of the sheet.
+    pub fn puts_back(&self) -> BTreeSet<(u32, u32)> {
+        let mut out = BTreeSet::new();
+        self.walk(|diff, ids| {
+            let Some(sheet) = sheet_of(diff).and_then(|i| ids.get(i as usize)) else { return };
+            let numbers = cells_back(diff).into_iter().filter_map(|(cell, _)| u32::try_from(cell.get_formula()?).ok());
+            out.extend(numbers.map(|number| (*sheet, number)));
         });
         out
     }
@@ -513,6 +559,12 @@ impl<'a> UserModel<'a> {
         StepDiffs { lists, before, after, created }
     }
 
+    /// What said the new name of a sheet before, for each name that a sheet got since the undo history was
+    /// last empty, in order. This too is given once.
+    pub fn take_names_given(&mut self) -> Vec<NameGiven> {
+        std::mem::take(&mut self.history.names_given)
+    }
+
     /// The formulas that [`UserModel::replay_step`] would write. Those that it works out from the
     /// cells of now (moved lines, a copy of a sheet) are not among them.
     pub fn step_formulas(&self, step: &StepDiffs, undo: bool) -> Vec<StepFormula> {
@@ -531,52 +583,35 @@ impl<'a> UserModel<'a> {
             let there = self.model.workbook.worksheets.iter().find(|w| w.sheet_id == sheet);
             let of = there.or_else(|| removed.get(&sheet).copied())?;
             let text = of.shared_formulas.get(number)?.clone();
-            Some(StepFormula { sheet: Some(sheet), name: None, text, taken })
+            Some(StepFormula { sheet: Some(sheet), name: None, text, taken, follows: there.is_some() })
         };
         let typed = |sheet: u32, text: &str| {
             let is_formula = text.starts_with(['=', '+', '-']);
-            is_formula.then(|| StepFormula { sheet: Some(sheet), name: None, text: text.to_string(), taken: false })
+            is_formula.then(|| StepFormula { sheet: Some(sheet), name: None, text: text.to_string(), taken: false, follows: false })
         };
         let named = |sheet: Option<u32>, name: &str, text: &str| StepFormula {
             sheet,
             name: Some(name.to_string()),
             text: text.to_string(),
             taken: false,
+            follows: false,
         };
         let mut out = Vec::new();
         step.walk(|diff, ids| {
             let id = |index: &u32| ids.get(*index as usize).copied();
             let scope = |index: &Option<u32>| index.as_ref().and_then(id);
+            if let Some(sheet) = sheet_of(diff).as_ref().and_then(id).filter(|_| undo) {
+                out.extend(cells_back(diff).into_iter().filter_map(|(cell, taken)| held(sheet, cell, taken)));
+            }
             match diff {
-                Diff::SetCellValue { sheet, new_value, old_value, .. } => out.extend(id(sheet).and_then(|sheet| match undo {
-                    true => held(sheet, old_value.as_ref().as_ref()?, false),
-                    false => typed(sheet, new_value),
-                })),
-                Diff::SetArrayValue { sheet, new_value, old_values, .. } => {
-                    let Some(sheet) = id(sheet) else { return };
-                    if undo {
-                        out.extend(old_values.iter().flatten().flatten().filter_map(|cell| held(sheet, cell, false)));
-                    } else {
-                        out.extend(typed(sheet, new_value));
-                    }
-                }
-                Diff::RangeClearContents { sheet, old_value, .. } | Diff::RangeClearAll { sheet, old_value, .. } if undo => {
-                    let Some(sheet) = id(sheet) else { return };
-                    out.extend(old_value.iter().flatten().flatten().filter_map(|cell| held(sheet, cell, false)));
-                }
-                Diff::DeleteRows { sheet, old_data, .. } if undo => {
-                    let Some(sheet) = id(sheet) else { return };
-                    out.extend(old_data.iter().flat_map(|row| row.data.values()).filter_map(|cell| held(sheet, cell, true)));
-                }
-                Diff::DeleteColumns { sheet, old_data, .. } if undo => {
-                    let Some(sheet) = id(sheet) else { return };
-                    out.extend(old_data.iter().flat_map(|column| column.data.values()).filter_map(|cell| held(sheet, cell, true)));
+                Diff::SetCellValue { sheet, new_value, .. } | Diff::SetArrayValue { sheet, new_value, .. } if !undo => {
+                    out.extend(id(sheet).and_then(|sheet| typed(sheet, new_value)));
                 }
                 Diff::DeleteSheet { old_data, .. } if undo => {
                     // Only what a cell still uses: the list keeps formulas that were typed over.
                     let used: BTreeSet<i32> = old_data.sheet_data.cells().filter_map(|(_, _, cell)| cell.get_formula()).collect();
                     let texts = used.into_iter().filter_map(|f| old_data.shared_formulas.get(usize::try_from(f).ok()?));
-                    out.extend(texts.map(|text| StepFormula { sheet: Some(old_data.sheet_id), name: None, text: text.clone(), taken: true }));
+                    out.extend(texts.map(|text| StepFormula { sheet: Some(old_data.sheet_id), name: None, text: text.clone(), taken: true, follows: false }));
                 }
                 Diff::CreateDefinedName { name, scope: of, value } if !undo => out.push(named(scope(of), name, value)),
                 Diff::DeleteDefinedName { name, scope: of, old_value } if undo => out.push(named(scope(of), name, old_value)),
@@ -597,25 +632,52 @@ impl<'a> UserModel<'a> {
         }
     }
 
+    /// Gives sheets other names in what the defined names of a sheet say (`of`, its stable id): the name that
+    /// is there, and the one to take its place, all at once. For a deleted sheet that is about to come back, as
+    /// its names went along with nothing. Nothing enters the undo history.
+    pub fn names_say(&mut self, of: u32, called: &[(String, String)]) {
+        self.model.names_say(of, called);
+    }
+
     /// Undo (or redo) a step taken earlier. Nothing enters the undo history. On an error the
     /// model may be half changed: the caller restores it from what it stored.
-    pub fn replay_step(&mut self, step: &StepDiffs, undo: bool) -> Result<(), String> {
+    ///
+    /// For each time that it gave a sheet another name, in the order of the step: `along` says what goes
+    /// along this time ([`Along::References`] where it says nothing), and the result what said the name
+    /// before that the sheet gets now.
+    pub fn replay_step(&mut self, step: &StepDiffs, undo: bool, along: &[Along]) -> Result<Vec<NameGiven>, String> {
         let then = if undo { step.after.clone() } else { step.before.clone() };
-        let mut sheets = Sheets { then, now: self.sheet_ids(), created: step.created.iter() };
+        let worksheets = &self.model.workbook.worksheets;
+        let hosts = worksheets.iter().filter(|w| w.name.starts_with(HOST_SHEETS)).map(|w| w.sheet_id).collect();
+        let mut sheets = Sheets { then, now: self.sheet_ids(), created: step.created.iter(), hosts };
+        let mut given = vec![NameGiven::default(); step.renames()];
+        let along = |rename: usize| along.get(rename).copied().unwrap_or(Along::References);
         self.pause_evaluation();
         let mut emptied = Vec::new();
-        let result = (|| {
+        let result: Result<(), String> = (|| {
             if undo {
+                let mut renames = given.iter_mut().enumerate().rev();
                 for list in step.lists.iter().rev() {
                     for diff in list.iter().rev() {
                         let diff = sheets.translate(diff, true)?;
+                        if let Diff::RenameSheet { index, old_value, .. } = &diff {
+                            let (rename, given) = renames.next().ok_or(MOVED)?;
+                            *given = self.model.rename_sheet_with(*index, old_value, along(rename))?;
+                            continue;
+                        }
                         emptied.extend(self.style_before_emptying(&diff));
                         self.apply_undo_diff_list(&vec![diff])?;
                     }
                 }
             } else {
+                let mut renames = given.iter_mut().enumerate();
                 for diff in step.lists.iter().flatten() {
                     let diff = sheets.translate(diff, false)?;
+                    if let Diff::RenameSheet { index, new_value, .. } = &diff {
+                        let (rename, given) = renames.next().ok_or(MOVED)?;
+                        *given = self.model.rename_sheet_with(*index, new_value, along(rename))?;
+                        continue;
+                    }
                     let made = match &diff {
                         Diff::NewSheet { index, .. } | Diff::DuplicateSheet { new_index: index, .. } => Some(*index),
                         _ => None,
@@ -638,7 +700,7 @@ impl<'a> UserModel<'a> {
         emptied.retain(|c| self.held_cell(c.0).is_none());
         self.evaluate();
         self.give_filled_cells_their_style(emptied);
-        result
+        result.map(|()| given)
     }
 
     fn held_cell(&self, at: StepCell) -> Option<Cell> {

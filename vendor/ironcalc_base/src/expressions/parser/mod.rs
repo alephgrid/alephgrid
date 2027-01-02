@@ -282,6 +282,8 @@ pub struct Parser<'a> {
     /// neither the parser nor the evaluation recurse without bound.
     depth: usize,
     operators: usize,
+    /// See [`Parser::parse_with_both_ends`] (Alephgrid patch).
+    both_ends: bool,
 }
 
 /// The most a formula may nest: parentheses, function arguments and arrays.
@@ -327,6 +329,7 @@ impl<'a> Parser<'a> {
             trailing_name: None,
             depth: 0,
             operators: 0,
+            both_ends: false,
         }
     }
 
@@ -367,6 +370,15 @@ impl<'a> Parser<'a> {
     ) {
         self.worksheets = worksheets;
         self.defined_names = defined_names;
+    }
+
+    /// Alephgrid patch: a span of sheets keeps its two ends, also when they are the same sheet. For a
+    /// sheet that gets another name, as either end can have said that name before. See `waiting`.
+    pub(crate) fn parse_with_both_ends(&mut self, formula: &str, context: &CellReferenceRC) -> Node {
+        self.both_ends = true;
+        let node = self.parse(formula, context);
+        self.both_ends = false;
+        node
     }
 
     pub fn parse(&mut self, formula: &str, context: &CellReferenceRC) -> Node {
@@ -943,7 +955,8 @@ impl<'a> Parser<'a> {
                 absolute_column,
                 absolute_row,
             } => {
-                let sheet = sheet.map(|name| crate::spans::canonical(name, &self.worksheets));
+                let sheet = sheet
+                    .map(|name| crate::spans::canonical(name, &self.worksheets, self.both_ends));
                 let context = &self.context;
                 let sheet_index = match &sheet {
                     Some(name) => self.get_sheet_index_by_name(name),
@@ -979,7 +992,8 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenType::Range { sheet, left, right } => {
-                let sheet = sheet.map(|name| crate::spans::canonical(name, &self.worksheets));
+                let sheet = sheet
+                    .map(|name| crate::spans::canonical(name, &self.worksheets, self.both_ends));
                 let context = &self.context;
                 let sheet_index = match &sheet {
                     Some(name) => self.get_sheet_index_by_name(name),

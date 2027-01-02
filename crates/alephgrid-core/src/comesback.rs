@@ -17,25 +17,31 @@
 //!   right at a known revision. Steps that are in force now and were not then, or the other way round,
 //!   can have moved what it reads, or deleted, renamed or replaced the sheet: then the address could be
 //!   that of another cell. This is worked out from the log, so it holds for the steps of earlier
-//!   versions too. Following the address in place of refusing is for a later version.
+//!   versions too. Which sheet a name means is a question of its own (`sheetnames.rs`). Following the
+//!   address in place of refusing is for a later version.
+//!
+//! Up to 0.7.0 a formula over Tables that waited did not stand still ([`Loose`]). A step says which of the
+//! revisions that turned it were of a version that lets it ([`Footprint::ours`]), and a mark of what each
+//! formula named ([`mark_of`]) shows whether an earlier version was at it since.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{bail, Result};
 use duckdb::{params, OptionalExt};
-use ironcalc::base::{LineChange, StepDiffs, StepSheet};
+use ironcalc::base::{LineChange, StepCell, StepDiffs};
 use serde::{Deserialize, Serialize};
 
 use crate::cellshift::CellShift;
+use crate::formula_route::tracked;
 use crate::limits;
-use crate::links::sheets_read;
+use crate::links::{cells_read, sheets_read};
 use crate::model::{Conflict, FormulaLanguage};
 use crate::sheetlocks::Tabs;
+use crate::sheetnames::{same, Follows, Log, Names, Read, Says, When};
 use crate::sheets::{LINK_SHEET, SPILL_PREFIX};
-use crate::steps::{Footprint, Part, SheetStep, StepInfo, TOO_MUCH};
+use crate::steps::{all_parts, unknown_since, Footprint, Part, SheetStep, StepDraft, StepInfo, TOO_MUCH};
 use crate::storage;
-use crate::table_formula::{lost_reference, references, rename_column, rename_table, rename_table_column, CellRef, FormulaError, Reference, Remember};
+use crate::table_formula::{lost_reference, references, rename_column, rename_table, rename_table_column, rewrite_cells, rewrite_ranges, CellRef, FormulaError, RangeRef, Reference, Remember};
 use crate::workbook::Workbook;
 
 /// A formula over Tables. Its text is stored beside the sheets.
@@ -116,19 +122,57 @@ impl Renamed<'_> {
     }
 }
 
-/// The sheets by stable id, with what they are called. `None`: a copy, which is named when it is made.
-type Names = BTreeMap<u32, Option<String>>;
+/// A mark of the sheet cells that a formula over Tables names, and how. The names of Tables and columns are
+/// left out: every formula follows those, whether it is on a sheet or waits.
+pub(crate) fn mark_of(formula: &str) -> u64 {
+    let read: String = match references(formula) {
+        Ok(refs) => refs
+            .iter()
+            .filter_map(|r| match r {
+                Reference::Cell { cell, fixed, .. } => Some(cell.text(*fixed).to_lowercase() + " "),
+                Reference::Range { range, .. } => Some(range.text().to_lowercase() + " "),
+                _ => None,
+            })
+            .collect(),
+        Err(_) => formula.to_string(),
+    };
+    read.bytes().fold(0xcbf2_9ce4_8422_2325, |mark, byte| (mark ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
+}
 
-/// The sheets at an earlier revision, and what is known of the time since.
-#[derive(Clone)]
-struct Then {
-    names: Names,
-    /// Every name that a sheet has had since.
-    had: BTreeMap<u32, BTreeSet<String>>,
-    /// Sheets that were made since. One that undo or redo brought back is none of them.
-    made: BTreeSet<u32>,
-    /// Sheets changed by a step that keeps nothing to tell how, with its label.
-    unsure: BTreeMap<u32, String>,
+/// A step that is about to be undone or redone.
+pub(crate) struct Flip<'a> {
+    pub(crate) info: &'a StepInfo,
+    /// What it did to sheets, if it did something.
+    pub(crate) foot: Option<&'a Footprint>,
+    pub(crate) parts: &'a [Part],
+    pub(crate) diffs: &'a [StepDiffs],
+    /// The steps that changed sheets and were made, undone or redone after it was made. It can be one of them.
+    pub(crate) since: &'a [SheetStep],
+    /// What a refusal begins with.
+    pub(crate) what: &'a str,
+}
+
+impl<'a> Flip<'a> {
+    pub(crate) fn undo(&self) -> bool {
+        self.info.done
+    }
+
+    fn kept(&self) -> &'a [StepText] {
+        self.foot.map(|f| f.texts.as_slice()).unwrap_or_default()
+    }
+
+    pub(crate) fn others(&self) -> impl Iterator<Item = &'a SheetStep> + '_ {
+        self.since.iter().filter(|o| o.step != self.info.step)
+    }
+
+    /// Whether this version turned it last, so that it says what went with it.
+    pub(crate) fn ours(&self) -> bool {
+        self.foot.is_some_and(|f| f.ours(self.info.last))
+    }
+
+    fn refuse<T>(&self, why: impl std::fmt::Display) -> Result<T> {
+        bail!(Conflict::moved(format!("{}: {why}; nothing was changed", self.what)))
+    }
 }
 
 /// Whose text it is that comes back.
@@ -142,6 +186,15 @@ enum Whose {
 }
 
 impl Whose {
+    /// A formula of a step: on a sheet, or what a defined name says.
+    fn of_step(sheet: Option<u32>, name: Option<String>) -> Whose {
+        match (name, sheet) {
+            (Some(name), _) => Whose::Name(name),
+            (None, Some(sheet)) => Whose::On(sheet),
+            (None, None) => Whose::OverTables,
+        }
+    }
+
     fn of(of: &TextOf) -> Whose {
         match of {
             TextOf::Slot(_) => Whose::OverTables,
@@ -163,14 +216,11 @@ impl Whose {
     }
 }
 
-/// When a text was right: at this revision, with the step itself done or not.
-type When = (u64, bool);
-
 /// What the texts that come back name.
 #[derive(Default)]
 struct Named {
-    /// By the sheet's name (lowercase), when the text was right, and whether it is a formula over Tables.
-    sheets: BTreeMap<(String, When, bool), (String, Whose)>,
+    /// The sheets, with the name as it is written.
+    sheets: BTreeMap<Says, (String, Whose)>,
     /// Those that read several sheets at once.
     spans: BTreeMap<When, Whose>,
     /// Formulas over Tables that came or went with this step.
@@ -178,7 +228,11 @@ struct Named {
 }
 
 impl Named {
-    fn add(&mut self, text: &str, when: When, over: bool, whose: &Whose) {
+    fn sheet(&mut self, name: String, when: When, over: bool, follows: Follows, whose: &Whose) {
+        self.sheets.entry(Says { name: name.to_lowercase(), when, over, follows }).or_insert_with(|| (name, whose.clone()));
+    }
+
+    fn add(&mut self, text: &str, when: When, over: bool, follows: Follows, whose: &Whose) {
         if !text.contains('!') {
             return;
         }
@@ -187,49 +241,83 @@ impl Named {
                 self.spans.entry(when).or_insert_with(|| whose.clone());
             }
             for name in std::iter::once(first).chain(last) {
-                self.sheets.entry((name.to_lowercase(), when, over)).or_insert_with(|| (name, whose.clone()));
+                self.sheet(name, when, over, follows, whose);
             }
         }
     }
 
+    /// A formula over Tables that says what it said then.
     fn over_tables(&mut self, of: TextOf, text: &str, when: When, whose: &Whose) {
-        self.add(text, when, true, whose);
+        self.add(text, when, true, Follows::No, whose);
         self.formulas.push((of, when));
     }
-}
 
-fn same(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
-}
-
-fn changes_of(diffs: &[StepDiffs]) -> Vec<StepSheet> {
-    diffs.iter().flat_map(StepDiffs::sheet_changes).collect()
-}
-
-/// What undoing or redoing a step makes of the sheets, in order: what each is called after it
-/// (`Some(None)`: not known), or `None` when it goes.
-fn given(changes: &[StepSheet], undo: bool) -> Vec<(u32, Option<Option<&str>>)> {
-    let mut out: Vec<_> = changes
-        .iter()
-        .map(|change| match change {
-            StepSheet::Added { sheet, name } => (*sheet, (!undo).then_some(name.as_deref())),
-            StepSheet::Removed { sheet, name } => (*sheet, undo.then_some(Some(name.as_str()))),
-            StepSheet::Renamed { sheet, from, to } => (*sheet, Some(Some(if undo { from.as_str() } else { to.as_str() }))),
-        })
-        .collect();
-    if undo {
-        out.reverse();
+    fn loose(&mut self, slot: u32, formula: &Loose, when: When, whose: &Whose) {
+        for cell in cells_read(&formula.text) {
+            self.sheet(cell.sheet, when, true, Follows::Left, whose);
+        }
+        match &formula.ranges {
+            Some(ranges) => ranges.iter().for_each(|r| self.sheet(r.sheet.clone(), when, true, Follows::Cells, whose)),
+            None => ranges_of(&formula.text).into_iter().for_each(|r| self.sheet(r.sheet, when, true, Follows::Left, whose)),
+        }
+        self.formulas.push((TextOf::Slot(slot), when));
     }
-    out
 }
 
-fn play(names: &mut Names, changes: &[StepSheet], undo: bool) {
-    for (sheet, name) in given(changes, undo) {
-        match name {
-            Some(name) => names.insert(sheet, name.map(str::to_string)),
-            None => names.remove(&sheet),
-        };
-    }
+/// A formula over Tables that waits for undo and may say something else than it did when it went.
+///
+/// Up to 0.7.0 these followed the cells that moved, as far as that version could tell. A range followed
+/// always: the sheet engine keeps a formula that names the same cells, the tracker (`formula_route.rs`), and
+/// moves it in every version. So the ranges are taken from there when the formula comes back
+/// ([`Found::follow`]). A cell that is named by itself followed only while another formula over Tables
+/// or a calculated column read the same cell, and nothing tells afterwards whether it did
+/// ([`Workbook::expect_cells_known`]).
+struct Loose {
+    text: String,
+    /// Its ranges as the tracker has them. `None`: it lost one. Then the text followed no further.
+    ranges: Option<Vec<RangeRef>>,
+}
+
+/// What comes back with a step, as the look at it before found.
+#[derive(Default)]
+pub(crate) struct Found {
+    /// The formulas over Tables, by slot.
+    back: BTreeSet<u32>,
+    /// Those of them that are [`Loose`].
+    loose: BTreeSet<u32>,
+    /// And those whose ranges are where the sheet engine followed them to, and not where their text says.
+    pub(crate) follow: BTreeSet<u32>,
+    /// What the sheets are called by then that the loose ones name: by what they say, in lowercase.
+    called: BTreeMap<String, String>,
+    /// The same for the defined names of a deleted sheet that comes back, for the moment when it does.
+    pub(crate) names: Vec<(u32, Vec<(String, String)>)>,
+}
+
+/// A formula over Tables with other names for the sheets that it reads. For `called` see [`Found`]. `None`:
+/// it says them already.
+fn with_names(formula: &str, called: &BTreeMap<String, String>) -> Option<String> {
+    let new = |sheet: &str| called.get(&sheet.to_lowercase()).filter(|new| !same(new, sheet)).cloned();
+    let cells = rewrite_cells(formula, |c| new(&c.sheet).map(|sheet| Some(CellRef { sheet, row: c.row, column: c.column }))).ok()?;
+    let text = cells.as_deref().unwrap_or(formula);
+    let ranges: Vec<_> = ranges_of(text).into_iter().map(|r| Some(RangeRef { sheet: new(&r.sheet).unwrap_or_else(|| r.sheet.clone()), ..r })).collect();
+    rewrite_ranges(text, &ranges).ok()?.or(cells)
+}
+
+pub(crate) fn ranges_of(formula: &str) -> Vec<RangeRef> {
+    references(formula).unwrap_or_default().into_iter().filter_map(|r| match r { Reference::Range { range, .. } => Some(range), _ => None }).collect()
+}
+
+/// Whether a step may have moved this cell, or another one to its place.
+fn may_have_moved(diffs: &[StepDiffs], sheet: u32, cell: &CellRef) -> bool {
+    let (row, column) = (cell.row as i32, cell.column as i32);
+    let lines: Vec<_> = diffs.iter().flat_map(StepDiffs::lines).filter(|l| l.sheet == sheet).collect();
+    let past = |l: &ironcalc::base::StepLines| {
+        let first = if let LineChange::Moved(by) = l.change { l.at.min(l.at + by) } else { l.at };
+        (if l.rows { row } else { column }) >= first
+    };
+    let wrote = |(c, content): (StepCell, bool)| content && (c.sheet, c.row, c.column) == (sheet, row, column);
+    // Without whole lines it moved cells in another way, and what it wrote does not say from where.
+    lines.is_empty() || lines.iter().any(past) || diffs.iter().flat_map(StepDiffs::cells).any(wrote)
 }
 
 /// The formula that undoing or redoing a part gives to a calculated column: the Table, the column, and
@@ -243,58 +331,13 @@ fn brings(part: &Part, undo: bool) -> Option<(&str, &str, &str)> {
     }
 }
 
-/// Why a text that names the sheet `name` does not read what it read, if so. `was`: the sheets when it
-/// was right, `now`: those of now, both as the step leaves them. `moved` gives the step that moved cells
-/// of a sheet since, `reads` who reads it.
-fn read_otherwise(name: &str, over: bool, was: &Names, now: &Names, then: &Then, moved: impl Fn(u32) -> Option<String>, reads: &str) -> Option<String> {
-    let called = |names: &Names| names.iter().find(|(_, n)| n.as_ref().is_some_and(|n| same(n, name))).map(|(id, _)| *id);
-    let (before, there) = (called(was), called(now));
-    let unsure = match (before, there) {
-        (None, None) => then.unsure.values().next(),
-        _ => before.and_then(|id| then.unsure.get(&id)).or_else(|| there.and_then(|id| then.unsure.get(&id))),
-    };
-    if let Some(label) = unsure {
-        return Some(format!("“{name}” was changed since (“{label}”), and {reads} it"));
-    }
-    let lines = |id: u32| moved(id).map(|label| format!("rows, columns or cells of “{name}” were moved since (“{label}”), and {reads} them"));
-    match (before, there) {
-        (_, Some(sheet)) => {
-            // A text follows the new names of a sheet. So it may have read another one that had such a name
-            // and is gone.
-            let of_another = |had: &String| was.iter().any(|(id, n)| *id != sheet && n.as_ref().is_some_and(|n| same(n, had)));
-            let had = |is: &dyn Fn(&String) -> bool| then.had.get(&sheet).is_some_and(|had| had.iter().any(is));
-            let new = before.is_some_and(|id| id != sheet)
-                || had(&of_another)
-                || match was.get(&sheet) {
-                    Some(called) => called.is_none(),
-                    // The sheet was away when the text was right, and came back since under the name that
-                    // the text went on saying.
-                    None => then.made.contains(&sheet) || had(&|had| !same(had, name)),
-                };
-            if new { Some(format!("there is a new sheet called “{name}”, and {reads} the one from before")) } else { lines(sheet) }
-        }
-        (Some(sheet), None) => match now.get(&sheet) {
-            Some(Some(called)) => Some(format!("“{name}” is called “{called}” now, and {reads} it")),
-            // A plain formula goes on naming a deleted sheet, and shows an error.
-            _ if !over => lines(sheet),
-            _ => Some(format!("“{name}” was deleted since, and {reads} it")),
-        },
-        // It named no sheet, and still names none.
-        (None, None) => None,
-    }
-}
-
 /// The size of each range of a formula over Tables, less one. A range without a colon is one cell of a
 /// Table far down, which is there or not.
 fn ranges(formula: &str) -> Vec<(u32, u32)> {
     if !formula.contains(':') {
         return Vec::new();
     }
-    let size = |r: Reference| match r {
-        Reference::Range { range: r, .. } => Some((r.end_row.saturating_sub(r.row), r.end_column.saturating_sub(r.column))),
-        _ => None,
-    };
-    references(formula).map(|refs| refs.into_iter().filter_map(size).collect()).unwrap_or_default()
+    ranges_of(formula).iter().map(|r| (r.end_row.saturating_sub(r.row), r.end_column.saturating_sub(r.column))).collect()
 }
 
 /// Whether moving the cells back makes `before` out of `now`. Not when a reference was lost, or when a
@@ -327,7 +370,7 @@ fn slot_in(content: &str) -> Option<u32> {
 
 /// The sheets of this workbook that a formula names, as written; with the last one for a span of sheets
 /// (`First:Last!A1`). Reads plain formulas in either notation, and those over Tables.
-fn sheets_named(formula: &str) -> Vec<(String, Option<String>)> {
+pub(crate) fn sheets_named(formula: &str) -> Vec<(String, Option<String>)> {
     const ERRORS: [&str; 12] = ["#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#ERROR!", "#N/IMPL!", "#SPILL!", "#CALC!", "#CIRC!", "#NULL!"];
     let c: Vec<char> = formula.chars().collect();
     let in_word = |i: usize| c.get(i).is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == '.');
@@ -447,7 +490,7 @@ impl Workbook {
     }
 
     /// Whether the formula in this slot is in a cell now.
-    fn stands(&self, slot: u32) -> bool {
+    pub(crate) fn stands(&self, slot: u32) -> bool {
         self.standing.as_ref().is_some_and(|s| s.contains(&slot))
     }
 
@@ -521,6 +564,14 @@ impl Workbook {
         Ok(out)
     }
 
+    /// The mark of what each of these formulas over Tables says now ([`mark_of`]).
+    pub(crate) fn marks_of(&self, slots: &BTreeSet<u32>) -> Result<BTreeMap<u32, u64>> {
+        if slots.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        Ok(storage::table_cells(&self.conn)?.iter().filter(|c| slots.contains(&c.slot)).map(|c| (c.slot, mark_of(&c.formula))).collect())
+    }
+
     /// Give the formulas that the step keeps the text that they have when its cells are back, before the
     /// cells move. From here on they do not follow them in this change.
     pub(crate) fn put_texts(&mut self, undo: bool, what: &str) -> Result<()> {
@@ -535,7 +586,9 @@ impl Workbook {
         let mut put: BTreeMap<&TextOf, &str> = BTreeMap::new();
         for text in order {
             let (from, to) = text.sides(undo);
-            if now.get(&text.of).is_some_and(|now| now == from || now == to) {
+            // An earlier version can have changed one that comes back now.
+            let back = matches!(&text.of, TextOf::Slot(slot) if !self.stands(*slot) && self.step.found.back.contains(slot));
+            if now.get(&text.of).is_some_and(|now| back || now == from || now == to) {
                 put.insert(&text.of, to);
             }
         }
@@ -577,6 +630,22 @@ impl Workbook {
         Ok(())
     }
 
+    /// The formulas over Tables that an earlier version may have rewritten while they waited say the names
+    /// that the sheets have by now.
+    pub(crate) fn put_names(&self) -> Result<()> {
+        let found = &self.step.found;
+        if found.called.is_empty() {
+            return Ok(());
+        }
+        for c in storage::table_cells(&self.conn)?.iter().filter(|c| found.loose.contains(&c.slot)) {
+            if let Some(text) = with_names(&c.formula, &found.called) {
+                storage::set_table_cell_formula(&self.conn, c.slot, &text)?;
+                storage::clear_table_cell_value(&self.conn, c.slot)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a calculated column says what the step that is being undone or redone left: `text`, or what
     /// it keeps of it.
     pub(crate) fn column_as_kept(&self, table: &str, column: &str, text: &str, undo: bool) -> Result<bool> {
@@ -586,18 +655,14 @@ impl Workbook {
         Ok(if kept.is_empty() { now == text } else { kept.contains(&now.as_str()) })
     }
 
-    /// The change in progress undid or redid `step`: it keeps what the way back needs. `kept` is what it
-    /// kept so far, `texts` what was rewritten now; for `mixed` see [`mixes`].
-    pub(crate) fn finish_flip(&mut self, step: u64, kept: Vec<StepText>, texts: BTreeMap<TextOf, Rewritten>, mixed: bool) -> Result<()> {
-        let new = self.inexact(texts, mixed, &kept)?;
-        if kept.is_empty() && new.is_empty() {
-            return Ok(());
-        }
+    /// The change in progress undid or redid `step`: it keeps what the way back needs.
+    pub(crate) fn finish_flip(&mut self, step: u64, draft: StepDraft) -> Result<()> {
         let stored: Option<(Option<String>, bool)> =
             self.conn.query_row("SELECT sheets, done FROM _rf_steps WHERE step = ?", [step as i64], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         let Some((Some(sheets), done)) = stored else { return Ok(()) };
         let mut foot: Footprint = serde_json::from_str(&sheets)?;
-        foot.texts = kept;
+        let new = self.inexact(draft.texts, draft.mixed, &draft.kept)?;
+        foot.texts = draft.kept;
         for (of, was, now) in new {
             // Moving the cells led to what it says on this side: an earlier version had put them back
             // without the texts, which are still right.
@@ -608,11 +673,15 @@ impl Workbook {
             let (before, after) = if done { (was, now) } else { (now, was) };
             foot.texts.push(StepText { of, before, after, at: self.txn_revision });
         }
-        let blocked = (foot.texts.iter().map(StepText::size).sum::<usize>() > limits::UNDO_STEP_BYTES).then_some(TOO_MUCH);
+        foot.waits = self.marks_of(&draft.went)?;
+        let blocked = (foot.size() > limits::UNDO_STEP_BYTES).then_some(TOO_MUCH);
         if blocked.is_some() {
-            foot.texts.clear();
+            foot.forget();
         }
-        self.conn.execute("UPDATE _rf_steps SET sheets = ?, blocked = coalesce(blocked, ?) WHERE step = ?", params![serde_json::to_string(&foot)?, blocked, step as i64])?;
+        let now = serde_json::to_string(&foot)?;
+        if now != sheets {
+            self.conn.execute("UPDATE _rf_steps SET sheets = ?, blocked = coalesce(blocked, ?) WHERE step = ?", params![now, blocked, step as i64])?;
+        }
         Ok(())
     }
 
@@ -650,82 +719,222 @@ impl Workbook {
 // ------------------------------------------------------------------ the look before undo and redo
 
 impl Workbook {
-    /// Refuse when a sheet that comes back, or gets its earlier name back, finds another one with it.
-    pub(crate) fn expect_free_names(&self, diffs: &[StepDiffs], undo: bool, what: &str) -> Result<()> {
-        let changes = changes_of(diffs);
-        if changes.is_empty() {
-            return Ok(());
-        }
-        let tabs = self.sheets().tabs();
-        let mut names: Names = tabs.iter().map(|(id, name, _)| (*id, Some(name.clone()))).collect();
-        for (sheet, name) in given(&changes, undo) {
-            let Some(name) = name else {
-                names.remove(&sheet);
-                continue;
-            };
-            let other = names.iter().find(|(id, n)| **id != sheet && n.as_deref().zip(name).is_some_and(|(n, name)| same(n, name)));
-            if let Some((other, Some(called))) = other {
-                let hidden = tabs.iter().any(|(id, _, hidden)| id == other && *hidden);
-                let first = if hidden { "Show it and rename it" } else { "Rename it" };
-                bail!(Conflict::values(format!("{what}: there is a new sheet called “{called}”. {first}, and try again.")));
-            }
-            names.insert(sheet, name.map(str::to_string));
-        }
-        Ok(())
-    }
-
     /// Refuse to undo or redo a step when a formula that comes back with it would read other cells than it
-    /// did. `since` are the steps that changed sheets after this one was made.
-    pub(crate) fn expect_same_cells(&self, info: &StepInfo, foot: Option<&Footprint>, parts: &[Part], diffs: &[StepDiffs], since: &[SheetStep], what: &str) -> Result<()> {
-        let undo = info.done;
+    /// did.
+    pub(crate) fn expect_same_cells(&self, flip: &Flip) -> Result<Found> {
         let _known = Remember::formulas();
-        let kept = foot.map(|f| f.texts.as_slice()).unwrap_or_default();
-        self.expect_own_moves_known(foot, kept, parts, undo, what)?;
-        let others: Vec<&SheetStep> = since.iter().filter(|o| o.step != info.step).collect();
-        if others.iter().all(|o| o.foot.moved.is_empty() && o.foot.tabs.is_empty() && o.foot.settings.is_empty()) {
-            return Ok(());
+        self.expect_own_moves_known(flip)?;
+        self.expect_own_paste_known(flip)?;
+        let back = self.slots_back(flip);
+        let loose = self.loose(flip, &back)?;
+        let follow = loose.iter().filter(|(_, l)| l.ranges.as_ref().is_some_and(|r| !r.is_empty())).map(|(slot, _)| *slot).collect();
+        let mut found = Found { back: back.keys().copied().collect(), loose: loose.keys().copied().collect(), follow, ..Found::default() };
+        let others: Vec<&SheetStep> = flip.others().collect();
+        let quiet = |foot: &Footprint| foot.tabs.is_empty() && foot.settings.is_empty();
+        // What an earlier version did to sheets in the step itself can have changed what waits as well.
+        let own = flip.ours() || flip.foot.is_none_or(quiet);
+        if loose.is_empty() && own && others.iter().all(|o| o.foot.moved.is_empty() && quiet(&o.foot)) {
+            return Ok(found);
         }
-        let own = changes_of(diffs);
-        let named = self.texts_back(info, kept, parts, diffs, &own)?;
+        let log = Log::new(self, flip)?;
+        let after = log.after();
+        let named = self.texts_back(flip, &log, &back, &loose)?;
         // Another step that is in force now and was not then, or the other way round.
         let turned = |at: u64, by: &dyn Fn(&SheetStep) -> bool| others.iter().find(|o| o.turned_since(at) && by(o)).map(|o| o.label.clone());
-        let after = {
-            let mut names: Names = self.sheets().every_sheet().into_iter().map(|(id, name)| (id, Some(name))).collect();
-            play(&mut names, &own, undo);
-            names
-        };
-        let refused = |why: String| -> Result<()> { bail!(Conflict::moved(format!("{what}: {why}; nothing was changed"))) };
         let keeps: BTreeSet<&TextOf> = others.iter().flat_map(|o| o.foot.texts.iter().map(|t| &t.of)).collect();
         for (of, (at, _)) in named.formulas.iter().filter(|(of, _)| keeps.contains(of)) {
             if let Some(label) = turned(*at, &|o| o.foot.texts.iter().any(|t| t.of == *of)) {
-                return refused(format!("cells that {} were moved since (“{label}”)", Whose::of(of).reads(&after)));
+                return flip.refuse(format!("cells that {} were moved since (“{label}”)", Whose::of(of).reads(&after)));
             }
         }
         for ((at, _), whose) in &named.spans {
             if let Some(label) = turned(*at, &|o| !o.foot.moved.is_empty()) {
-                return refused(format!("rows, columns or cells were moved since (“{label}”), and {} several sheets at once", whose.reads(&after)));
+                return flip.refuse(format!("rows, columns or cells were moved since (“{label}”), and {} several sheets at once", whose.reads(&after)));
             }
         }
-        let revisions: BTreeSet<u64> = named.sheets.keys().map(|(_, (at, _), _)| *at).collect();
-        let then = self.sheets_then(&revisions, (info.step, &own), since)?;
-        // The sheets as the step leaves them when it is done, or not done.
-        let left = |names: &Names, is: bool, wanted: bool| {
-            let mut names = names.clone();
-            if is != wanted {
-                play(&mut names, &own, is);
+        let mut left: Vec<(&Says, Read)> = Vec::new();
+        for (says, (name, whose)) in &named.sheets {
+            let reads = whose.reads(&after);
+            let read = match log.reads(says, name, &reads)? {
+                Ok(Some(read)) => read,
+                Ok(None) => continue,
+                Err(why) => return flip.refuse(why),
+            };
+            if says.follows == Follows::Cells {
+                continue;
             }
-            names
+            if let Some(label) = turned(says.when.0, &|o| o.foot.moved.contains(&read.sheet)) {
+                return flip.refuse(format!("rows, columns or cells of “{name}” were moved since (“{label}”), and {reads} them"));
+            }
+            if says.follows == Follows::Left {
+                left.push((says, read));
+            }
+        }
+        // What nobody let follow for certain says the names of now.
+        let (over, names): (Vec<_>, Vec<_>) = left.into_iter().partition(|(says, _)| says.over);
+        if !loose.is_empty() {
+            let sheets = over.iter().map(|(says, read)| (says.name.as_str(), read.sheet)).collect();
+            self.expect_cells_known(flip, &log, &loose, &sheets)?;
+        }
+        found.called = over.into_iter().map(|(says, read)| (says.name.clone(), read.called)).collect();
+        for (sheet, then) in log.comes().into_iter().filter(|_| !names.is_empty()) {
+            let called = names.iter().map(|(says, read)| (says.name.clone(), then.get(&read.sheet).cloned().flatten().unwrap_or_else(|| read.called.clone())));
+            found.names.push((sheet, called.collect()));
+        }
+        Ok(found)
+    }
+
+    /// The formulas over Tables that come back with a step, by slot, and whose they are.
+    fn slots_back(&self, flip: &Flip) -> BTreeMap<u32, Whose> {
+        let sheets = self.sheets();
+        let texts = flip.diffs.iter().flat_map(|d| sheets.step_formulas(d, flip.undo()));
+        let mut back: BTreeMap<u32, Whose> = texts.filter_map(|f| Some((slot_in(&f.text)?, Whose::of_step(f.sheet, f.name)))).collect();
+        if let Some(foot) = flip.foot.filter(|_| flip.ours()) {
+            // This version says which went. One that came and went within the step is not among them.
+            back.retain(|slot, _| foot.waits.contains_key(slot) || foot.texts.iter().any(|t| t.of == TextOf::Slot(*slot)));
+            for slot in foot.waits.keys() {
+                back.entry(*slot).or_insert(Whose::OverTables);
+            }
+        }
+        back
+    }
+
+    /// Of the formulas that come back, those that an earlier version may have rewritten while they waited. One
+    /// that the step keeps the text of is right in any case.
+    fn loose(&self, flip: &Flip, back: &BTreeMap<u32, Whose>) -> Result<BTreeMap<u32, Loose>> {
+        let Some(foot) = flip.foot else { return Ok(BTreeMap::new()) };
+        let kept = |slot: u32| foot.texts.iter().any(|t| t.of == TextOf::Slot(slot));
+        let slots: Vec<u32> = back.keys().copied().filter(|slot| !self.stands(*slot) && !kept(*slot)).collect();
+        if slots.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let as_it_went = |slot: &u32, text: &str| flip.ours() && foot.waits.get(slot) == Some(&mark_of(text));
+        let texts: BTreeMap<u32, String> = storage::table_cells(&self.conn)?.into_iter().filter(|c| slots.contains(&c.slot) && !as_it_went(&c.slot, &c.formula)).map(|c| (c.slot, c.formula)).collect();
+        if texts.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let trackers = self.sheets().trackers(&texts.keys().copied().collect::<Vec<_>>());
+        let ranges = |slot: &u32, text: &str| -> Option<Vec<RangeRef>> { tracked(text, trackers.get(slot).map(String::as_str).unwrap_or_default())?.into_iter().collect() };
+        Ok(texts.into_iter().map(|(slot, text)| (slot, Loose { ranges: ranges(&slot, &text), text })).collect())
+    }
+
+    /// Refuse when nothing tells which cell it is that a [`Loose`] formula names by itself, or where a range is
+    /// that the sheet engine lost track of. `sheets`: those that they name, by what they say, in lowercase.
+    fn expect_cells_known(&self, flip: &Flip, log: &Log, loose: &BTreeMap<u32, Loose>, sheets: &BTreeMap<&str, u32>) -> Result<()> {
+        let (at, reads) = (flip.info.last, Whose::OverTables.reads(&Names::new()));
+        let own = flip.foot.filter(|f| !f.ours(at));
+        let by_name = |name: &str| sheets.get(name.to_lowercase().as_str()).copied();
+        // Whether another formula read a cell of a sheet, so that an earlier version followed it there.
+        let mut others_read: BTreeMap<u32, bool> = BTreeMap::new();
+        for formula in loose.values() {
+            for cell in cells_read(&formula.text) {
+                let Some(sheet) = by_name(&cell.sheet) else { continue };
+                if own.is_some_and(|own| own.moved.contains(&sheet)) && may_have_moved(flip.diffs, sheet, &cell) {
+                    return flip.refuse(format!("cells that {reads} were moved by the same change"));
+                }
+                for other in flip.others().filter(|o| o.foot.moved.contains(&sheet) && o.turned_by_earlier(at)) {
+                    if self.diffs_of(other.step)?.is_some_and(|diffs| !may_have_moved(&diffs, sheet, &cell)) {
+                        continue;
+                    }
+                    let read = match others_read.get(&sheet) {
+                        Some(read) => *read,
+                        None => {
+                            let read = self.cells_read_since(flip, &log.names_of(sheet, at))?;
+                            others_read.insert(sheet, read);
+                            read
+                        }
+                    };
+                    if read {
+                        return flip.refuse(format!("cells that {reads} were moved since (“{}”)", other.label));
+                    }
+                }
+            }
+            if formula.ranges.is_some() {
+                continue;
+            }
+            // The text followed until one change took the edge of a range. It is right when that was the first.
+            for range in ranges_of(&formula.text) {
+                let Some(sheet) = by_name(&range.sheet) else { continue };
+                let moves = |diffs: &[StepDiffs]| diffs.iter().flat_map(StepDiffs::lines).filter(|l| l.sheet == sheet).count().max(1);
+                let mut times = own.filter(|own| own.moved.contains(&sheet)).map_or(0, |_| moves(flip.diffs));
+                for other in flip.others().filter(|o| o.foot.moved.contains(&sheet) && o.turns_after(at).next().is_some()) {
+                    times += self.diffs_of(other.step)?.map_or(2, |diffs| moves(&diffs));
+                    if times > 1 {
+                        return flip.refuse(format!("cells that {reads} were moved since (“{}”)", other.label));
+                    }
+                }
+                if times > 1 {
+                    return flip.refuse(format!("cells that {reads} were moved by the same change"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What the formulas over Tables and the calculated columns say that were there at some time since the step
+    /// was last undone or redone. `None`: nothing tells.
+    fn formulas_since(&self, flip: &Flip) -> Result<Option<BTreeSet<(TextOf, String)>>> {
+        let at = flip.info.last;
+        if unknown_since(&self.conn, at)? {
+            return Ok(None);
+        }
+        let mut stood: BTreeSet<u32> = self.standing.clone().unwrap_or_default();
+        for other in flip.others().filter(|o| o.turns_after(at).next().is_some()) {
+            let Some(diffs) = self.diffs_of(other.step)? else { return Ok(None) };
+            let sheets = self.sheets();
+            let both = diffs.iter().flat_map(|d| sheets.step_formulas(d, true).into_iter().chain(sheets.step_formulas(d, false)));
+            stood.extend(both.filter_map(|f| slot_in(&f.text)));
+        }
+        let cells = storage::table_cells(&self.conn)?.into_iter().filter(|c| stood.contains(&c.slot));
+        let mut out: BTreeSet<(TextOf, String)> = cells.map(|c| (TextOf::Slot(c.slot), c.formula)).collect();
+        let column = |table: &str, column: &str, text: &str| (TextOf::Column { table: table.to_string(), column: column.to_string() }, text.to_string());
+        out.extend(self.all_sheet_formulas()?.iter().map(|(table, name, text)| column(table, name, text)));
+        for (step, parts) in all_parts(&self.conn)? {
+            for part in &parts {
+                match part {
+                    Part::Table(kept) => out.extend(crate::tablekeep::formulas_kept(&self.conn, step)?.iter().map(|(name, text)| column(&kept.table, name, text))),
+                    _ => out.extend([brings(part, true), brings(part, false)].into_iter().flatten().map(|(table, name, text)| column(table, name, text))),
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Whether one of these formulas ([`Self::formulas_since`]) reads a cell of a sheet by itself. `called`: the
+    /// names of the sheet since then, in lowercase.
+    fn cells_read_since(&self, flip: &Flip, called: &BTreeSet<String>) -> Result<bool> {
+        let reads = |text: &str| lost_reference(text) || cells_read(text).iter().any(|c| called.contains(&c.sheet.to_lowercase()));
+        Ok(self.formulas_since(flip)?.is_none_or(|formulas| formulas.iter().any(|(_, text)| reads(text))))
+    }
+
+    /// Before 0.8.0 nothing kept which formulas over Tables read a cell that another one was pasted over. Since
+    /// then they say the same as those that went there with the other one. Undo takes the cell back, and all of
+    /// them would go with it.
+    fn expect_own_paste_known(&self, flip: &Flip) -> Result<()> {
+        let earlier = flip.undo() && flip.foot.is_some_and(|f| !f.moved.is_empty() && !f.ours(flip.info.last));
+        if !earlier || flip.parts.iter().any(|p| matches!(p, Part::Shift { .. })) {
+            return Ok(());
+        }
+        // Where the cells went that formulas over Tables read: the step wrote their anchors too (`links.rs`).
+        let went: Vec<CellRef> = {
+            let sheets = self.sheets();
+            let links = sheets.every_sheet().into_iter().find(|(_, name)| name == LINK_SHEET).map(|(sheet, _)| sheet);
+            let written = flip.diffs.iter().flat_map(|d| sheets.step_formulas(d, false));
+            written.filter(|f| f.sheet.is_some() && f.sheet == links).flat_map(|f| cells_read(&f.text)).collect()
         };
-        let own_done = |at: u64| since.iter().find(|s| s.step == info.step).is_none_or(|s| s.done_at(at));
-        let now: Names = self.sheets().every_sheet().into_iter().map(|(id, name)| (id, Some(name))).collect();
-        let mut sides: BTreeMap<When, (Names, Names)> = BTreeMap::new();
-        for ((_, when, over), (name, whose)) in &named.sheets {
-            let (at, done) = *when;
-            let Some(then) = then.get(&at) else { continue };
-            let (was, is) = sides.entry(*when).or_insert_with(|| (left(&then.names, own_done(at), done), left(&now, info.done, done)));
-            let moved = |id: u32| turned(at, &|o| o.foot.moved.contains(&id));
-            if let Some(why) = read_otherwise(name, *over, was, is, then, moved, &whose.reads(&after)) {
-                return refused(why);
+        if went.is_empty() {
+            return Ok(());
+        }
+        let formulas = self.formulas_since(flip)?;
+        let kept = |of: &TextOf| flip.kept().iter().any(|t| t.of == *of);
+        // Once sheets got other names, the address in the step can be out of date.
+        let renamed = flip.others().any(|o| !o.foot.tabs.is_empty() || !o.foot.settings.is_empty());
+        for cell in went {
+            let here = |c: &CellRef| (c.row, c.column) == (cell.row, cell.column) && (renamed || same(&c.sheet, &cell.sheet));
+            let times = |(of, text): &(TextOf, String)| if kept(of) { 0 } else { cells_read(text).iter().filter(|c| here(c)).count() };
+            if formulas.as_ref().is_none_or(|all| all.iter().map(times).sum::<usize>() > 1) {
+                let (what, cell) = (flip.what, cell.text((false, false)));
+                bail!(Conflict::moved(format!("{what}: a cell was pasted over {cell}, and nothing tells which formulas over Tables read the one that was there before. Move the cell back by hand, and check these formulas.")));
             }
         }
         Ok(())
@@ -734,66 +943,61 @@ impl Workbook {
     /// Before 0.8.0 a step that moved cells and brought or took a calculated column kept one text of its
     /// formula, and nothing says whether that is from before or after the cells moved. The steps of now keep
     /// both ([`Self::texts_to_keep`]).
-    fn expect_own_moves_known(&self, foot: Option<&Footprint>, kept: &[StepText], parts: &[Part], undo: bool, what: &str) -> Result<()> {
-        let Some(moved) = foot.map(|f| &f.moved).filter(|m| !m.is_empty()) else { return Ok(()) };
-        for (table, name, text) in parts.iter().filter_map(|p| brings(p, undo)) {
+    fn expect_own_moves_known(&self, flip: &Flip) -> Result<()> {
+        let Some(moved) = flip.foot.map(|f| &f.moved).filter(|m| !m.is_empty()) else { return Ok(()) };
+        for (table, name, text) in flip.parts.iter().filter_map(|p| brings(p, flip.undo())) {
             let read = sheets_read(text);
-            if read.is_empty() || kept.iter().any(|t| matches!(&t.of, TextOf::Column { table: t, column } if t == table && column == name)) {
+            if read.is_empty() || flip.kept().iter().any(|t| matches!(&t.of, TextOf::Column { table: t, column } if t == table && column == name)) {
                 continue;
             }
             let sheets = self.sheets().every_sheet();
             let called = |id: &u32| sheets.iter().find(|s| s.0 == *id).map(|s| s.1.to_lowercase());
             if moved.iter().any(|id| called(id).is_none_or(|name| read.contains(&name))) {
-                bail!(Conflict::moved(format!("{what}: cells that the formula of {name:?} in {table:?} reads were moved by the same change; nothing was changed")));
+                return flip.refuse(format!("cells that the formula of {name:?} in {table:?} reads were moved by the same change"));
             }
         }
         Ok(())
     }
 
-    /// What the formulas and names say that come back with a step, and when that was right.
-    fn texts_back(&self, info: &StepInfo, kept: &[StepText], parts: &[Part], diffs: &[StepDiffs], own: &[StepSheet]) -> Result<Named> {
-        let undo = info.done;
+    /// What the formulas and names say that come back with a step, and when that was right. `back`: see
+    /// [`Self::slots_back`].
+    fn texts_back(&self, flip: &Flip, log: &Log, back: &BTreeMap<u32, Whose>, loose: &BTreeMap<u32, Loose>) -> Result<Named> {
+        let (info, kept, undo) = (flip.info, flip.kept(), flip.undo());
         let mut out = Named::default();
         // The cells of the step say what they said when it was made. What waited since the last time it was
         // undone or redone says what it said then.
         let (made, last) = ((info.step, !undo), (info.last, !undo));
         let (formulas, taken) = {
             let sheets = self.sheets();
-            let all = |undo: bool| diffs.iter().flat_map(|d| sheets.step_formulas(d, undo)).collect::<Vec<_>>();
+            let all = |undo: bool| flip.diffs.iter().flat_map(|d| sheets.step_formulas(d, undo)).collect::<Vec<_>>();
             // What redo deletes again comes back as it was the first time, not as it is now.
             (all(undo), if undo { Vec::new() } else { all(true) })
         };
-        let whose = |sheet: Option<u32>, name: &Option<String>| match (name, sheet) {
-            (Some(name), _) => Whose::Name(name.clone()),
-            (None, Some(sheet)) => Whose::On(sheet),
-            (None, None) => Whose::OverTables,
-        };
-        let mut come: BTreeMap<u32, Whose> = BTreeMap::new();
-        for f in &formulas {
-            match slot_in(&f.text) {
-                Some(slot) => drop(come.insert(slot, whose(f.sheet, &f.name))),
-                None => out.add(&f.text, made, false, &whose(f.sheet, &f.name)),
+        let taken = taken.into_iter().filter(|f| f.taken).map(|f| (f, (info.step, false)));
+        for (f, when) in formulas.into_iter().map(|f| (f, made)).chain(taken) {
+            if slot_in(&f.text).is_none() {
+                let follows = f.sheet.filter(|_| f.follows).map_or(Follows::No, Follows::With);
+                out.add(&f.text, when, false, follows, &Whose::of_step(f.sheet, f.name));
             }
-        }
-        for f in taken.iter().filter(|f| f.taken && slot_in(&f.text).is_none()) {
-            out.add(&f.text, (info.step, false), false, &whose(f.sheet, &f.name));
         }
         // Formulas over Tables: the texts that the step keeps, and for others the one they have.
         let keeps: BTreeSet<&TextOf> = kept.iter().map(|t| &t.of).collect();
-        let slots: Vec<TextOf> = come.keys().map(|slot| TextOf::Slot(*slot)).filter(|of| !keeps.contains(of)).collect();
+        let slots: Vec<TextOf> = back.keys().map(|slot| TextOf::Slot(*slot)).filter(|of| !keeps.contains(of)).collect();
         for (of, text) in self.texts_now(slots.iter())? {
             let TextOf::Slot(slot) = of else { continue };
-            if !self.stands(*slot) {
-                out.over_tables(of.clone(), &text, last, &come[slot]);
+            match loose.get(slot) {
+                Some(formula) => out.loose(*slot, formula, last, &back[slot]),
+                None if !self.stands(*slot) => out.over_tables(of.clone(), &text, last, &back[slot]),
+                None => {}
             }
         }
         let now = self.texts_now(kept.iter().map(|t| &t.of))?;
         for t in kept {
             let counts = match &t.of {
-                TextOf::Slot(slot) => self.stands(*slot) || come.contains_key(slot),
+                TextOf::Slot(slot) => self.stands(*slot) || back.contains_key(slot),
                 TextOf::Column { table, column } => {
                     now.get(&t.of).is_some_and(|now| *now == t.before || *now == t.after)
-                        || parts.iter().any(|p| matches!(p, Part::Column { table: t, name, added, .. } if t == table && name == column && *added != undo))
+                        || flip.parts.iter().any(|p| matches!(p, Part::Column { table: t, name, added, .. } if t == table && name == column && *added != undo))
                 }
             };
             if counts {
@@ -807,69 +1011,17 @@ impl Workbook {
                 out.over_tables(of, text, last, &whose);
             }
         };
-        for part in parts {
+        for part in flip.parts {
             match part {
                 Part::Table(kept) if kept.away => crate::tablekeep::formulas_kept(&self.conn, info.step)?.iter().for_each(|(name, text)| column(&kept.table, name, text)),
                 _ => brings(part, undo).into_iter().for_each(|(table, name, text)| column(table, name, text)),
             }
         }
-        // The names of a deleted sheet wait with it.
-        let there = self.sheets().sheet_ids();
-        let back: BTreeSet<u32> = given(own, undo).into_iter().filter(|(id, name)| name.is_some() && !there.contains(id)).map(|(id, _)| id).collect();
-        if !back.is_empty() {
-            for (name, text) in self.sheets().names_of_sheets(&back) {
-                out.add(&text, last, false, &Whose::Name(name));
-            }
+        // The names of a deleted sheet wait with it. Earlier versions let them follow the names of sheets.
+        let back: BTreeSet<u32> = log.comes().into_iter().map(|(sheet, _)| sheet).collect();
+        for (name, text) in self.sheets().names_of_sheets(&back) {
+            out.add(&text, last, false, Follows::Left, &Whose::Name(name));
         }
-        Ok(out)
-    }
-
-    /// The sheets as they were at each of these revisions: from now back through the steps that added,
-    /// removed or renamed some. `own`: the step that is undone or redone, with what it does to the sheets.
-    fn sheets_then(&self, revisions: &BTreeSet<u64>, own: (u64, &[StepSheet]), since: &[SheetStep]) -> Result<BTreeMap<u64, Then>> {
-        let names: Names = self.sheets().every_sheet().into_iter().map(|(id, name)| (id, Some(name))).collect();
-        let had = names.iter().map(|(id, name)| (*id, name.iter().cloned().collect())).collect();
-        let mut then = Then { names, had, made: BTreeSet::new(), unsure: BTreeMap::new() };
-        // The first of its revisions made a step, the next one undid it, and so on.
-        let mut turns: Vec<(u64, &SheetStep, usize)> = since
-            .iter()
-            .filter(|s| !s.foot.tabs.is_empty() || !s.foot.settings.is_empty())
-            .flat_map(|s| s.flips.iter().enumerate().map(move |(n, revision)| (*revision, s, n)))
-            .collect();
-        turns.sort_by_key(|(revision, ..)| std::cmp::Reverse(*revision));
-        let mut changes: HashMap<u64, Option<Vec<StepSheet>>> = HashMap::from([(own.0, Some(own.1.to_vec()))]);
-        let mut wanted = revisions.iter().rev().copied().peekable();
-        let mut out = BTreeMap::new();
-        for (revision, step, turn) in turns {
-            while let Some(at) = wanted.next_if(|at| *at >= revision) {
-                out.insert(at, then.clone());
-            }
-            if wanted.peek().is_none() {
-                break;
-            }
-            let made = match changes.entry(step.step) {
-                Entry::Occupied(known) => known.into_mut(),
-                Entry::Vacant(new) => new.insert(self.diffs_of(step.step)?.map(|diffs| changes_of(&diffs))),
-            };
-            match made {
-                Some(made) => {
-                    if turn == 0 {
-                        then.made.extend(made.iter().filter_map(|change| match change {
-                            StepSheet::Added { sheet, .. } => Some(*sheet),
-                            _ => None,
-                        }));
-                    }
-                    play(&mut then.names, made, turn % 2 == 0);
-                    for (id, name) in &then.names {
-                        then.had.entry(*id).or_default().extend(name.clone());
-                    }
-                }
-                None => step.foot.tabs.union(&step.foot.settings).for_each(|id| {
-                    then.unsure.entry(*id).or_insert_with(|| step.label.clone());
-                }),
-            }
-        }
-        out.extend(wanted.map(|at| (at, then.clone())));
         Ok(out)
     }
 
@@ -904,6 +1056,8 @@ impl Workbook {
 
 #[cfg(test)]
 mod tests {
+    use ironcalc::base::UserModel;
+
     use super::*;
 
     fn named(formula: &str) -> Vec<String> {
@@ -945,59 +1099,46 @@ mod tests {
         assert!(!moves_back("=SUM(Goods[x])+SUM(Calc!C1:C5)", "=SUM(Goods[x])+SUM(Calc!C1:C4)"));
     }
 
-    fn sheets(names: &[(u32, &str)]) -> Names {
-        names.iter().map(|(id, name)| (*id, Some(name.to_string()))).collect()
-    }
-
-    /// What is said when the text was right with `was`, and the sheets are `now`; `had` are names that they had
-    /// in between, and the sheet `moved` had its cells moved since. One that is only in `now` was made since.
-    fn said(name: &str, over: bool, was: &[(u32, &str)], now: &[(u32, &str)], had: &[(u32, &str)], moved: Option<u32>) -> Option<String> {
-        let mut names_had: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
-        for (id, name) in now.iter().chain(had) {
-            names_had.entry(*id).or_default().insert(name.to_string());
+    /// Marks are kept in files, and a later version reads them. So the two numbers here never change.
+    #[test]
+    fn the_mark_of_what_a_formula_names() {
+        assert_eq!(mark_of("=SUM(Goods[x])"), 0xcbf2_9ce4_8422_2325, "no cell");
+        let mark = mark_of("=SUM(Goods[x],Calc!$C$1:C5)*Plan!A2");
+        assert_eq!(mark, 0x33e7_32e6_cd2a_1e74);
+        assert_eq!(mark, mark_of("=SUM(Sales[y],calc!$C$1:C5)*plan!A2"), "a Table or a column got another name");
+        for other in ["=SUM(Goods[x],Calc!$C$1:C6)*Plan!A2", "=SUM(Goods[x],Calc!$C$1:C5)*Plan!A$2", "=SUM(Goods[x],Calc!$C$1:C5)*Old!A2", "=SUM(Goods[x],Calc!$C$1:C5)*#REF!"] {
+            assert_ne!(mark, mark_of(other), "{other}");
         }
-        let known: BTreeSet<u32> = was.iter().chain(had).map(|(id, _)| *id).collect();
-        let made = now.iter().map(|(id, _)| *id).filter(|id| !known.contains(id)).collect();
-        let then = Then { names: sheets(was), had: names_had, made, unsure: BTreeMap::new() };
-        read_otherwise(name, over, &sheets(was), &sheets(now), &then, |id| (moved == Some(id)).then(|| "insert rows".to_string()), "formulas read")
     }
 
     #[test]
-    fn an_address_is_right_only_on_the_same_sheet() {
-        let was = [(1, "Report"), (2, "Plan")];
-        assert_eq!(said("report", true, &was, &was, &[], None), None, "nothing happened");
-        assert_eq!(said("Report", true, &was, &was, &[], Some(2)), None, "cells of another sheet moved");
-        assert!(said("Report", false, &was, &was, &[], Some(1)).unwrap().contains("were moved since (“insert rows”)"));
-        assert!(said("Report", false, &was, &[(1, "Old"), (2, "Plan")], &[(1, "Report")], None).unwrap().contains("is called “Old” now"));
-        // A text in a sheet follows its new name.
-        assert_eq!(said("Old", false, &was, &[(1, "Old"), (2, "Plan")], &[(1, "Report")], None), None);
-        // A new sheet has the name of a deleted one.
-        assert!(said("Report", false, &was, &[(2, "Plan"), (3, "Report")], &[], None).unwrap().contains("there is a new sheet"));
-        // Another one took the name of the deleted one and was renamed again: the text went with it.
-        assert!(said("Later", false, &was, &[(2, "Later")], &[(2, "Plan"), (2, "Report")], None).unwrap().contains("there is a new sheet"));
-        // Gone: a plain formula keeps the name, one over Tables has an error in its place.
-        assert_eq!(said("Report", false, &was, &[(2, "Plan")], &[], None), None);
-        assert!(said("Report", true, &was, &[(2, "Plan")], &[], None).unwrap().contains("was deleted since"));
-        assert_eq!(said("Nowhere", false, &was, &was, &[], Some(1)), None);
-        // It was away already when the text was right, and came back since: as it was, with other cells in the
-        // place, or when another one that came back got its name.
-        assert_eq!(said("Calc", false, &was, &[(1, "Report"), (2, "Plan"), (5, "Calc")], &[(5, "Calc")], None), None);
-        assert!(said("Calc", false, &was, &[(1, "Report"), (2, "Plan"), (5, "Calc")], &[(5, "Calc")], Some(5)).unwrap().contains("were moved since"));
-        assert!(said("Calc", false, &was, &[(1, "Report"), (2, "Plan"), (5, "Calc")], &[(5, "Other")], None).unwrap().contains("there is a new sheet"));
-        assert!(said("Calc", false, &was, &[(1, "Report"), (2, "Plan"), (6, "Calc")], &[], None).unwrap().contains("there is a new sheet"));
+    fn the_cells_that_a_step_may_have_moved() {
+        let step = |change: fn(&mut UserModel) -> Result<(), String>| {
+            let mut m = UserModel::new_empty("step", "en", "UTC", "en").unwrap();
+            change(&mut m).unwrap();
+            vec![m.take_step(vec![1])]
+        };
+        let moved = |diffs: &[StepDiffs], row, column| may_have_moved(diffs, 1, &CellRef { sheet: "Sheet1".into(), row, column });
+        let rows = step(|m| m.insert_rows(0, 3, 2));
+        assert_eq!([2, 3, 9].map(|row| moved(&rows, row, 1)), [false, true, true]);
+        let columns = step(|m| m.delete_columns(0, 3, 1));
+        assert_eq!([2, 3, 9].map(|column| moved(&columns, 9, column)), [false, true, true]);
+        // Row 5 goes up to 3, and the two above it go down.
+        let up = step(|m| m.move_rows_action(0, 5, 1, -2));
+        assert_eq!([2, 3, 4].map(|row| moved(&up, row, 1)), [false, true, true]);
+        // A step without whole lines does not say from where it took a cell.
+        assert!(moved(&step(|m| m.set_user_input(0, 5, 5, "1")), 1, 1));
     }
 
     #[test]
-    fn a_step_is_played_both_ways() {
-        let changes = [
-            StepSheet::Removed { sheet: 1, name: "Report".into() },
-            StepSheet::Added { sheet: 3, name: Some("Sheet1".into()) },
-            StepSheet::Renamed { sheet: 3, from: "Sheet1".into(), to: "Report".into() },
-        ];
-        let mut names = sheets(&[(1, "Report"), (2, "Plan")]);
-        play(&mut names, &changes, false);
-        assert_eq!(names, sheets(&[(2, "Plan"), (3, "Report")]));
-        play(&mut names, &changes, true);
-        assert_eq!(names, sheets(&[(1, "Report"), (2, "Plan")]));
+    fn a_formula_says_the_names_that_its_sheets_have() {
+        let called = BTreeMap::from([("plan".to_string(), "Report".to_string()), ("report".to_string(), "Old one".to_string())]);
+        let says = |formula: &str| with_names(formula, &called);
+        assert_eq!(says("=SUM(Goods[x],Plan!$A2:A3)*Report!B$1+Calc!C1").as_deref(), Some("=SUM(Goods[x],Report!$A2:A3)*'Old one'!B$1+Calc!C1"), "all at once");
+        assert_eq!(says("=SUM(Goods[x])*PLAN!A2").as_deref(), Some("=SUM(Goods[x])*Report!A2"));
+        assert_eq!(says("=SUM(Goods[x],Plan!A:B)").as_deref(), Some("=SUM(Goods[x],Report!A:B)"));
+        assert_eq!(says("=SUM(Goods[x],Calc!A2:A3)*Calc!C1&\"Plan!A2\""), None);
+        let same = BTreeMap::from([("plan".to_string(), "Plan".to_string())]);
+        assert_eq!(with_names("=SUM(Goods[x])*plan!A2", &same), None, "it finds the sheet as it is");
     }
 }

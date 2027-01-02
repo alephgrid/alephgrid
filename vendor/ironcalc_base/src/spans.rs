@@ -19,7 +19,7 @@ use crate::model::Model;
 use crate::types::{ArrayKind, Cell};
 
 /// Worksheets the host keeps for itself start with this: no span counts them.
-const HOST_SHEETS: &str = "_rf_";
+pub(crate) const HOST_SHEETS: &str = "_rf_";
 
 /// What happens to the list of sheets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,8 +42,8 @@ pub(crate) fn span_of(node: &Node) -> Option<(&str, &str)> {
     }
 }
 
-/// The names as the sheets have them; one name when both ends are the same sheet.
-pub(crate) fn canonical(sheet_name: String, sheets: &[String]) -> String {
+/// The names as the sheets have them; one name when both ends are the same sheet, but for `both_ends`.
+pub(crate) fn canonical(sheet_name: String, sheets: &[String], both_ends: bool) -> String {
     let Some((first, last)) = ends(&sheet_name) else {
         return sheet_name;
     };
@@ -52,16 +52,21 @@ pub(crate) fn canonical(sheet_name: String, sheets: &[String]) -> String {
         sheets.iter().find(|s| s.to_uppercase() == upper).cloned().unwrap_or_else(|| name.to_string())
     };
     let (first, last) = (known(first), known(last));
-    if first == last {
+    if first == last && !both_ends {
         first
     } else {
         format!("{first}:{last}")
     }
 }
 
-/// Calls `f` with every span in a formula.
-fn visit(node: &mut Node, f: &mut impl FnMut(&mut Node)) {
-    if span_of(node).is_some() {
+/// Whether a node is a span.
+fn is_span(node: &Node) -> bool {
+    span_of(node).is_some()
+}
+
+/// Calls `f` with every node of a formula that `is` picks, from the left.
+pub(crate) fn visit(node: &mut Node, is: &impl Fn(&Node) -> bool, f: &mut impl FnMut(&mut Node)) {
+    if is(node) {
         f(node);
         return;
     }
@@ -72,19 +77,19 @@ fn visit(node: &mut Node, f: &mut impl FnMut(&mut Node)) {
         | Node::OpProductKind { left, right, .. }
         | Node::OpPowerKind { left, right }
         | Node::CompareKind { left, right, .. } => {
-            visit(left, f);
-            visit(right, f);
+            visit(left, is, f);
+            visit(right, is, f);
         }
         Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => {
-            args.iter_mut().for_each(|a| visit(a, f));
+            args.iter_mut().for_each(|a| visit(a, is, f));
         }
         Node::UnaryKind { right: child, .. }
         | Node::ImplicitIntersection { child, .. }
         | Node::SpillRangeOperator { child }
-        | Node::LambdaDefKind { body: child, .. } => visit(child, f),
+        | Node::LambdaDefKind { body: child, .. } => visit(child, is, f),
         Node::LambdaCallKind { lambda, args } => {
-            visit(lambda, f);
-            args.iter_mut().for_each(|a| visit(a, f));
+            visit(lambda, is, f);
+            args.iter_mut().for_each(|a| visit(a, is, f));
         }
         _ => {}
     }
@@ -96,17 +101,6 @@ fn name_of(node: &mut Node) -> Option<&mut String> {
         Node::WrongReferenceKind { sheet_name, .. } | Node::WrongRangeKind { sheet_name, .. } => sheet_name.as_mut(),
         _ => None,
     }
-}
-
-/// A sheet got another name: the spans that end at it follow.
-pub(crate) fn rename_ends(node: &mut Node, old_name: &str, new_name: &str) {
-    visit(node, &mut |span| {
-        let now = |end: &str| if end == old_name { new_name } else { end }.to_string();
-        let new = span_of(span).map(|(first, last)| format!("{}:{}", now(first), now(last)));
-        if let (Some(new), Some(name)) = (new, name_of(span)) {
-            *name = new;
-        }
-    });
 }
 
 /// The sheets of a span by index, in order. None when one of its ends is not there.
@@ -198,7 +192,7 @@ impl<'a> Model<'a> {
     /// The cells every span in a formula reads, as one range for each sheet.
     pub fn spans_read(&self, node: &Node) -> Vec<Node> {
         let mut out = Vec::new();
-        visit(&mut node.clone(), &mut |span| out.extend(self.ranges_of_span(span).unwrap_or_default()));
+        visit(&mut node.clone(), &is_span, &mut |span| out.extend(self.ranges_of_span(span).unwrap_or_default()));
         out
     }
 
@@ -280,7 +274,7 @@ impl<'a> Model<'a> {
                 let Some((node, _)) = self.parsed_formulas.get(sheet).and_then(|p| p.get(f)) else { continue };
                 let mut node = node.as_ref().clone();
                 let mut other = false;
-                visit(&mut node, &mut |span| {
+                visit(&mut node, &is_span, &mut |span| {
                     let new = span_of(span).and_then(|(first, last)| after(&names, first, last, change));
                     if let (Some(new), Some(name)) = (new, name_of(span)) {
                         *name = new;

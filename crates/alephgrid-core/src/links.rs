@@ -388,6 +388,8 @@ impl Workbook {
         let index: HashMap<u32, usize> = cells.iter().enumerate().map(|(i, c)| (c.slot, i)).collect();
         let in_use: BTreeSet<u32> = placed.iter().map(|p| p.slot).filter(|s| index.contains_key(s)).collect();
         let stood = self.standing.replace(in_use.clone()).unwrap_or_else(|| with_value(&cells));
+        self.step.went.extend(stood.difference(&in_use));
+        self.step.went.retain(|slot| !in_use.contains(slot));
         let delta = self.sync_anchors(&mut cells, &in_use, &stood)?;
         if cells.is_empty() {
             return self.set_waiting(Default::default());
@@ -818,7 +820,8 @@ impl Workbook {
     /// Those of them that `stood` on a sheet before, too, follow moved cells like table formulas
     /// do. One that has just come is right as it stands. So is one that is on no sheet: nothing
     /// keeps its references, so it stays as it was when it went, and when undo brings it back
-    /// after cells moved, `expect_same_cells` (`comesback.rs`) has looked at it.
+    /// after cells moved, `expect_same_cells` (`comesback.rs`) has looked at it. Earlier versions let
+    /// these follow too, as far as they could: see `Loose` there.
     pub(crate) fn sync_anchors(&mut self, cells: &mut [storage::TableCell], slots: &BTreeSet<u32>, stood: &BTreeSet<u32>) -> Result<Delta> {
         let mut delta = Delta::default();
         let old = storage::links(&self.conn)?;
@@ -1028,7 +1031,8 @@ impl Workbook {
 
     /// Follow the ranges in table cells' formulas as rows and columns moved, and see that each
     /// slot in use has a tracker. Returns whether the sheets changed. For `slots` and `stood`
-    /// see [`Self::sync_anchors`]: one that has just come gets a tracker that says what it says.
+    /// see [`Self::sync_anchors`]: one that has just come gets a tracker that says what it says, or
+    /// its ranges from the tracker that it has, as the look before undo found.
     fn follow_ranges(&mut self, cells: &mut [storage::TableCell], slots: &BTreeSet<u32>, stood: &BTreeSet<u32>, delta: &mut Delta) -> Result<bool> {
         let have = self.sheets().trackers(&cells.iter().map(|c| c.slot).filter(|slot| slots.contains(slot)).collect::<Vec<_>>());
         let mut write = Vec::new();
@@ -1037,8 +1041,11 @@ impl Workbook {
             if let Some(now) = have.get(&c.slot).and_then(|t| tracked(&c.formula, t)) {
                 let updated = crate::table_formula::rewrite_ranges(&c.formula, &now).unwrap_or(None);
                 known = updated.is_none();
-                if let Some(updated) = updated.filter(|_| stood.contains(&c.slot)) {
-                    self.step_rewrites(TextOf::Slot(c.slot), &c.formula, false);
+                let there = stood.contains(&c.slot);
+                if let Some(updated) = updated.filter(|_| there || self.step.found.follow.contains(&c.slot)) {
+                    if there {
+                        self.step_rewrites(TextOf::Slot(c.slot), &c.formula, false);
+                    }
                     storage::set_table_cell_formula(&self.conn, c.slot, &updated)?;
                     c.formula = updated;
                     delta.slots.insert(c.slot);

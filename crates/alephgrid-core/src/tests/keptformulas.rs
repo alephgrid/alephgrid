@@ -256,8 +256,8 @@ fn as_earlier(sheets: &str) -> String {
     serde_json::to_string(&serde_json::from_str::<Earlier>(sheets).unwrap()).unwrap()
 }
 
-/// The log stays readable both ways: 0.7.0 finds what it looks for in a step of now, a step of 0.7.0 is read, and one
-/// that has nothing more to keep is written as 0.7.0 wrote it.
+/// The log stays readable both ways: 0.7.0 finds what it looks for in a step of now, and a step of 0.7.0 is read. One
+/// that has nothing more to keep is written as 0.7.0 wrote it, and says at its end that this version made it.
 #[test]
 fn a_step_in_the_log_is_read_by_this_version_and_the_one_before() {
     let mut t = book();
@@ -276,8 +276,9 @@ fn a_step_in_the_log_is_read_by_this_version_and_the_one_before() {
     assert_eq!(serde_json::to_string(&read).unwrap(), old);
     // Nothing reads the rows below.
     Change("sheet_delete_rows", |wb| rows(wb, PLAN, 20, -2)).run(&mut t.wb, "ana").unwrap();
-    let plain = logged(&t.wb, latest(&t.wb, "ana"));
-    assert_eq!(plain, as_earlier(&plain));
+    let step = latest(&t.wb, "ana");
+    let plain = logged(&t.wb, step);
+    assert_eq!(plain, format!("{},\"known\":[{step},{step}]}}", as_earlier(&plain).strip_suffix('}').unwrap()));
 }
 
 /// 0.7.0 undoes a step of now as it does its own: the cells come back, and the formulas that lost them do not. It

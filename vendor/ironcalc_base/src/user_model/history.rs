@@ -7,6 +7,7 @@ use crate::{
     types::{
         Cell, Col, Color, Link, MergedCell, Row, SheetState, Style, StyleIncludes, Theme, Worksheet,
     },
+    waiting::NameGiven,
 };
 
 #[derive(Clone, Encode, Decode)]
@@ -323,6 +324,8 @@ pub(crate) type DiffList = Vec<Diff>;
 pub(crate) struct History {
     pub(crate) undo_stack: Vec<DiffList>,
     pub(crate) redo_stack: Vec<DiffList>,
+    /// One for each sheet that got another name, in order (Alephgrid patch, see `waiting.rs`).
+    pub(crate) names_given: Vec<NameGiven>,
 }
 
 impl History {
@@ -336,6 +339,7 @@ impl History {
     pub(crate) fn clear(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.names_given.clear();
     }
 
     pub fn push(&mut self, diff_list: DiffList) {

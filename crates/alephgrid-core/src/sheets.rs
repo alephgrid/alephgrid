@@ -207,6 +207,8 @@ pub struct Sheets {
 #[derive(Default)]
 pub(crate) struct SheetChange {
     pub diffs: StepDiffs,
+    /// For each name that it gave a sheet, in order: what said that name before.
+    pub given: Vec<ironcalc::base::NameGiven>,
     /// Sheets, by stable id, whose rows, columns or cells (or index) moved.
     pub moved: std::collections::BTreeSet<u32>,
     /// The model was made, adopted from a file, or dropped as a whole.
@@ -441,23 +443,24 @@ impl Sheets {
         self.undo_groups.clear();
         self.redo_groups.clear();
         let before = std::mem::take(&mut self.ids_at_begin);
-        let diffs = match self.model.as_mut() {
-            Some(m) if !self.replaced => m.take_step(before.clone()),
-            _ => StepDiffs::default(),
+        let (diffs, given) = match self.model.as_mut() {
+            Some(m) if !self.replaced => (m.take_step(before.clone()), m.take_names_given()),
+            _ => Default::default(),
         };
         let was: std::collections::HashMap<u32, u64> = before.into_iter().zip(self.layouts_at_begin.iter().copied()).collect();
         let moved = self.sheet_ids().into_iter().zip(self.layouts.iter()).filter(|(id, l)| was.get(id).is_some_and(|w| w != *l)).map(|(id, _)| id).collect();
-        SheetChange { diffs, moved, replaced: self.replaced }
+        SheetChange { diffs, given, moved, replaced: self.replaced }
     }
 
     /// Undo or redo a step of the log. `moves`: it moves rows, columns, cells or sheets, so
-    /// addresses read before now name other content.
-    pub(crate) fn replay(&mut self, diffs: &StepDiffs, undo: bool, moves: bool) -> Result<()> {
-        self.model_mut()?.replay_step(diffs, undo).map_err(|e| anyhow!(crate::Conflict::moved(e)))?;
+    /// addresses read before now name other content. `along` says for each name that it gives a sheet what
+    /// goes along, and the result what said that name before (see [`UserModel::replay_step`]).
+    pub(crate) fn replay(&mut self, diffs: &StepDiffs, undo: bool, moves: bool, along: &[ironcalc::base::Along]) -> Result<Vec<ironcalc::base::NameGiven>> {
+        let given = self.model_mut()?.replay_step(diffs, undo, along).map_err(|e| anyhow!(crate::Conflict::moved(e)))?;
         if moves {
             self.moved_all();
         }
-        Ok(())
+        Ok(given)
     }
 
     /// Marks of what cells hold now (see `UserModel::cell_marks`). A table cell has two forms
@@ -683,6 +686,25 @@ impl Sheets {
         let Some(m) = &self.model else { return Vec::new() };
         let names = m.get_model().workbook.defined_names.iter();
         names.filter(|n| n.sheet_id.is_some_and(|id| ids.contains(&id))).map(|n| (n.name.clone(), n.formula.clone())).collect()
+    }
+
+    /// Give sheets other names in what the defined names of a sheet say (see [`UserModel::names_say`]).
+    pub(crate) fn names_say(&mut self, of: u32, called: &[(String, String)]) -> Result<()> {
+        self.model_mut()?.names_say(of, called);
+        Ok(())
+    }
+
+    /// Whether a cell or a defined name `says` something: each formula that a cell holds is asked as the sheet
+    /// engine keeps it. Not those on the engine's own sheets, and not the names that wait with a deleted sheet.
+    pub(crate) fn any_formula(&self, says: impl Fn(&str) -> bool) -> bool {
+        let Some(m) = &self.model else { return false };
+        let book = &m.get_model().workbook;
+        let waits = |sheet: u32| !book.worksheets.iter().any(|w| w.sheet_id == sheet);
+        book.defined_names.iter().any(|name| !name.sheet_id.is_some_and(waits) && says(&name.formula))
+            || book.worksheets.iter().filter(|w| !w.name.starts_with("_rf_")).any(|w| {
+                let used: std::collections::BTreeSet<i32> = w.sheet_data.cells().filter_map(|(_, _, cell)| cell.get_formula()).collect();
+                used.into_iter().filter_map(|f| w.shared_formulas.get(usize::try_from(f).ok()?)).any(|text| says(text))
+            })
     }
 
     /// The result of calling `d` with `args` as cell inputs, as displayed, and its kind.

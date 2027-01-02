@@ -346,17 +346,9 @@ impl Workbook {
         self.thing(sheet)
     }
 
-    /// Whether a locked sheet hides formulas from those who only read.
+    /// Whether a locked sheet, shown or hidden, hides formulas from those who only read.
     pub fn has_hidden_formulas(&self) -> Result<bool> {
-        // The sheets are let go before the loop, which asks for them again.
-        let sheets = self.sheets().list();
-        for s in sheets {
-            let l = self.sheet_locks(s.index)?;
-            if l.sheet && !l.hidden.is_empty() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(!hidden_areas(&self.conn)?.is_empty())
     }
 
     /// Replace the locks of a sheet.
