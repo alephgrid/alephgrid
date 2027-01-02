@@ -158,6 +158,8 @@ fn places_in_an_untouched_table_are_arithmetic() {
         let records: Vec<i64> = (0..n).map(|i| ids[i * 997]).collect();
         ran(&t.wb, || assert_eq!(reader.record_places("t", &records).unwrap(), wanted(&ids, &records))).len()
     };
+    // The first question also counts the rows of the Table, for the index.
+    count(1);
     assert_eq!(count(1), count(MOST));
     places_are_right(&t.wb, "as imported");
 }
