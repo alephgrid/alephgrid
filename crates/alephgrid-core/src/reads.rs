@@ -1769,8 +1769,10 @@ impl Db<'_> {
 }
 
 /// A text column as written to a CSV for spreadsheets (see [`ExportFormat::CsvExcel`]).
+/// Not with `IN (…)`: the engine answers a list this long with a join, and a join does not keep
+/// the order of the rows.
 fn neutralized(column: &str) -> String {
-    format!("CASE WHEN left({column}, 1) IN ('=', '+', '-', '@', chr(9), chr(13)) THEN '''' || {column} ELSE {column} END")
+    format!("CASE WHEN regexp_matches({column}, '^[=+@\\t\\r-]') THEN '''' || {column} ELSE {column} END")
 }
 
 /// A column name as written in the header of a CSV for spreadsheets.

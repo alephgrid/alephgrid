@@ -12,7 +12,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   temporary disk space for a sort, so a very big one can finish where it ran out of room. The file holds the same
   rows in the same order as before. This is for downloads of a Table without a sort or filter, and for publishing a
   Table to a lake. Each export checks the order first. It still sorts if rows were inserted between others, if a
-  delete between others was undone, or if the Table has a lookup, a formula that reads other rows, or dozens of formula columns.
+  delete between others was undone, or if the Table has a lookup, a formula that reads other rows, or more than about 15
+  formula columns.
   What is measured so far is the database alone, from its own command line, on a large machine (16 processors,
   100 GB of memory for the database), and not Alephgrid. That was a slightly newer version of the database than the
   one in Alephgrid, with its own default settings. There, with 1 billion rows, Parquet took 100 s in place of 342 s.
@@ -21,6 +22,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Fixed
 
+- **A CSV file for spreadsheet applications holds the rows in the right order.** In a large export with a text
+  column (`csv_excel`), blocks of rows could change places, with or without a sort. The rows themselves were
+  right. Other formats were not affected.
 - **Stopping one read could stop another person's read.** When somebody cancelled a query, closed the page or
   ran out of time, another read of the same workbook could stop with it. Key figures then came back without a
   value, evidence for a change was shown as not checked, or an agent's tool call failed for no reason. Now
