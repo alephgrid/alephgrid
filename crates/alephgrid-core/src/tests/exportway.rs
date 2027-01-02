@@ -195,6 +195,24 @@ fn only_formulas_over_the_same_row_go_without_a_sort() {
     assert!(ran.contains("LEFT JOIN") && sorts(&ran), "{ran}");
 }
 
+/// Each formula column adds steps to the plan, and a plan with too many is not read: the export
+/// sorts then. The rows are right either way. Where that begins depends on how the engine plans, so
+/// it is printed and not checked (`--nocapture`).
+#[test]
+fn many_formula_columns_give_the_right_rows() {
+    for columns in [20, 40, 70] {
+        let mut t = small(1_000);
+        // Written at once: added one by one, each is checked against all the ones before it.
+        t.wb.conn
+            .execute_batch(&format!("INSERT INTO _rf_columns (table_name, name, formula, position, language) SELECT 't', 'f' || i, '=[@n]*2', i, 'sheet' FROM range({columns}) r(i);"))
+            .unwrap();
+        let view = t.wb.open_view(spec("t")).unwrap();
+        assert_eq!(view.columns.len(), 5 + columns);
+        let ran = view_statement(&t, view.view_id, &format!("{columns} formula columns"));
+        println!("{columns} formula columns over the same row: {}", if sorts(&ran) { "sorted" } else { "no sort" });
+    }
+}
+
 /// With this setting off the engine may write rows in any order, whatever the scan gives.
 #[test]
 fn an_export_sorts_when_the_engine_may_change_the_order() {
