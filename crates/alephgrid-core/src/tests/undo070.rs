@@ -414,10 +414,10 @@ fn a_range_that_lost_its_edge_in_an_earlier_version() {
             assert!(why.contains(" cannot be undone: the formula in Front!A1 may have read cells that it took away") && why.contains("Clear that cell"), "{why}");
             assert!(fingerprint(&t.wb) == was, "something changed: {why}");
             // A change beside it does not hide that.
-            put(&mut t.wb, index_of(&t.wb, "Front"), &[("F9", "1")]).unwrap();
+            let front = index_of(&t.wb, "Front");
+            put(&mut t.wb, front, &[("F9", "1")]).unwrap();
             assert!(flip(&mut t.wb, "local", Some(deletion), false).is_err(), "typed beside it: {:?}", closed.get("Front!A1"));
             // As the words say.
-            let front = index_of(&t.wb, "Front");
             put(&mut t.wb, front, &[("A1", ""), ("F9", "")]).unwrap();
             if opens {
                 t.reopen();
