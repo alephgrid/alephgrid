@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub(crate) mod audit;
+pub(crate) mod blind;
 mod calculate;
 mod editing;
 mod find;
@@ -33,6 +34,7 @@ mod linebreaks;
 mod shift;
 pub(crate) mod times;
 pub(crate) mod trace;
+mod walk;
 pub(crate) mod whatif;
 pub(crate) mod weblinks;
 pub(crate) use format::is_font_name;
@@ -170,6 +172,9 @@ pub struct Sheets {
     waiting: std::collections::HashSet<u32>,
     /// The data tables: their results count as waiting too when they may be from an earlier state.
     data_tables: Vec<trace::DataTableCells>,
+    /// What table cells and pivots go by. Known only while the results of a data table may be from an earlier
+    /// state.
+    read_through: blind::Through,
     /// Them and every cell that reads one, worked out when asked (see `trace.rs`).
     waiting_cells: std::sync::OnceLock<std::collections::HashSet<(u32, i32, i32)>>,
     /// Where the Tables are and the names pointing into them (see `reads_table_area`).
@@ -209,6 +214,8 @@ pub struct Sheets {
 #[derive(Default)]
 pub(crate) struct SheetChange {
     pub diffs: StepDiffs,
+    /// For each name that it gave a sheet, in order: what said that name before.
+    pub given: Vec<ironcalc::base::NameGiven>,
     /// Sheets, by stable id, whose rows, columns or cells (or index) moved.
     pub moved: std::collections::BTreeSet<u32>,
     /// The model was made, adopted from a file, or dropped as a whole.
@@ -289,6 +296,7 @@ impl Sheets {
             refusals: Default::default(),
             waiting: Default::default(),
             data_tables: Default::default(),
+            read_through: Default::default(),
             waiting_cells: Default::default(),
             table_areas: Vec::new(),
             areas_known: false,
@@ -444,23 +452,24 @@ impl Sheets {
         self.undo_groups.clear();
         self.redo_groups.clear();
         let before = std::mem::take(&mut self.ids_at_begin);
-        let diffs = match self.model.as_mut() {
-            Some(m) if !self.replaced => m.take_step(before.clone()),
-            _ => StepDiffs::default(),
+        let (diffs, given) = match self.model.as_mut() {
+            Some(m) if !self.replaced => (m.take_step(before.clone()), m.take_names_given()),
+            _ => Default::default(),
         };
         let was: std::collections::HashMap<u32, u64> = before.into_iter().zip(self.layouts_at_begin.iter().copied()).collect();
         let moved = self.sheet_ids().into_iter().zip(self.layouts.iter()).filter(|(id, l)| was.get(id).is_some_and(|w| w != *l)).map(|(id, _)| id).collect();
-        SheetChange { diffs, moved, replaced: self.replaced }
+        SheetChange { diffs, given, moved, replaced: self.replaced }
     }
 
     /// Undo or redo a step of the log. `moves`: it moves rows, columns, cells or sheets, so
-    /// addresses read before now name other content.
-    pub(crate) fn replay(&mut self, diffs: &StepDiffs, undo: bool, moves: bool) -> Result<()> {
-        self.model_mut()?.replay_step(diffs, undo).map_err(|e| anyhow!(crate::Conflict::moved(e)))?;
+    /// addresses read before now name other content. `along` says for each name that it gives a sheet what
+    /// goes along, and the result what said that name before (see [`UserModel::replay_step`]).
+    pub(crate) fn replay(&mut self, diffs: &StepDiffs, undo: bool, moves: bool, along: &[ironcalc::base::Along]) -> Result<Vec<ironcalc::base::NameGiven>> {
+        let given = self.model_mut()?.replay_step(diffs, undo, along).map_err(|e| anyhow!(crate::Conflict::moved(e)))?;
         if moves {
             self.moved_all();
         }
-        Ok(())
+        Ok(given)
     }
 
     /// Marks of what cells hold now (see `UserModel::cell_marks`). A table cell has two forms
@@ -667,6 +676,54 @@ impl Sheets {
         self.model.as_ref().map(|m| m.get_model().workbook.worksheets.iter().map(|w| (w.sheet_id, w.name.clone())).collect()).unwrap_or_default()
     }
 
+    /// Hide or show a sheet by its id, whether it is hidden or not.
+    pub(crate) fn set_hidden_by_id(&mut self, id: u32, hidden: bool) {
+        if let Some(m) = self.model.as_mut() {
+            m.set_hidden_by_id(id, hidden);
+            self.changes += 1;
+        }
+    }
+
+    /// The formulas that undoing or redoing a step writes ([`UserModel::step_formulas`]).
+    pub(crate) fn step_formulas(&self, diffs: &StepDiffs, undo: bool) -> Vec<ironcalc::base::StepFormula> {
+        self.model.as_ref().map(|m| m.step_formulas(diffs, undo)).unwrap_or_default()
+    }
+
+    /// The defined names that belong to these sheets, with what they say. Those of a deleted sheet are
+    /// kept, for undo.
+    pub(crate) fn names_of_sheets(&self, ids: &std::collections::BTreeSet<u32>) -> Vec<(String, String)> {
+        let Some(m) = &self.model else { return Vec::new() };
+        let names = m.get_model().workbook.defined_names.iter();
+        names.filter(|n| n.sheet_id.is_some_and(|id| ids.contains(&id))).map(|n| (n.name.clone(), n.formula.clone())).collect()
+    }
+
+    /// Give sheets other names in what the defined names of a sheet say (see [`UserModel::names_say`]).
+    pub(crate) fn names_say(&mut self, of: u32, called: &[(String, String)]) -> Result<()> {
+        self.model_mut()?.names_say(of, called);
+        Ok(())
+    }
+
+    /// Whether a cell or a defined name `says` something: each formula that a cell holds is asked as the sheet
+    /// engine keeps it. Not those on the engine's own sheets, and not the names that wait with a deleted sheet.
+    pub(crate) fn any_formula(&self, says: impl Fn(&str) -> bool) -> bool {
+        let Some(m) = &self.model else { return false };
+        let book = &m.get_model().workbook;
+        let waits = |sheet: u32| !book.worksheets.iter().any(|w| w.sheet_id == sheet);
+        book.defined_names.iter().any(|name| !name.sheet_id.is_some_and(waits) && says(&name.formula))
+            || book.worksheets.iter().filter(|w| !w.name.starts_with("_rf_")).any(|w| {
+                let used: std::collections::BTreeSet<i32> = w.sheet_data.cells().filter_map(|(_, _, cell)| cell.get_formula()).collect();
+                used.into_iter().filter_map(|f| w.shared_formulas.get(usize::try_from(f).ok()?)).any(|text| says(text))
+            })
+    }
+
+    /// Every tracker that the ranges of formulas over Tables ever had, as `ROWS(Plan!R2C2:R3C2)`: a formula stays
+    /// in the list of its sheet when no cell holds it any more. One that lost an edge says `ROWS(#REF!:R2C2)`.
+    pub(crate) fn past_trackers(&self) -> Vec<String> {
+        let Some(m) = &self.model else { return Vec::new() };
+        let links = m.get_model().workbook.worksheets.iter().find(|w| w.name == LINK_SHEET);
+        links.into_iter().flat_map(|w| &w.shared_formulas).filter(|f| f.starts_with("ROWS(")).cloned().collect()
+    }
+
     /// The result of calling `d` with `args` as cell inputs, as displayed, and its kind.
     pub fn test_function_call(&mut self, d: &crate::functions::FunctionDefinition, args: &[crate::functions::TestValue]) -> Result<(String, crate::functions::TestValueKind)> {
         use crate::functions::{TestValue, TestValueKind, TypedTestValue, TEST_ERRORS};
@@ -797,9 +854,12 @@ impl Sheets {
                 0
             }
             Some(m) => {
-                m.new_sheet().map_err(|e| anyhow!(e))?;
+                let index = m.get_worksheets_properties().len() as u32;
+                let unique = self.unique_name(name, index);
+                let m = self.model_mut()?;
+                if name.is_empty() { m.new_sheet() } else { m.new_sheet_called(&unique) }.map_err(|e| anyhow!(e))?;
                 entries += 1;
-                m.get_worksheets_properties().len() as u32 - 1
+                index
             }
         };
         if !name.is_empty() {

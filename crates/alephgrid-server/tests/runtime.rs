@@ -574,7 +574,7 @@ async fn draining_repeats_the_interrupt_until_every_job_ends() {
     let job = {
         let (h, in_gap) = (h.clone(), in_gap.clone());
         std::thread::spawn(move || {
-            h.with_reader(|r| {
+            h.read_blocking(alephgrid_server::state::ReadFor::server(), |r| {
                 let started = std::time::Instant::now();
                 loop {
                     // Between statements: an interrupt that arrives now is lost.

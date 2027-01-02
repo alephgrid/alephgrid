@@ -2243,7 +2243,7 @@ impl<'a> Model<'a> {
                 row: source.row,
                 column: source.column,
             };
-            let formula_str = move_formula(
+            let moved = move_formula(
                 &self.parser.parse(formula, &cell_reference),
                 &MoveContext {
                     source_sheet_name: &source_sheet_name,
@@ -2258,7 +2258,12 @@ impl<'a> Model<'a> {
                 self.locale,
                 self.language,
             );
-            Ok(format!("={formula_str}"))
+            Ok(match moved {
+                Some(formula) => format!("={formula}"),
+                // Alephgrid patch: no reference changes, so the text stays as it is
+                None if value.starts_with('=') => value.to_string(),
+                None => format!("={value}"),
+            })
         } else {
             Ok(value.to_string())
         }
@@ -3098,6 +3103,29 @@ impl<'a> Model<'a> {
             worksheet.set_cell_with_formula(row, column, formula_index, style)?;
         }
         Ok(formula_index)
+    }
+
+    /// Alephgrid patch: a cell gets one of the formulas of its sheet, by its number. See `waiting`.
+    pub(crate) fn set_cell_with_shared_formula(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        formula_index: i32,
+    ) -> Result<(), String> {
+        self.prepare_cell_for_user_input(sheet, row, column)?;
+        let style = self.get_cell_style_index(sheet, row, column)?;
+        let formulas = self.parsed_formulas.get(sheet as usize);
+        let Some((_, result)) = formulas.and_then(|f| f.get(formula_index as usize)) else {
+            return Err(format!("There is no formula {formula_index} on this sheet"));
+        };
+        let is_dynamic = !matches!(result, StaticResult::Scalar);
+        let worksheet = self.workbook.worksheet_mut(sheet)?;
+        if is_dynamic {
+            worksheet.set_cell_with_dynamic_formula(row, column, formula_index, style, 1, 1)
+        } else {
+            worksheet.set_cell_with_formula(row, column, formula_index, style)
+        }
     }
 
     // FIXME

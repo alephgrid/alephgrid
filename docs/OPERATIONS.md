@@ -1,9 +1,31 @@
 # Operating Alephgrid
 
 A single `alephgrid` process serves the UI and the API. All state lives in one data directory
-(`--data-dir`, default `./alephgrid-data`). No other service is required. The guarantees behind
+(`--data-dir`, usually `./alephgrid-data`). No other service is required. The guarantees behind
 these steps are in [DURABILITY.md](DURABILITY.md), the security model in [SECURITY.md](SECURITY.md)
 and roles in [TEAMS.md](TEAMS.md).
+
+## Where workbooks are kept
+
+Alephgrid prints the folder in use after "Data:" when it starts. You can name one with `--data-dir` or
+`ALEPHGRID_DATA_DIR`. If you name none, it is `alephgrid-data` in the folder where you start Alephgrid.
+
+There is one exception. Scoop, winget, Homebrew, npm and the Python package managers keep each program
+in a folder of their own. They can delete that folder, and everything in it, when they update or remove
+the program. On Windows, a double-click on the program starts Alephgrid in that folder. When it is started
+there:
+
+- **New workbooks** go to `alephgrid-data` in your home folder, and Alephgrid says so.
+- **An `alephgrid-data` in the package manager's folder** stays in use, and Alephgrid prints a warning. Do
+  what the warning says before you update or remove Alephgrid.
+- **If that `alephgrid-data` is a link to another place**, Alephgrid uses it as it is.
+
+Alephgrid never moves workbooks itself. To move them, stop Alephgrid and move the whole folder. If there is
+an `alephgrid-data` in the new place, do not replace it, and do not mix the two: choose another place, and
+start Alephgrid with `--data-dir`.
+
+Alephgrid knows the folders of package managers by their names and by what is beside them. If you told one to
+put the program into a folder with a name of your own, name a data folder too.
 
 ## What is in the data directory
 
@@ -53,6 +75,10 @@ JSON object per line for a log collector; the default `text` is for people. Leve
 `RUST_LOG` (default `alephgrid=info,tower_http=warn`; `tower_http=debug` adds one line per
 request with its status and latency).
 
+- On a person's own computer (`--auth local`, reached from that computer only and without a public URL)
+  the text log leaves out most information lines, such as `allocation ready`. Warnings stay, and so do
+  files opened at the start, backups and updates of stored files. The diagnostics bundle keeps every
+  line. To see them in the terminal, set `RUST_LOG=alephgrid=info`.
 - Every response carries an `x-request-id` header. A proxy's own id is kept when it is short
   and plain (letters, digits, `-`, `_`, `.`, at most 64); otherwise the server makes one.
 - Lines written while handling a request carry a `request` span with `request_id`, `method`
@@ -103,11 +129,11 @@ and the number of series is fixed. Every counter is present from the first scrap
 | `alephgrid_allocation_start_seconds` | histogram | | request to ready |
 | `alephgrid_allocation_stops_total` | counter | `reason`: deleted, evicted, requested, shutdown, restarting | evicted = idle, or closed to make room |
 | `alephgrid_allocations_lost_total` | counter | | allocations of a previous process marked lost at start |
-| `alephgrid_jobs_waiting` | gauge | `lane`: read, write | jobs queued in open workbooks |
+| `alephgrid_jobs_waiting` | gauge | `lane`: read, write | jobs queued in open workbooks, with the server's own reads |
 | `alephgrid_jobs_running` | gauge | | jobs running |
-| `alephgrid_job_wait_seconds` | histogram | `class`: interactive, bulk; `lane` | time in the workbook's queue |
+| `alephgrid_job_wait_seconds` | histogram | `class`: interactive, bulk, long; `lane` | time in the workbook's queue; long = reads that take seconds or minutes: key figures, evidence of a change, copies, the search for missing function results |
 | `alephgrid_job_duration_seconds` | histogram | `class`, `lane` | run time (queries, imports, exports, edits, fetches) |
-| `alephgrid_jobs_total` | counter | `class`; `outcome`: ok, failed, cancelled, deadline_exceeded, rejected | rejected = the queue was full |
+| `alephgrid_jobs_total` | counter | `class`; `outcome`: ok, failed, cancelled, deadline_exceeded, rejected | rejected = the queue was full, or too many reads waited in the whole server |
 | `alephgrid_websocket_connections` | gauge | | open sessions |
 | `alephgrid_websocket_connections_total` | counter | | sessions opened |
 | `alephgrid_imports_total` | counter | `result`: ok, failed | file imports |
@@ -387,7 +413,7 @@ Ready-made Compose files:
 | --- | --- |
 | [deploy/localhost/compose.yaml](../deploy/localhost/compose.yaml) | one person: no sign-in, published on `127.0.0.1:7878` only, other host names refused, a daily backup into a volume |
 | [deploy/team/compose.yaml](../deploy/team/compose.yaml) | a team: accounts, HTTPS through Caddy with `ALEPHGRID_PUBLIC_URL`, health checks on `/readyz`, memory and CPU limits, settings from `.env` ([.env.example](../deploy/team/.env.example)), backups every 6 hours into a backups volume |
-| [docker-compose.yml](../docker-compose.yml) | building the image from a checkout, with backups every 6 hours |
+| [docker-compose.yml](../docker-compose.yml) | building the image from a checkout: accounts, published on `127.0.0.1:7878` only, backups every 6 hours |
 
 Both images set `HEALTHCHECK` to `alephgrid health`. In the team setup Caddy starts once
 Alephgrid is healthy; JSON logs go to `docker compose logs alephgrid`. The server's DuckDB
@@ -556,7 +582,9 @@ upgrading. Before 1.0, a minor version may migrate the storage format (see CHANG
 ### A job is stuck
 
 Bulk jobs (imports, queries, sorts, copies, exports) stop by themselves at `--job-timeout`
-(1 hour by default), interactive requests at `--request-timeout` (30 s).
+(1 hour by default), interactive requests at `--request-timeout` (30 s). Copying a whole workbook
+(a duplicate, a version, a backup) has no such limit, because it takes as long as the disk needs. It
+is only given up after a day and `--job-timeout`.
 
 1. The person who started it cancels it in the UI, or anyone who can edit the workbook calls
    `DELETE /api/workbooks/{id}/jobs/{job}`. Only that job is interrupted. A job stopped by a
@@ -968,9 +996,18 @@ and BigQuery) needs it too: it is the issuer the source trusts.
 - Memory and threads follow `--memory-limit` and `--threads`. Beyond memory, DuckDB spills to
   temporary files on disk.
 - `--temp-budget` (64 GiB by default) bounds those files. Half of it is for uploads; the open
-  workbooks share the other half. Exporting or sorting a very large table can need more: an export of
-  1 billion rows ran out of the default 32 GiB. The message then says so. Start the server with a
-  larger `--temp-budget`, if the disk has the room, or export fewer rows.
+  workbooks share the other half. Sorting a very large Table can need more, and so can an export that
+  has to sort: one of 1 billion rows ran out of the default 32 GiB. The message then says so. Start
+  the server with a larger `--temp-budget`, if the disk has the room, or export fewer rows.
+- An export without a sort or filter of its own does not sort a Table that lies in its order in the
+  file. Then it needs no temporary room for a sort. It can still use some when memory is short. Each
+  export checks this by itself. These still sort:
+  - a Table with rows inserted between others, with a delete between others that was undone, or with
+    a changed list in a row: the database stores such rows at the end;
+  - a Table with a lookup, or with a formula that reads other rows. Formulas that read only their own
+    row do not cause a sort;
+  - a Table with a column named `rowid`;
+  - a Table of fewer than 122,880 rows, where the sort costs next to nothing.
 - Memory limits how many workbooks are open at once, not threads. See
   [How many workbooks can be open](#how-many-workbooks-can-be-open).
 - Sheet grids hold up to Excel's size (1,048,576 × 16,384). Tables are bounded by disk.
@@ -989,7 +1026,11 @@ When the server is full and somebody opens another workbook:
 3. If all were used in that time, the new one waits in line for up to `--start-queue-timeout`.
    Then it is refused.
 
-Closing loses nothing: every change is saved first. Dedicated profiles are never closed this way.
+Closing loses nothing: every change that has arrived is saved first. For one that comes too late, its
+page opens the workbook again by itself. On a team server it tries for 90 seconds: the 30 seconds of
+rest and the 60 seconds in line together. If there is no room in that time, the page says "Not saved" and
+names what was lost.
+Think of this before you raise one of the two settings. Dedicated profiles are never closed this way.
 
 For small workbooks, `--min-workbook-memory 128MiB` lets twice as many be open. Each then has less
 memory for large sorts and queries, which use the disk instead and take longer.

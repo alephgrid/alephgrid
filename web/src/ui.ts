@@ -223,9 +223,13 @@ export function toastRoom(): HTMLElement {
   return toastHost;
 }
 
+/** The message that shows, and what is done when it goes without an answer. */
+let showing: { t: HTMLElement; left?: () => void } | undefined;
 
+/** Show a message. What is returned tells by `isConnected` whether it is still there. `left` is called when it goes
+ *  without an answer: another message takes its place, or its time is over. */
 export function toast(message: string, kind: "info" | "error" | "success" = "info", ms = 4000,
-  action?: ToastAction | ToastAction[]): void {
+  action?: ToastAction | ToastAction[], left?: () => void): HTMLElement {
   const host = toastRoom();
   host.classList.remove("toasts-behind");
   const actions = action ? [action].flat() : [];
@@ -236,11 +240,15 @@ export function toast(message: string, kind: "info" | "error" | "success" = "inf
       el("button", { class: "icon-btn toast-close", type: "button", "aria-label": "Close", title: "Close", onclick: () => t.remove() }, icon("x"))));
   placeToast();
   // One message at a time: the newest replaces what is showing.
+  const before = showing?.t.isConnected ? showing.left : undefined;
+  showing = { t, left };
   host.replaceChildren(t);
+  before?.();
   // A toast with an action stays long enough to use it.
   const stays = (kind === "error" ? ms * 2 : ms) * (actions.length ? 2 : 1);
   // One without an end stays until it is closed, or another one comes.
-  if (Number.isFinite(stays)) setTimeout(() => t.remove(), stays);
+  if (Number.isFinite(stays)) setTimeout(() => { if (t.isConnected) { t.remove(); left?.(); } }, stays);
+  return t;
 }
 
 /**
@@ -350,6 +358,12 @@ export function closeMenu(): void {
 export function carriedOut(opener: HTMLElement | null): void {
   if (opener && document.activeElement === opener && !openMenu) opener.dispatchEvent(new CustomEvent("carriedout", { bubbles: true }));
 }
+
+/** A menu opens (`menuopens`), or what was chosen in it is about to be done (`menuruns`): an event at what opened it
+ *  says so. What is chosen is for what the page showed when the menu opened: false when a listener says that this is
+ *  not there any more. */
+const tellMenu = (type: "menuopens" | "menuruns", opener: HTMLElement | null): boolean =>
+  (opener?.isConnected ? opener : document.body).dispatchEvent(new CustomEvent(type, { bubbles: true, cancelable: true }));
 
 interface MenuOptions {
   /** ArrowLeft / ArrowRight in the menu: move to the neighbouring menu of a menu bar. */
@@ -505,9 +519,12 @@ const SIDE_MIN = 228;
 export function showMenu(items: MenuItem[], x: number, y: number, opts: MenuOptions = {}): void {
   closeMenu();
   menuOpener = currentOpener();
+  tellMenu("menuopens", menuOpener);
   const act = (item: Exclude<MenuItem, "sep">) => {
     const opener = menuOpener;
     closeMenu();
+    // The options of a form control are for nothing on the page.
+    if (!opts.listbox && !tellMenu("menuruns", opener)) return;
     intoPanel(item.action);
     // "…" says that a question comes first.
     if (!item.label.endsWith("…")) carriedOut(opener);

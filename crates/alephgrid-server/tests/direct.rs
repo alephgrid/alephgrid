@@ -539,6 +539,24 @@ async fn a_changeset_does_not_show_cells_of_a_masked_sheet_range() {
     }
 }
 
+/// A locked sheet keeps its formulas from agents, also in a change that waits, and also while the sheet is hidden.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changeset_shows_no_formula_while_a_locked_sheet_hides_some() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _wb, mut ws, mut a) = local(dir.path()).await;
+    let cs = a.ok("write_cells", json!({ "sheet": "Notes", "start": "A1", "values": vec![vec!["=L1*4242"; 10]; 150] })).await;
+    assert_eq!(cs["status"], "waiting", "{cs}");
+    let ask = json!({ "changeset": cs["changeset"] });
+    let v = a.ok("changeset_status", ask.clone()).await;
+    assert!(tells(&v, "4242"), "nothing is hidden yet: {v}");
+    let locks = json!({ "sheet": true, "hidden": [{ "row": 0, "column": 0, "rows": 10, "columns": 10 }] });
+    for (op, args) in [("set_sheet_locks", json!({ "sheet": 1, "locks": locks })), ("sheet_hide", json!({ "sheet": 1 })), ("sheet_unhide", json!({ "name": "Notes" }))] {
+        ws.ok(op, args).await;
+        let v = a.ok("changeset_status", ask.clone()).await;
+        assert!(!tells(&v, "4242"), "after {op}: {v}");
+    }
+}
+
 /// Names of workbooks are written by people. A list of resources that shows one that reads like a
 /// sentence counts as text read, as `list_workbooks` does; an ordinary name does not.
 #[tokio::test(flavor = "multi_thread")]
@@ -629,7 +647,7 @@ async fn a_pivot_does_not_show_masked_values() {
     let id = {
         let lease = server.state.get(&wb).unwrap();
         let name = "Cells".to_string();
-        lease.with_reader(move |r| {
+        lease.read_blocking(alephgrid_server::state::ReadFor::server(), move |r| {
             let sheets = r.sheets();
             let index = sheets.list().iter().find(|s| s.name == name).unwrap().index;
             sheets.sheet_id(index)

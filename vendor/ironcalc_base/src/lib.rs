@@ -72,6 +72,7 @@ mod tz;
 mod units;
 mod user_model;
 mod utils;
+mod waiting;
 mod workbook;
 
 #[cfg(test)]
@@ -90,5 +91,6 @@ pub use model::Model;
 pub use user_model::{AreaLines, BorderArea, FontMore, Script, STACKED};
 pub use user_model::ClipboardData;
 pub use user_model::UserModel;
-pub use user_model::{LineChange, StepCell, StepDiffs, StepFootprint, StepLines};
+pub use user_model::{LineChange, StepCell, StepDiffs, StepFootprint, StepFormula, StepLines, StepSheet};
 pub use utils::get_all_timezones;
+pub use waiting::{Along, NameGiven, WaitingFormula, WaitingName};

@@ -35,9 +35,11 @@ end, under [Planned](#planned-connected-data-clusters-and-extensions).
   rows 20,000,000–20,000,100 is a range predicate on `_rf_ord` that DuckDB answers from zone maps.
   After inserts or deletes in the middle, a per-table position index (chunks of ~65,536 rows, each
   identified by its lowest `_rf_ord`, with row counts) maps a position to its key with a binary
-  search and one `LIMIT 1 OFFSET k` inside a chunk. Inserting takes keys between the neighbours;
-  when a gap runs out, only a window around the insert point is re-spread. Nothing renumbers the
-  table, so edits addressed by record id stay correct while rows move.
+  search and one `LIMIT 1 OFFSET k` inside a chunk. The index is counted, not sorted: one statement
+  counts the rows in each range of keys, and only a place where very many rows were put between two
+  neighbours is read in order (`roworder/`). Cell edits by record id and rows added at the end need no index.
+  Inserting takes keys between the neighbours; when a gap runs out, only a window around the insert
+  point is re-spread. Nothing renumbers the table, so edits addressed by record id stay correct while rows move.
 * Storage format 9 (`storage.rs` lists every version): `_rf_meta` (format, revision, bound workbook id), `_rf_tables`
   (next id, density, structure generation, `data_rev`: the revision that last changed the table's
   rows, columns or formulas), `_rf_history` (one entry per committed change), `_rf_queries` and
@@ -174,6 +176,20 @@ suggested type), so the UI can offer the fix and retry the same upload. `.xlsx` 
 preview the sheets they would add and what will not come across (charts, pivots, macros,
 links, comments, unsupported functions).
 
+Rows get the ids 0, 1, 2 and so on in the order of the file, and order keys from them. For
+Parquet and Arrow files the reader gives the number of each row, so every thread can read and
+write. A window numbers the rows of CSV and JSON files, and puts the import on one thread. A
+Parquet or Arrow file takes the window too in four cases: it has a column named
+`file_row_number`, its path stands for several files, a column says it has fewer values than
+there are rows, or its largest row groups, one for each thread, could take more than a quarter
+of the memory limit. After the import the engine checks that the numbers run from 0 without
+holes. If they do not, it makes the table again with the window.
+
+The file does not tell how much memory the threads need to write the table: text that repeats
+is in it once. So an import that runs out of memory while every thread works is taken back and
+tried once more with the window. An import inside a larger change is refused instead: the first
+read of a linked Table, and an agent's proposal from a read of a data lake.
+
 ## Views
 
 A view is `(table, sort keys, filters)`.
@@ -186,8 +202,11 @@ A view is `(table, sort keys, filters)`.
   positions → ids, then `WHERE _rf_id IN (…)` on the base table. Ties sort by display order.
 * Materializations and position indexes are caches stamped with the table's structure
   generation, read in the same snapshot as the data; a stale one is rebuilt on next use, so a read
-  never mixes an old order with new rows. Unused materializations expire (`--view-ttl`) and are
-  rebuilt transparently; scratch tables are dropped when nothing references them.
+  never mixes an old order with new rows. Readers that need the same position index at once share one
+  build. The writer's own connection never waits for it: a change builds its own if it needs one, and
+  shares it after the commit. Reads that a write job makes through a reader connection can wait for the
+  build of another reader. Unused materializations expire (`--view-ttl`) and are rebuilt transparently;
+  scratch tables are dropped when nothing references them.
 * Row inserts or deletes and schema changes make views on that table stale (rebuilt on next use).
   The server broadcasts `table_changed` so other clients refresh. A rename rewrites open
   views' column references; references to dropped columns are removed.
@@ -197,6 +216,9 @@ A view is `(table, sort keys, filters)`.
   A snapshot is a separate, explicit action that copies the view's rows into a new table.
 * Copies into sheets are bounded (`--sheet-copy-rows`, and one edit's cell budget) and
   report what was left out.
+* An export of an identity view or of a whole Table sorts by `_rf_ord` only when it has to
+  (`exportorder.rs`). In the snapshot it writes, it looks at the engine's plan (one scan and
+  projections, no join) and checks that `_rf_ord` rises with the stored rows. Any doubt means a sort.
 
 ## Wire protocol
 
@@ -230,9 +252,10 @@ budget. Requests hold a **lease** on the handle while they use it; sessions only
 and during each operation. Workbooks without meaningful activity for `--idle-timeout` are closed,
 open connections or not. Memory, not threads, bounds how many are open. To make room, unused ones
 are closed, then ones nobody has used for `--make-room-after`; their pages show "paused" and open
-again when used. A space cannot close a workbook of a space that has fewer open. Otherwise a start
-waits in a first-come queue (`--start-queue-timeout`) and then fails with 503. A controlled restart (a new
-profile) hands the ownership lock to the replacement allocation. See COMPUTE.md.
+again when used, or by themselves for a change that still has to be saved. A space cannot close a
+workbook of a space that has fewer open. Otherwise a start waits in a first-come queue
+(`--start-queue-timeout`) and then fails with 503. A controlled restart (a new profile) hands the
+ownership lock to the replacement allocation. See COMPUTE.md.
 
 Deleting a workbook blocks new allocations, stops the live one (draining its work) and renames the
 directory into the trash. Shutdown stops admitting work, drains every allocation within
@@ -258,6 +281,19 @@ queries, exports) use the others. Changes run one at a time on the writer. Inter
 first, bulk jobs that waited 2 s go before them, connections take turns; queues are bounded per
 workbook and per connection, jobs have deadlines and can be cancelled. Each connection's unsent
 replies are bounded (backpressure, then disconnect). DuckDB parallelizes each query internally.
+
+Reads that the server makes itself take their turn among the same jobs (`ReadFor`), and the
+workbook's queue is never full for them. So nothing uses a reader without a slot. Most are short:
+opening a workbook, its labels, the checks before an agent's change. They are ordinary interactive
+reads. Others are longer: copies of a workbook and the search for missing function results can take
+minutes, key figures and the evidence of a change take seconds. They can start beside a bulk job, but
+no bulk job starts beside one. While a bulk job that waited 2 s is kept out by such reads, no further
+read of minutes starts, and a read of seconds starts only beside one of minutes. So when a copy ends,
+that bulk job waits for one read of seconds at most. Two such reads, or one beside a bulk job, can
+still take both readers. Other reads then wait.
+
+Cancelling a job, or its deadline, interrupts that job only, and only while it is on its connection.
+Closing a view or asking for a recalculation uses no connection, so a long change does not hold it up.
 
 ## Security model
 

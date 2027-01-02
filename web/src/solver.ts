@@ -130,7 +130,8 @@ export function solverDialog(host: SheetHost): void {
     if (!answer || isBusy(keep)) return;
     const free = busy(keep);
     try {
-      await rpc.call("sheet_set", { sheet: sheet.index, inputs: answer.cells.map((c) => ({ row: c.row, column: c.column, value: String(c.value) })), reads: [{ sheet: sheet.index, area: { ...models.get(sheet.id)!.cell, rows: 1, columns: 1 } }] });
+      const rows = answer.cells.map((c) => c.row), row = Math.min(...rows);
+      await rpc.call("sheet_set", { sheet: sheet.index, layout: host.layout(sheet.id, { row, rows: Math.max(...rows) - row + 1 }), inputs: answer.cells.map((c) => ({ row: c.row, column: c.column, value: String(c.value), base: host.had(c) })), reads: [{ sheet: sheet.index, area: { ...models.get(sheet.id)!.cell, rows: 1, columns: 1 } }] });
       const n = answer.cells.length;
       close(); await host.changed();
       toast(`${formatCount(n)} ${n === 1 ? "cell" : "cells"} changed by the solver`, "success", 5000, host.back());

@@ -26,7 +26,8 @@ use axum::Extension;
 use serde_json::{json, Value};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id};
-use tracing::{Event, Subscriber};
+use tracing::{Event, Level, Metadata, Subscriber};
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -54,11 +55,25 @@ fn filter() -> EnvFilter {
     EnvFilter::try_from_default_env().unwrap_or_else(|_| DEFAULT_LEVELS.into())
 }
 
+/// The parts whose information lines help a person who runs Alephgrid on their own computer: the
+/// program itself (files opened, a clean stop), backups, and what an update did to stored files.
+const FOR_A_PERSON: [&str; 4] = ["alephgrid", "alephgrid_server::backup", "alephgrid_server::auth::store", "alephgrid_server::runtime::local"];
+
+/// Whether the terminal of a person's own computer shows this. Spans pass, so that a warning still says
+/// which request or job it belongs to.
+fn for_a_person(meta: &Metadata<'_>) -> bool {
+    meta.is_span() || *meta.level() <= Level::WARN || FOR_A_PERSON.contains(&meta.target())
+}
+
 /// Logs go to standard output, as text or one JSON object per line, and the newest
 /// [`RECENT_LINES`] are also kept for the diagnostics bundle. They never carry secrets,
 /// tokens, cookies or query strings: requests are logged by id, method and path only.
-pub fn init_logging(json: bool) {
-    let text = (!json).then(tracing_subscriber::fmt::layer);
+///
+/// With `person_here`, the text leaves out the lines that only help somebody who runs a server for
+/// others. The bundle keeps them, and with `RUST_LOG` the text shows what that asks for.
+pub fn init_logging(json: bool, person_here: bool) {
+    let fewer = person_here && std::env::var_os("RUST_LOG").is_none();
+    let text = (!json).then(|| tracing_subscriber::fmt::layer().with_filter(filter_fn(move |meta| !fewer || for_a_person(meta))));
     let json = json.then(|| tracing_subscriber::fmt::layer().json().flatten_event(true).with_current_span(false).with_span_list(true));
     tracing_subscriber::registry().with(filter()).with(text).with(json).with(RecentLogs).init();
 }

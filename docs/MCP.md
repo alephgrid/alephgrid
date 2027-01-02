@@ -63,7 +63,7 @@ only the workbooks it needs.
 
 | Tool | What it does |
 | --- | --- |
-| `list_workbooks` | Workbooks the connection may read, with their tables and sheets |
+| `list_workbooks` | Workbooks the connection may read, with their tables and sheets. For a workbook that is too busy, `not_listed` says why both are missing |
 | `search_catalog` | Tables, columns, sheets, saved queries and analyses matching words |
 | `describe_workbook` | Schema cards: columns, types, row counts and five sample values per column; sheets; saved queries; analyses |
 | `preview_table` | Up to 500 rows of a table from an offset, with chosen columns, filters and sort |
@@ -120,6 +120,11 @@ choose *Recalculate* on the sheet of the data table: in the message shown there,
 need it more than once, and those that read each other in a circle stay marked. The next change of something that
 the table reads can bring the marks back; with more than 300,000 formulas any change of a sheet does. An agent
 cannot do this. It should tell the person which cells are marked.
+
+**A data table that depends on its input cell through a Table is marked in the same way.** *Recalculate* does not
+help there. The marks go when somebody changes the formulas so that it can be worked out
+([why](SHEET_TOOLS.md#what-if-tools-and-tables)). Until then `exact` is false for its results and for what reads them,
+formulas over Tables and pivot tables included.
 
 `exact` is true when no cell waited, the result was not cut short (`truncated`), no Table in it was
 sorted or filtered by formula results that are out of date, and no column in it reads a cell that waits. In

@@ -458,7 +458,7 @@ impl Workbook {
             self.mark_circles(&places)?;
         }
         if tables {
-            self.settle_data_tables()?;
+            self.settle_data_tables_and_pivots()?;
         }
         // Nobody did this: it is no step to undo.
         self.step = Default::default();
@@ -481,7 +481,9 @@ impl Workbook {
         }
         self.sheets().set_table_cells(cells.iter().map(|c| (c.slot, c.formula.clone())).collect());
         let in_use = self.sheets().slot_cells().into_iter().map(|p| p.slot).collect();
-        self.sync_anchors(&mut cells, &in_use)?;
+        // One without a result got its references just now: they are right as they stand.
+        let stood = crate::links::with_value(&cells);
+        self.sync_anchors(&mut cells, &in_use, &stood)?;
         Ok(())
     }
 
@@ -506,7 +508,7 @@ impl Workbook {
         self.sheets().set_slot_values(&writes, &found.iter().map(|slot| (*slot, Inputs::default())).collect::<Vec<_>>())?;
         self.save_sheets()?;
         // The Tables that read the circle's cells find the error there.
-        self.sync_anchors(&mut cells, &in_use)?;
+        self.sync_anchors(&mut cells, &in_use, &in_use)?;
         Ok(())
     }
 }

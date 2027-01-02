@@ -15,9 +15,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use duckdb::Connection;
 use serde_json::Value;
 
-use crate::catalog::{Materialized, PosIndex, Shared, ViewEntry};
+use crate::catalog::{Materialized, Shared, ViewEntry};
 use crate::limits;
 use crate::model::*;
+use crate::roworder::Asks;
 use crate::sheets::times::{date_in, filter_date};
 use crate::sql::{formula_to_sql, id_list, ident, lit};
 use crate::sqlpolicy::{self, CheckedSelect, NotAllowed, QueryParam};
@@ -252,6 +253,8 @@ pub(crate) struct Db<'a> {
     /// Reading for an agent connection with this highest label: user queries are bound to
     /// masked views of the tables (see `labels.rs`). `None`: a person's read, unchanged.
     pub agent: Option<crate::labels::Label>,
+    /// Whose connection it is, for the order of rows (see [`crate::roworder`]).
+    pub asks: Asks<'a>,
 }
 
 /// A lookup table built in a snapshot that has not committed yet.
@@ -285,10 +288,20 @@ pub(crate) fn holds_text(expr: &str, text: &str, match_case: bool) -> String {
 }
 
 impl Db<'_> {
+    /// A handle for reads within the snapshot or the change this one is in. It opens no snapshot of
+    /// its own and keeps what it reads to itself, but for the order of rows, which it shares as
+    /// this one does.
+    pub fn inside(&self) -> Db<'_> {
+        Db { conn: self.conn, shared: self.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: self.agent, asks: self.asks.clone() }
+    }
+
     /// Run `f` in one snapshot (a read transaction), or in the caller's transaction.
     pub fn snapshot<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         if self.in_txn {
             return f();
+        }
+        if let Asks::Reader { seen } = &self.asks {
+            seen.begin(&self.shared.orders);
         }
         self.conn.execute_batch("BEGIN TRANSACTION;")?;
         self.in_snapshot.set(true);
@@ -311,6 +324,9 @@ impl Db<'_> {
             Ok(v)
         });
         self.in_snapshot.set(false);
+        if let Asks::Reader { seen } = &self.asks {
+            seen.end();
+        }
         let built = std::mem::take(&mut *self.built.borrow_mut());
         if out.is_err() {
             // Whatever failed, never leave this connection inside a transaction. Lookup
@@ -964,19 +980,6 @@ impl Db<'_> {
         Ok(sql)
     }
 
-    /// The table's position index as of this snapshot.
-    pub fn index(&self, table: &str) -> Result<Arc<PosIndex>> {
-        let meta = storage::table_meta(self.conn, table)?;
-        if let Some(i) = self.shared.cached_index(table, meta.gen) {
-            return Ok(i);
-        }
-        let built = PosIndex::build(self.conn, table, meta.gen, meta.dense)?;
-        if !self.in_txn {
-            self.shared.store_index(table, built.clone());
-        }
-        Ok(Arc::new(built))
-    }
-
     /// The view as of the current table generation, building it if needed. Sorted or
     /// filtered views write a permutation to the scratch database, so inside the writer's
     /// transaction they must already be built (see `Workbook::mutate`).
@@ -1418,19 +1421,25 @@ impl Db<'_> {
     /// The view's rows for export and copying, with exact values: stale stored results are
     /// never written out.
     pub fn view_select(&self, m: &Materialized, limit: Option<usize>) -> Result<String> {
-        let base = self.view_base(m, false)?;
-        let cols: Vec<String> = m.columns.iter().map(|c| format!("b.{}", ident(&c.name))).collect();
-        let cols = cols.join(", ");
+        let rows = self.view_rows(m)?;
         Ok(match &m.perm {
             None => {
                 let limit = limit.map(|l| format!("LIMIT {l}")).unwrap_or_default();
-                format!("SELECT {cols} FROM ({base}) b ORDER BY b.{ORD} {limit}")
+                format!("{rows} ORDER BY b.{ORD} {limit}")
             }
             Some(p) => {
                 let limit = limit.map(|l| format!("WHERE p._rf_pos < {l}")).unwrap_or_default();
-                format!("SELECT {cols} FROM ({base}) b JOIN {} p USING ({ID}) {limit} ORDER BY p._rf_pos", p.qualified())
+                format!("{rows} JOIN {} p USING ({ID}) {limit} ORDER BY p._rf_pos", p.qualified())
             }
         })
+    }
+
+    /// The view's visible columns for every row of its Table, with exact values: no filter and no
+    /// order yet. The Table is `b`.
+    fn view_rows(&self, m: &Materialized) -> Result<String> {
+        let base = self.view_base(m, false)?;
+        let cols: Vec<String> = m.columns.iter().map(|c| format!("b.{}", ident(&c.name))).collect();
+        Ok(format!("SELECT {} FROM ({base}) b", cols.join(", ")))
     }
 
     // ------------------------------------------------------------ queries
@@ -1533,6 +1542,10 @@ impl Db<'_> {
     /// the time it took, the revision it read and the tables it read.
     /// The engine's plan of a checked user query, as text (M.01). The query is not run.
     pub fn explain_query(&self, sql: &str) -> Result<String> {
+        self.explain_query_checked(sql).map_err(crate::sql::without_extensions)
+    }
+
+    fn explain_query_checked(&self, sql: &str) -> Result<String> {
         let checked = self.check(sql)?;
         if !checked.params.is_empty() {
             anyhow::bail!("explain takes a query without $parameters: write their values in");
@@ -1546,6 +1559,10 @@ impl Db<'_> {
     }
 
     pub fn run_query(&self, sql: &str, params: &[QueryParam], limit: usize) -> Result<QueryResult> {
+        self.run_query_checked(sql, params, limit).map_err(crate::sql::without_extensions)
+    }
+
+    fn run_query_checked(&self, sql: &str, params: &[QueryParam], limit: usize) -> Result<QueryResult> {
         let checked = self.check(sql)?;
         sqlpolicy::validate_params(&checked.params, params)?;
         let started = std::time::Instant::now();
@@ -1634,6 +1651,10 @@ impl Db<'_> {
     /// Write the complete result of a user query to `path`, from one snapshot, streamed by
     /// DuckDB. Returns the rows written and the revision read.
     pub fn export_query(&self, sql: &str, params: &[QueryParam], path: &Path, format: ExportFormat) -> Result<(u64, u64)> {
+        self.export_query_checked(sql, params, path, format).map_err(crate::sql::without_extensions)
+    }
+
+    fn export_query_checked(&self, sql: &str, params: &[QueryParam], path: &Path, format: ExportFormat) -> Result<(u64, u64)> {
         let checked = self.check(sql)?;
         sqlpolicy::validate_params(&checked.params, params)?;
         self.snapshot(|| {
@@ -1681,7 +1702,11 @@ impl Db<'_> {
     }
 
     pub fn export_view(&self, id: u64, path: &Path, format: ExportFormat) -> Result<()> {
-        self.with_view(id, |m| self.copy_to(&self.view_select(m, None)?, path, format))
+        self.with_view(id, |m| match &m.perm {
+            None => self.export_in_table_order(&m.spec.table, self.view_rows(m)?, &format!("b.{ORD}"), path, format),
+            // A sort or a filter of its own: the order is the view's, not the Table's.
+            Some(_) => self.write_export(&self.view_select(m, None)?, path, format),
+        })
     }
 
     pub fn export_table(&self, table: &str, path: &Path, format: ExportFormat) -> Result<()> {
@@ -1689,8 +1714,8 @@ impl Db<'_> {
             bail!(NotAllowed(format!("{table} is internal to Alephgrid")));
         }
         self.snapshot(|| {
-            let select = format!("SELECT * EXCLUDE ({ID}, {ORD}) FROM ({}) ORDER BY {ORD}", self.base_select(table)?);
-            self.copy_to(&select, path, format)
+            let plain = format!("SELECT * EXCLUDE ({ID}, {ORD}) FROM ({})", self.base_select(table)?);
+            self.export_in_table_order(table, plain, ORD, path, format)
         })
     }
 
@@ -1747,8 +1772,10 @@ impl Db<'_> {
 }
 
 /// A text column as written to a CSV for spreadsheets (see [`ExportFormat::CsvExcel`]).
+/// Not with `IN (…)`: the engine answers a list this long with a join, and a join does not keep
+/// the order of the rows.
 fn neutralized(column: &str) -> String {
-    format!("CASE WHEN left({column}, 1) IN ('=', '+', '-', '@', chr(9), chr(13)) THEN '''' || {column} ELSE {column} END")
+    format!("CASE WHEN regexp_matches({column}, '^[=+@\\t\\r-]') THEN '''' || {column} ELSE {column} END")
 }
 
 /// A column name as written in the header of a CSV for spreadsheets.

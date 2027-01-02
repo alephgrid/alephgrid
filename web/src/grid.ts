@@ -4,6 +4,7 @@
 import type { Chip } from "./chips";
 import { HEADER_ROOM } from "./sheetmodel";
 import { MAX_SHEET_ROWS, type Write } from "./cache";
+import type { Since } from "./known";
 import { isLight, readable } from "./contrast";
 import { EdgeScroll, edgeStep } from "./edgescroll";
 import { placeInk } from "./formulaink";
@@ -135,6 +136,8 @@ const within = (s: Range, r: number, c: number): boolean => r >= s.r0 && r <= s.
 export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue; from?: SheetRange[];
   /** Typed into this one cell: when it is refused, the text is kept to be corrected. */
   typed?: boolean;
+  /** When the person entered it: its place among all changes of this page. It stays that when it is sent again. */
+  entered?: number;
   /** The value it is checked against is not `base`: it was made over a change of ours that was still
    *  on its way, or before an Undo was on screen. */
   over?: Write | "undo";
@@ -142,20 +145,31 @@ export type GridEdit = { r: number; c: number; value: string | null; base?: Cell
   write?: Write;
   /** Where it stood when it began. */
   began?: Began;
+  /** Its cell was not read when it was made: `base` is what the person saw there last, and this is when. */
+  since?: Since;
   /** Its record, which can have another row by the time it is saved, or the new row it is in. */
   record?: number; added?: NewRow };
 /** A row that entries of ours add to a Table: its record, once it was added, and the row it follows. */
 export interface NewRow { record?: number; refused?: boolean; after?: NewRow }
 /** Where an edit stood when it began: rows and columns can move while the person types. `lay`: the
- *  stamp of the sheet's rows and columns, and the revision known to be in it. In a Table its column, and its record or new row;
+ *  stamp of the sheet's rows and columns, and the revision known to be in it; `own`: what this person moved
+ *  since counts too. In a Table its column, and its record or new row;
  *  `order` until its first rows are read: what is known of their order (`TableArea.order`). */
 export interface Began {
-  lay?: { layout: number; at: number };
+  lay?: { layout: number; at: number; own?: boolean };
   table?: string; column?: string; record?: number; generation?: number; order?: string; added?: NewRow;
+  /** See `GridEdit`. */
+  since?: Since;
   /** The entry of ours in an ordinary cell that was saved and not read since, when its text does not tell
    *  what the server has now. */
   over?: Write;
 }
+
+/** What an edit is checked against: what its cell had when it began, and where that stood. */
+export interface EditStart { base?: CellValue; began?: Began }
+/** The same for one that was refused and goes on: it is saved after rows that this person moved since. Every
+ *  other edit is saved before them. */
+export const goesOn = ({ lay, ...began }: Began): Began => ({ ...began, lay: lay && { ...lay, own: true } });
 
 /** What a press is for: cells, whole columns, or all of the sheet. */
 export type PressedOn = "cells" | "columns" | "all";
@@ -181,6 +195,8 @@ export interface GridHandlers {
    *  `held`: what comes next is given up too, and added to this, until the person says to go on (see
    *  `goOn`). A call without it after such ones is the last. */
   notEntered?(entries: string[], commands: boolean, why?: string, pressed?: Cell, held?: boolean): void;
+  /** What the person did before is carried out now: it is for what the cells show now. */
+  again?(): void;
   /** Cells are pressed while rows are being moved: tells later whether they show the same. */
   seen?(range: Range, on: PressedOn): () => boolean;
   /** Whether somebody else changed one of these cells since the rows began to move, and so why nothing is
@@ -1836,7 +1852,7 @@ export class Grid {
     return typed + this.takeKept();
   }
 
-  private replay(keys: KeyboardEvent[]): void { for (const e of keys) this.press(e); }
+  private replay(keys: KeyboardEvent[]): void { for (const e of keys) { this.handlers.again?.(); this.press(e); } }
 
   /** A key that was pressed before, for the cell or for the editor that is open now. False when it is
    *  not known what it does. */
@@ -2119,6 +2135,7 @@ export class Grid {
       }
       this.kept.shift();
       entry.push(next);
+      this.handlers.again?.();
       let known = true;
       if ("press" in next) {
         if (next.gone) {
@@ -2424,23 +2441,34 @@ export class Grid {
     else e.stopPropagation();
   }
 
-  /** Go on with an edit that was refused: its cell, what was typed, and the caret where it went wrong. */
-  resumeEdit(cell: Cell, text: string, caret: number): boolean {
+  /** What is being typed in this cell goes over `write`, which the same person saved there meanwhile. */
+  goesOver(r: number, c: number, write: Write): void {
+    if (this.editing?.r !== r || this.editing.c !== c || !this.editingBegan) return;
+    this.editingBase = undefined;
+    this.editingBegan = { ...this.editingBegan, over: write, since: undefined };
+  }
+
+  /** Go on with an edit that was refused: its cell, what was typed, and the caret where it went wrong. It is
+   *  still checked against what the cell had, and where it was, when the person typed it (`from`): as far as
+   *  that is known, or else as they are now. */
+  resumeEdit(cell: Cell, text: string, caret: number, from: EditStart): boolean {
     this.select(cell);
     this.startEdit(text);
     if (!this.editing) return false;
+    if (from.base !== undefined || from.began?.over) this.editingBase = from.base;
+    if (from.began) this.editingBegan = goesOn(from.began);
     this.editor.setSelectionRange(caret, caret);
     return true;
   }
 
   /** Close the editor without saving, and give back what was in it: the edit goes on elsewhere. */
-  takeDraft(): { cell: Cell; text: string; start: number; end: number } | null {
+  takeDraft(): { cell: Cell; text: string; start: number; end: number; from: EditStart } | null {
     if (!this.editing) return null;
     const { value, selectionStart, selectionEnd } = this.editor, cell = this.editing;
     this.editing = null;
     this.editorRow.hidden = true;
     this.editor.style.display = "none";
-    return { cell, text: value, start: selectionStart ?? value.length, end: selectionEnd ?? value.length };
+    return { cell, text: value, start: selectionStart ?? value.length, end: selectionEnd ?? value.length, from: { base: this.editingBase, began: this.editingBegan } };
   }
 
   /** The shown cell next to `cell`, or the cell itself at the edge of the sheet. */

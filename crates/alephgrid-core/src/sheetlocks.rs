@@ -346,17 +346,9 @@ impl Workbook {
         self.thing(sheet)
     }
 
-    /// Whether a locked sheet hides formulas from those who only read.
+    /// Whether a locked sheet, shown or hidden, hides formulas from those who only read.
     pub fn has_hidden_formulas(&self) -> Result<bool> {
-        // The sheets are let go before the loop, which asks for them again.
-        let sheets = self.sheets().list();
-        for s in sheets {
-            let l = self.sheet_locks(s.index)?;
-            if l.sheet && !l.hidden.is_empty() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(!hidden_areas(&self.conn)?.is_empty())
     }
 
     /// Replace the locks of a sheet.
@@ -416,6 +408,16 @@ impl Workbook {
         Ok(())
     }
 
+    /// [`Self::expect_unlocked`] for a sheet by its id, hidden or not. One that is not there is refused.
+    pub(crate) fn expect_unlocked_by_id(&self, id: u32) -> Result<()> {
+        let sheet = self.sheets().every_sheet().into_iter().find(|s| s.0 == id);
+        let Some((_, name)) = sheet else { bail!("the sheet was not found, so its locks are not known; nothing was changed") };
+        if stored(&self.conn, id)?.is_some_and(|l| l.sheet) {
+            bail!("{name}: the sheet is locked; nothing was changed. {UNLOCK}");
+        }
+        Ok(())
+    }
+
     /// [`Self::expect_unlocked`] for pictures, shapes, charts, notes and slicers.
     pub(crate) fn expect_objects_open(&self, sheet: u32) -> Result<()> {
         if self.sheet_locks(sheet)?.allow.objects {
@@ -457,7 +459,8 @@ impl Workbook {
         if self.is_shifting() || !any_locks(&self.conn)? {
             return Ok(());
         }
-        let gone: Vec<u32> = { let s = self.sheets(); diffs.footprint().tabs.into_iter().filter(|id| s.index_of(*id).is_none()).collect() };
+        let there = self.sheets().sheet_ids();
+        let gone: Vec<u32> = diffs.footprint().tabs.into_iter().filter(|id| !there.contains(id)).collect();
         self.refuse_sizes(&diffs.sizes())?;
         self.refuse_held(&mut Held::default(), &diffs.cells(), lines, &gone)
     }
@@ -489,9 +492,9 @@ impl Workbook {
         Ok(())
     }
 
+    /// Whoever can change cells may see the names of hidden sheets too.
     fn sheet_called(&self, id: u32) -> String {
-        let s = self.sheets();
-        s.index_of(id).and_then(|i| s.info(i).ok()).map(|i| i.name).unwrap_or_else(|| "the sheet".into())
+        self.sheets().every_sheet().into_iter().find(|s| s.0 == id).map_or_else(|| "the sheet".into(), |s| s.1)
     }
 
     /// [`Self::check_locks`] for a step about to be undone or redone: the sheet engine keeps no
@@ -508,13 +511,14 @@ impl Workbook {
         if undo {
             order.reverse();
         }
+        let there = self.sheets().sheet_ids();
         for diffs in order {
             let mut lines = diffs.lines();
             if undo {
                 lines = lines.iter().rev().map(reversed).collect();
             }
             // A sheet the step added or removed that is there now goes.
-            let gone: Vec<u32> = { let s = self.sheets(); diffs.footprint().tabs.into_iter().filter(|id| s.index_of(*id).is_some()).collect() };
+            let gone: Vec<u32> = diffs.footprint().tabs.into_iter().filter(|id| there.contains(id)).collect();
             self.refuse_sizes(&diffs.sizes())?;
             self.refuse_held(&mut held, &diffs.cells(), &lines, &gone)?;
         }
@@ -593,8 +597,7 @@ impl Workbook {
     /// Refuse another sort, filter or choice of columns for a Table on a locked sheet that does
     /// not allow it. Everyone sees the Table that way, so it is a change of the sheet.
     pub(crate) fn expect_view_open(&self, table: &str, before: &crate::ViewSpec, after: &crate::ViewSpec) -> Result<()> {
-        let Some(home) = self.sheet_table(table)? else { return Ok(()) };
-        let locks = self.sheet_locks(home.sheet)?;
+        let locks = self.locks_around(table)?;
         if !locks.sheet {
             return Ok(());
         }
@@ -608,11 +611,23 @@ impl Workbook {
     }
 
     pub(crate) fn expect_table_unlocked(&self, table: &str) -> Result<()> {
-        let Some(home) = self.sheet_table(table)? else { return Ok(()) };
-        if self.sheet_locks(home.sheet)?.sheet {
+        if self.locks_around(table)?.sheet {
             bail!("the table {table} lies on a locked sheet; nothing was changed. {UNLOCK}");
         }
         Ok(())
+    }
+
+    /// The locks of the sheet that a Table lies on, hidden or not. When the workbook has locks and that
+    /// sheet is not found, nobody knows whether they stand against a change: then it is refused.
+    fn locks_around(&self, table: &str) -> Result<SheetLocks> {
+        if !any_locks(&self.conn)? {
+            return Ok(SheetLocks::default());
+        }
+        let Some(home) = crate::sheettables::home_of(&self.conn, table)? else { return Ok(SheetLocks::default()) };
+        if !self.sheets().sheet_ids().contains(&home.sheet_id) {
+            bail!("the sheet of the table {table} was not found, so its locks are not known; nothing was changed");
+        }
+        Ok(stored(&self.conn, home.sheet_id)?.unwrap_or_default())
     }
 }
 

@@ -16,6 +16,7 @@ mod holdersfollow;
 mod hiddensheets;
 mod pagesetup;
 mod pivots;
+mod formulaprint;
 mod formulas;
 mod import;
 mod integrity;
@@ -24,6 +25,7 @@ mod links;
 mod tablecells;
 mod tablelook;
 mod recalc;
+mod roworder;
 mod results;
 mod reports;
 mod scoreboard;
@@ -61,6 +63,8 @@ mod datetotals;
 mod carrylabels;
 mod tablekeep;
 mod everyday;
+mod exportorder;
+mod exportway;
 mod views;
 mod whatif;
 mod xlsx;
@@ -172,3 +176,15 @@ mod hidden070;
 mod hiddendoubt;
 
 mod watch;
+
+mod hiddenundo;
+
+mod sheetcomesback;
+
+mod keptformulas;
+
+mod undo070;
+
+mod renamedback;
+
+mod whatiftables;

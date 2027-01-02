@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 
+use crate::comesback::TextOf;
 use crate::formula_route::{gather, tracked, tracker, Inputs, Places, Reads, Router};
 use crate::reads::Db;
 use crate::sheets::{Anchor, Feeding, SlotCell, LINK_SHEET};
@@ -80,6 +81,17 @@ pub(crate) fn refusals(cells: &[storage::TableCell]) -> HashMap<u32, String> {
         _ => None,
     };
     cells.iter().filter_map(|c| Some((c.slot, why(c)?))).collect()
+}
+
+/// The view that the value of each table cell belongs to, by slot, as the cells are `placed`.
+fn views_at(places: &Places, cells: &[storage::TableCell], placed: Vec<SlotCell>) -> HashMap<u32, u64> {
+    let placed: HashMap<u32, CellRef> = placed.into_iter().map(|p| (p.slot, p.cell)).collect();
+    cells.iter().filter(|c| c.value.is_some()).map(|c| (c.slot, places.reads(&c.formula, placed.get(&c.slot)).view)).collect()
+}
+
+/// The table cells that have a result.
+pub(crate) fn with_value(cells: &[storage::TableCell]) -> BTreeSet<u32> {
+    cells.iter().filter(|c| c.value.is_some()).map(|c| c.slot).collect()
 }
 
 /// What one pass over the anchors changed.
@@ -276,28 +288,31 @@ impl Workbook {
     }
 
     /// The views the values of address-reading table cells belong to, before a change: one
-    /// that differs afterwards makes the value stale.
+    /// that differs afterwards makes the value stale. And which table cells are on a sheet.
     pub(crate) fn note_routes(&mut self) -> Result<()> {
-        if self.routed.is_some() {
+        if self.routed.is_some() && self.standing.is_some() {
             return Ok(());
         }
         let cells = storage::table_cells(&self.conn)?;
-        let mut routed = HashMap::new();
-        if !cells.is_empty() {
-            let mut places = Places::load(&self.db())?;
-            if places.tables.iter().any(|t| t.read_anew) && !self.dates_read()? {
-                read_otherwise(&mut places);
+        let placed = if cells.is_empty() { Vec::new() } else { self.sheets().slot_cells() };
+        self.standing = Some(placed.iter().map(|p| p.slot).collect());
+        if self.routed.is_none() {
+            let mut routed = HashMap::new();
+            if !cells.is_empty() {
+                let mut places = Places::load(&self.db())?;
+                if places.tables.iter().any(|t| t.read_anew) && !self.dates_read()? {
+                    read_otherwise(&mut places);
+                }
+                routed = views_at(&places, &cells, placed);
             }
-            routed = self.views_of(&places, &cells);
+            self.routed = Some(routed);
         }
-        self.routed = Some(routed);
         Ok(())
     }
 
     /// The view that the value of each table cell belongs to, by slot.
     fn views_of(&self, places: &Places, cells: &[storage::TableCell]) -> HashMap<u32, u64> {
-        let placed: HashMap<u32, CellRef> = self.sheets().slot_cells().into_iter().map(|p| (p.slot, p.cell)).collect();
-        cells.iter().filter(|c| c.value.is_some()).map(|c| (c.slot, places.reads(&c.formula, placed.get(&c.slot)).view)).collect()
+        views_at(places, cells, self.sheets().slot_cells())
     }
 
     fn dates_read(&self) -> Result<bool> {
@@ -372,7 +387,10 @@ impl Workbook {
         let placed = if cells.is_empty() { Vec::new() } else { self.sheets().slot_cells() };
         let index: HashMap<u32, usize> = cells.iter().enumerate().map(|(i, c)| (c.slot, i)).collect();
         let in_use: BTreeSet<u32> = placed.iter().map(|p| p.slot).filter(|s| index.contains_key(s)).collect();
-        let delta = self.sync_anchors(&mut cells, &in_use)?;
+        let stood = self.standing.replace(in_use.clone()).unwrap_or_else(|| with_value(&cells));
+        self.step.went.extend(stood.difference(&in_use));
+        self.step.went.retain(|slot| !in_use.contains(slot));
+        let delta = self.sync_anchors(&mut cells, &in_use, &stood)?;
         if cells.is_empty() {
             return self.set_waiting(Default::default());
         }
@@ -547,7 +565,7 @@ impl Workbook {
             self.sheets().set_slot_values(&writes, &inputs)?;
             self.slots_written = true;
             wrote = true;
-            let next = self.sync_anchors(&mut cells, &in_use)?;
+            let next = self.sync_anchors(&mut cells, &in_use, &in_use)?;
             dirty = affected(next.tables);
             changed_cells = next.cells;
             rewritten = next.slots;
@@ -798,17 +816,20 @@ impl Workbook {
     ///    value changes their data revision, a new value type or a rewritten formula their
     ///    structure too.
     ///
-    /// `slots` are the table cells in use; the cells their formulas read are linked too, and
-    /// their formulas follow moved cells like table formulas do (all of `cells` are rewritten,
-    /// so undoing their removal finds them pointing at the right cells).
-    pub(crate) fn sync_anchors(&mut self, cells: &mut [storage::TableCell], slots: &BTreeSet<u32>) -> Result<Delta> {
+    /// `slots` are the table cells in use; the cells their formulas read are linked too.
+    /// Those of them that `stood` on a sheet before, too, follow moved cells like table formulas
+    /// do. One that has just come is right as it stands. So is one that is on no sheet: nothing
+    /// keeps its references, so it stays as it was when it went, and when undo brings it back
+    /// after cells moved, `expect_same_cells` (`comesback.rs`) has looked at it. Earlier versions let
+    /// these follow too, as far as they could: see `Loose` there.
+    pub(crate) fn sync_anchors(&mut self, cells: &mut [storage::TableCell], slots: &BTreeSet<u32>, stood: &BTreeSet<u32>) -> Result<Delta> {
         let mut delta = Delta::default();
         let old = storage::links(&self.conn)?;
         let mut formulas = self.all_sheet_formulas()?;
         let slot_reads = |cells: &[storage::TableCell], without: &BTreeSet<u32>| -> Vec<CellRef> {
             cells.iter().filter(|c| slots.contains(&c.slot) && !without.contains(&c.slot)).flat_map(|c| cells_read(&c.formula)).collect()
         };
-        let tracking = self.follow_ranges(cells, slots, &mut delta)?;
+        let tracking = self.follow_ranges(cells, slots, stood, &mut delta)?;
         if old.is_empty() && formulas.iter().all(|(_, _, f)| cells_read(f).is_empty()) && slot_reads(cells, &BTreeSet::new()).is_empty() {
             if tracking {
                 self.save_sheets()?;
@@ -844,9 +865,29 @@ impl Workbook {
         let unchecked = self.unmended.clone().unwrap_or_default();
         let mut structure: BTreeSet<String> = BTreeSet::new();
         if !moved.is_empty() {
+            // What is pasted over a cell takes its place. When formulas read both, nothing says after that
+            // which of them each one read, so the step keeps what they said.
+            let now_at = |l: &Link| match moved_to.get(&place(&l.cell)) {
+                Some(to) => to.as_ref().map(place),
+                None => Some(place(&l.cell)),
+            };
+            let mut ends: HashMap<(String, u32, u32), usize> = HashMap::new();
+            old.iter().filter_map(now_at).for_each(|end| *ends.entry(end).or_default() += 1);
+            let joined: HashSet<(String, u32, u32)> = old.iter().filter(|l| now_at(l).is_some_and(|end| ends[&end] > 1)).map(|l| place(&l.cell)).collect();
+            let reads_joined = |f: &str| !joined.is_empty() && cells_read(f).iter().any(|c| joined.contains(&place(c)));
             for (t, name, f) in &formulas {
+                let of = TextOf::Column { table: t.clone(), column: name.clone() };
+                // Undo or redo has just given it the text that it has once the cells are back.
+                if self.step.put.contains(&of) {
+                    continue;
+                }
                 let map = |c: &CellRef| moved_to.get(&place(c)).cloned();
-                if let Some(updated) = rewrite_cells(f, map).map_err(|e| anyhow!("formula error: {e}"))? {
+                let updated = rewrite_cells(f, map).map_err(|e| anyhow!("formula error: {e}"))?;
+                let merged = reads_joined(f);
+                if merged || updated.is_some() {
+                    self.step_rewrites(of, f, merged);
+                }
+                if let Some(updated) = updated {
                     self.conn.execute("UPDATE _rf_columns SET formula = ? WHERE table_name = ? AND name = ?", duckdb::params![updated, t, name])?;
                     structure.insert(t.clone());
                 }
@@ -854,10 +895,15 @@ impl Workbook {
             if !structure.is_empty() {
                 formulas = self.all_sheet_formulas()?;
             }
-            for c in cells.iter_mut().filter(|c| !unchecked.contains(&c.slot)) {
+            for c in cells.iter_mut().filter(|c| slots.contains(&c.slot) && stood.contains(&c.slot) && !unchecked.contains(&c.slot)) {
                 let map = |r: &CellRef| moved_to.get(&place(r)).cloned();
                 // A formula only the sheet engine can read is left alone.
-                if let Some(updated) = rewrite_cells(&c.formula, map).unwrap_or(None) {
+                let updated = rewrite_cells(&c.formula, map).unwrap_or(None);
+                let merged = reads_joined(&c.formula);
+                if merged || updated.is_some() {
+                    self.step_rewrites(TextOf::Slot(c.slot), &c.formula, merged);
+                }
+                if let Some(updated) = updated {
                     storage::set_table_cell_formula(&self.conn, c.slot, &updated)?;
                     c.formula = updated;
                     delta.slots.insert(c.slot);
@@ -906,14 +952,24 @@ impl Workbook {
             }
         }
         let mut anchors: Vec<(u32, Option<CellRef>)> = Vec::new();
+        // Undoing a step that moved cells has written the anchors back that were lost by it. They stay
+        // in their rows, as doing the step again writes to the same ones.
+        let mut back: HashMap<(String, u32, u32), u32> = HashMap::new();
+        if self.is_flipping().is_some() && held.iter().any(Option::is_none) {
+            back.extend(self.sheets().anchors_there().into_iter().filter(|(row, _)| !used.contains(row)).map(|(row, c)| (place(&c), row)));
+        }
+        let kept: BTreeSet<u32> = back.values().copied().collect();
         let mut next = 1u32;
         for (w, _) in wanted.iter().zip(&held).filter(|(_, l)| l.is_none()).map(|(w, _)| w) {
-            while used.contains(&next) {
-                next += 1;
-            }
-            used.insert(next);
-            assigned.push((next, w.clone(), None));
-            anchors.push((next, Some(w.clone())));
+            let row = back.get(&place(w)).copied().unwrap_or_else(|| {
+                while used.contains(&next) || kept.contains(&next) {
+                    next += 1;
+                }
+                next
+            });
+            used.insert(row);
+            assigned.push((row, w.clone(), None));
+            anchors.push((row, Some(w.clone())));
         }
         for (anchor, cell, link) in &assigned {
             if link.is_some() && missing.contains(anchor) {
@@ -962,6 +1018,11 @@ impl Workbook {
         for t in data.difference(&structure) {
             storage::touch_table(&self.conn, t)?;
         }
+        if !data.is_empty() || !structure.is_empty() {
+            self.link_rounds += 1;
+            let round = self.link_rounds;
+            self.linked_at.extend(data.union(&structure).map(|t| (t.to_lowercase(), round)));
+        }
         if !anchors.is_empty() {
             self.sheet_epoch += 1;
             self.sheets().set_anchors(&anchors)?;
@@ -974,22 +1035,29 @@ impl Workbook {
     }
 
     /// Follow the ranges in table cells' formulas as rows and columns moved, and see that each
-    /// slot in use has a tracker. Returns whether the sheets changed.
-    fn follow_ranges(&mut self, cells: &mut [storage::TableCell], slots: &BTreeSet<u32>, delta: &mut Delta) -> Result<bool> {
-        let have = self.sheets().trackers(&cells.iter().map(|c| c.slot).collect::<Vec<_>>());
+    /// slot in use has a tracker. Returns whether the sheets changed. For `slots` and `stood`
+    /// see [`Self::sync_anchors`]: one that has just come gets a tracker that says what it says, or
+    /// its ranges from the tracker that it has, as the look before undo found.
+    fn follow_ranges(&mut self, cells: &mut [storage::TableCell], slots: &BTreeSet<u32>, stood: &BTreeSet<u32>, delta: &mut Delta) -> Result<bool> {
+        let have = self.sheets().trackers(&cells.iter().map(|c| c.slot).filter(|slot| slots.contains(slot)).collect::<Vec<_>>());
         let mut write = Vec::new();
-        for c in cells.iter_mut() {
+        for c in cells.iter_mut().filter(|c| slots.contains(&c.slot)) {
             let mut known = false;
             if let Some(now) = have.get(&c.slot).and_then(|t| tracked(&c.formula, t)) {
-                known = true;
-                if let Some(updated) = crate::table_formula::rewrite_ranges(&c.formula, &now).unwrap_or(None) {
+                let updated = crate::table_formula::rewrite_ranges(&c.formula, &now).unwrap_or(None);
+                known = updated.is_none();
+                let there = stood.contains(&c.slot);
+                if let Some(updated) = updated.filter(|_| there || self.step.found.follow.contains(&c.slot)) {
+                    if there {
+                        self.step_rewrites(TextOf::Slot(c.slot), &c.formula, false);
+                    }
                     storage::set_table_cell_formula(&self.conn, c.slot, &updated)?;
                     c.formula = updated;
                     delta.slots.insert(c.slot);
                     known = now.iter().all(Option::is_some);
                 }
             }
-            if !known && slots.contains(&c.slot) {
+            if !known {
                 match tracker(&c.formula) {
                     Some(t) => write.push((c.slot, t)),
                     None if have.contains_key(&c.slot) => write.push((c.slot, String::new())),

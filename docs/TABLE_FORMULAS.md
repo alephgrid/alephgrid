@@ -369,11 +369,17 @@ a very hidden sheet, written outside the undo history. The sheet engine moves an
 moves any formula: inserted and deleted rows and columns, cut-and-paste moves, sheet renames,
 and undo or redo of those. After each change the table formulas are rewritten to match
 (`Settings!$B$1` becomes `Settings!$B$2` after a row is inserted above it, `'Plan 2026'!$B$1`
-after a rename), and a deleted cell becomes `#REF!`, as in sheets. A range that loses its first or
-last rows gets shorter, and becomes `#REF!` only when nothing of it is left. As in IronCalc, undoing
-the deletion does not bring the reference back. Deleting a sheet whose cells table formulas read is
-refused with the columns that read it. The hidden sheet is not listed, cannot be addressed, and
-is left out of XLSX exports.
+after a rename), and a deleted cell becomes `#REF!`, as in sheets. A range that loses rows or columns gets
+shorter, also at its edge, and becomes `#REF!` only when nothing of it is left. Undoing the deletion
+brings the formula back as it was: when moving the cells back does not give its text again, the undo
+step keeps it. That is so for a deleted cell, for a range that lost some, and for a cell that another
+one was pasted over. A formula on a deleted sheet waits as it was and does not follow the cells it
+reads. If they moved in between, or their sheet was renamed or replaced, undo is refused and says so
+([Undo](COLLABORATION.md#undo)). Up to 0.7.0 such a formula followed the cells in part. When a step of
+that time brings it back, its ranges are taken from the hidden sheet, which followed them, and undo is
+refused when nothing tells which single cell it read. Deleting a sheet whose cells table formulas read is
+refused with the columns that read it, and so is undoing the step that added such a sheet. The hidden
+sheet is not listed, cannot be addressed, and is left out of XLSX exports.
 
 **What a change reaches.** A sheet change that gives a read cell a new value changes the data
 revision of the tables whose formulas read it; a new value type also changes their structure,

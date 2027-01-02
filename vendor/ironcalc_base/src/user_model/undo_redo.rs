@@ -438,6 +438,10 @@ impl<'a> UserModel<'a> {
                     worksheet.state = old_data.state.clone();
                     worksheet.color = old_data.color.clone();
                     worksheet.merged_cells = old_data.merged_cells.clone();
+                    // Alephgrid patch: everything else that the sheet had comes back as well.
+                    worksheet.comments = old_data.comments.clone();
+                    worksheet.conditional_formatting = old_data.conditional_formatting.clone();
+                    worksheet.links = old_data.links.clone();
                     worksheet.shared_formulas = old_data.shared_formulas.clone();
                     self.model.reset_parsed_structures();
 

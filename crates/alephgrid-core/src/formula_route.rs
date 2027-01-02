@@ -277,6 +277,73 @@ impl Places {
         out
     }
 
+    /// The columns (`None`: any) that the result of a formula goes by, both in lower case. Unlike
+    /// [`Self::columns_read`], of a VLOOKUP or an INDEX with a written column number only that column, and the
+    /// one with the keys. Where a Table is read by address and is sorted or filtered, or the formula goes by the
+    /// records shown, any column can decide which row it gets.
+    pub(crate) fn columns_taken(&self, formula: &str) -> Vec<(String, Option<String>)> {
+        fn numbered(e: &Expr, out: &mut Vec<(Span, Vec<usize>)>) {
+            match &e.kind {
+                ExprKind::Unary { expr, .. } => numbered(expr, out),
+                ExprKind::Binary { left, right, .. } => {
+                    numbered(left, out);
+                    numbered(right, out);
+                }
+                ExprKind::Call { name, args } => {
+                    let column = match args.get(2).map(|a| &a.kind) { Some(ExprKind::Number(n)) if *n >= 1.0 => Some(*n as usize), _ => None };
+                    // Only for cells named right there, not for what another function makes of them.
+                    let plain = |a: &Expr| matches!(a.kind, ExprKind::Table { .. } | ExprKind::Columns { .. } | ExprKind::Range(_));
+                    match (name.as_str(), column) {
+                        ("VLOOKUP", Some(n)) if plain(&args[1]) => out.push((args[1].span, vec![1, n])),
+                        ("INDEX", Some(n)) if plain(&args[0]) => out.push((args[0].span, vec![n])),
+                        _ => {}
+                    }
+                    args.iter().for_each(|a| numbered(a, out));
+                }
+                _ => {}
+            }
+        }
+        let refs = crate::table_formula::references(formula).unwrap_or_default();
+        let mut numbers = Vec::new();
+        if let Ok(known) = parsed(formula) {
+            numbered(&known.ast, &mut numbers);
+        }
+        let mut out: Vec<(String, Option<String>)> = Vec::new();
+        for r in &refs {
+            let (Reference::Own { span, .. } | Reference::Column { span, .. } | Reference::Table { span, .. } | Reference::Cell { span, .. } | Reference::Range { span, .. } | Reference::Columns { span, .. }) = r;
+            let wanted = numbers.iter().find(|(s, _)| s.start <= span.start && span.end <= s.end);
+            let few = wanted.zip(self.one_table(r)).and_then(|((_, numbers), (table, columns))| {
+                numbers.iter().map(|n| Some((table.to_lowercase(), Some(columns.get(n - 1)?.to_lowercase())))).collect::<Option<Vec<_>>>()
+            });
+            out.extend(few.unwrap_or_else(|| self.columns_read(std::slice::from_ref(r))));
+        }
+        let read = self.reads(formula, None);
+        if read.addressed {
+            out.extend(self.tables.iter().filter(|t| !t.view.is_identity()).map(|t| t.table.to_lowercase()).filter(|t| read.tables.contains(t)).map(|t| (t, None)));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The Table and its columns that a reference stands for, when it is nothing but columns of one Table.
+    fn one_table(&self, r: &Reference) -> Option<(&str, &[String])> {
+        let called = |name: &str| self.tables.iter().find(|t| t.table.eq_ignore_ascii_case(name));
+        match r {
+            Reference::Table { table, .. } if self.is_table(table) => called(table).map(|t| (t.table.as_str(), &t.columns[..])),
+            Reference::Columns { table, first, last, .. } => {
+                let t = called(table)?;
+                let place = |name: &str| t.columns.iter().position(|c| c.eq_ignore_ascii_case(name));
+                let (a, b) = (place(first)?, place(last)?);
+                Some((&t.table, &t.columns[a.min(b)..=a.max(b)]))
+            }
+            _ => match self.split(&self.address(r)?).as_slice() {
+                [Stretch { first, last, table: Some(t) }] => Some((&t.table, &t.shown[(first - t.column) as usize..=(last - t.column) as usize])),
+                _ => None,
+            },
+        }
+    }
+
     /// What the formula of the cell `at` reads, for deciding when to compute it again.
     pub(crate) fn reads(&self, formula: &str, at: Option<&CellRef>) -> Reads {
         let refs = crate::table_formula::references(formula).unwrap_or_default();
@@ -361,28 +428,28 @@ fn ranges_of(formula: &str) -> Vec<RangeRef> {
     crate::table_formula::references(formula).unwrap_or_default().into_iter().filter_map(|r| match r { Reference::Range { range, .. } => Some(range), _ => None }).collect()
 }
 
+/// The range in each part of a [`tracker`]. `None` where it is gone, or one of its edges is
+/// (`ROWS(#REF!:$B$4)`): what the other edge says is not enough to go by.
+fn parts_of(tracker: &str) -> Vec<Option<RangeRef>> {
+    let mut quoted = false;
+    let parts = tracker.strip_prefix('=').unwrap_or_default().split(|c| {
+        quoted ^= c == '\'';
+        c == '+' && !quoted
+    });
+    parts.filter(|part| !part.is_empty()).map(|part| match parse_cell(&format!("={part}"), None).ok()?.kind {
+        ExprKind::Call { args, .. } => match &args.first()?.kind {
+            ExprKind::Range(r) => Some(r.clone()),
+            ExprKind::Cell { cell, .. } => Some(cell_range(cell)),
+            _ => None,
+        },
+        _ => None,
+    }).collect()
+}
+
 /// Where a formula's ranges are now, from what its [`tracker`] became; `None` when that is
 /// not this formula's tracker.
 pub(crate) fn tracked(formula: &str, tracker: &str) -> Option<Vec<Option<RangeRef>>> {
-    fn walk(e: &Expr, out: &mut Vec<Option<RangeRef>>) {
-        match &e.kind {
-            ExprKind::Binary { left, right, .. } => {
-                walk(left, out);
-                walk(right, out);
-            }
-            ExprKind::Call { args, .. } => out.push(match args.first().map(|a| &a.kind) {
-                Some(ExprKind::Range(r)) => Some(r.clone()),
-                Some(ExprKind::Cell { cell, .. }) => Some(cell_range(cell)),
-                _ => None,
-            }),
-            _ => out.push(None),
-        }
-    }
-    let was = ranges_of(formula);
-    let mut now = Vec::new();
-    if let Ok(e) = parse_cell(tracker, None) {
-        walk(&e, &mut now);
-    }
+    let (was, now) = (ranges_of(formula), parts_of(tracker));
     if now.len() != was.len() {
         return None;
     }
@@ -1028,6 +1095,8 @@ pub(crate) struct Router<'a, 'b> {
     cheap: Cell<bool>,
     /// Refuse what one shared scan cannot answer (see [`Router::batched`]).
     shared_only: Cell<bool>,
+    /// Write a number that INDEX finds into the formula. Only beside operators where that changes nothing.
+    inline_index: Cell<bool>,
     memo: RefCell<HashMap<String, Found>>,
     asked: RefCell<BTreeMap<(Source, bool), BTreeSet<Ask>>>,
     #[allow(clippy::type_complexity)]
@@ -1061,6 +1130,7 @@ impl<'a, 'b> Router<'a, 'b> {
             collecting: Cell::new(false),
             cheap: Cell::new(false),
             shared_only: Cell::new(false),
+            inline_index: Cell::new(false),
             memo: Default::default(), asked: Default::default(), points: Default::default(), infos: Default::default(), counts: Default::default(), views: Default::default(), still: Default::default(), generations: Default::default(),
             layout: RefCell::new(layout), made: Default::default(), scans: Cell::new(0), links: Default::default(), checks: crate::reads::Build::new(),
         }
@@ -1172,8 +1242,10 @@ impl<'a, 'b> Router<'a, 'b> {
         let Ok(known) = parsed(formula) else { return Ok(None) };
         let f = Formula { chars: formula.chars().collect(), slot, at, points: Default::default(), blocks: Default::default(), cells: Cell::new(0) };
         self.shared_only.set(true);
+        self.inline_index.set(!differs_by_engine(&known.ast));
         let out = self.reduce(&f, &known.ast, &Around::default());
         self.shared_only.set(false);
+        self.inline_index.set(false);
         match out {
             Err(Stop::Fail(e)) => Err(e),
             Err(Stop::Refuse(_)) => Ok(None),
@@ -1829,6 +1901,9 @@ impl<'a, 'b> Router<'a, 'b> {
                 let position = t.source.start + n - 1 - t.header as u64;
                 return Ok(Some(match self.cell(&t.source.table, t.source.all, position, &column)? {
                     None => self.pending(span),
+                    // Where only arithmetic is left, a number is a number: the cells beside it stay with the
+                    // sheet engine, and a data table can try other values in them.
+                    Some(v @ CellValue::Number(_)) if self.inline_index.get() => self.known(f, v, span),
                     Some(v) => self.point(f, v, span),
                 }));
             }
@@ -2514,6 +2589,17 @@ fn arithmetic(e: &Expr) -> bool {
     }
 }
 
+/// Whether a formula has something that the sheet engine and SQL do not do alike: a power that is too large, a
+/// very large or small number as text, and OR and AND with an error after the deciding value.
+fn differs_by_engine(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Binary { op, left, right } => matches!(op, BinaryOp::Pow | BinaryOp::Concat) || differs_by_engine(left) || differs_by_engine(right),
+        ExprKind::Unary { expr, .. } => differs_by_engine(expr),
+        ExprKind::Call { name, args } => matches!(name.as_str(), "OR" | "AND") || args.iter().any(differs_by_engine),
+        _ => false,
+    }
+}
+
 fn contains_opaque(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Opaque => true,
@@ -2551,4 +2637,28 @@ fn grouped(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_follow_their_tracker() {
+        const FORMULA: &str = "=SUM(Goods[x],Plan!$A$3:A5)+SUM('a+b'!C1:C4)";
+        const LAST: &str = "ROWS('a+b'!$C$1:$C$4)";
+        let now = |tracker: &str| -> Option<Vec<String>> {
+            let now = tracked(FORMULA, tracker)?;
+            Some(now.into_iter().map(|r| r.map_or_else(|| "gone".into(), |r| r.text())).collect())
+        };
+        assert_eq!(tracker(FORMULA).unwrap(), format!("=ROWS(Plan!$A$3:$A$5)+{LAST}"));
+        assert_eq!(now(&format!("=ROWS(Plan!$A$4:$A$6)+{LAST}")).unwrap(), ["Plan!$A$4:A6", "'a+b'!C1:C4"]);
+        // All of it was deleted, or one edge. The other one does not say where the range is then.
+        for lost in ["ROWS(#REF!)", "ROWS(#REF!:$A$3)", "ROWS(Plan!$A$3:#REF!)"] {
+            assert_eq!(now(&format!("={lost}+{LAST}")).unwrap(), ["gone", "'a+b'!C1:C4"], "{lost}");
+        }
+        // The tracker of another formula.
+        assert_eq!(now("=ROWS(Plan!$A$4:$A$6)"), None);
+        assert_eq!(now(""), None);
+    }
 }

@@ -55,6 +55,18 @@ fn exists(conn: &Connection, table: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
+/// The calculated columns of the Table that waits for step `step`, with their formulas in the language
+/// of the sheets.
+pub(crate) fn formulas_kept(conn: &Connection, step: u64) -> Result<Vec<(String, String)>> {
+    let columns = side_table(step, "t_columns");
+    if !exists(conn, &columns)? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(&format!("SELECT name, formula FROM main.{} WHERE language = 'sheet' AND formula IS NOT NULL", ident(&columns)))?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<duckdb::Result<_>>()?;
+    Ok(rows)
+}
+
 fn waits(table: &str, step: u64) -> String {
     format!("its table {table:?} is ordinary cells since change {step}")
 }
@@ -116,7 +128,7 @@ impl Workbook {
         // Another Table may take the name: the earlier steps wait under the hidden one.
         self.conn.execute("UPDATE _rf_undo SET table_name = ? WHERE table_name = ?", params![away, table])?;
         crate::steps::table_waits(&self.conn, table, &away, step, Some(&waits(table, step)))?;
-        self.after_commit.push(AfterCommit::ForgetTable(table.to_string()));
+        self.once_committed(AfterCommit::ForgetTable(table.to_string()));
         self.derived_sheets = true;
         crate::labelpast::renamed(&self.conn, &[table])?;
         crate::labelpast::arrived(&self.conn, home.sheet_id)?;
@@ -129,9 +141,10 @@ impl Workbook {
         if storage::user_tables(&self.conn)?.iter().any(|t| t.eq_ignore_ascii_case(table)) {
             bail!(Conflict::values(format!("{what}: another table is called {table:?} now; nothing was changed")));
         }
-        let sheet = self.sheets().index_of(kept.sheet);
-        let Some(sheet) = sheet else { bail!(Conflict::moved(format!("{what}: the sheet of its table {table:?} was deleted since; nothing was changed"))) };
-        self.expect_unlocked(sheet).map_err(|e| e.context(what.to_string()))?;
+        if !self.sheets().sheet_ids().contains(&kept.sheet) {
+            bail!(Conflict::moved(format!("{what}: the sheet of its table {table:?} was deleted since; nothing was changed")));
+        }
+        self.expect_unlocked_by_id(kept.sheet).map_err(|e| e.context(what.to_string()))?;
         let away = side_table(step, "t");
         if !exists(&self.conn, &away)? {
             bail!("{what}: its table was not kept");
@@ -149,7 +162,7 @@ impl Workbook {
         storage::update_table(&self.conn, table, None, None)?;
         self.check_table_room(table)?;
         crate::labelpast::renamed(&self.conn, &[table])?;
-        self.after_commit.push(AfterCommit::ForgetTable(table.to_string()));
+        self.once_committed(AfterCommit::ForgetTable(table.to_string()));
         self.derived_sheets = true;
         Ok(())
     }

@@ -1221,6 +1221,10 @@ fn cache_suffix(cache: &crate::external::ResultCache, volatile: bool) -> String 
 }
 
 pub(crate) fn test_definition(source_conn: &Connection, definition: &FunctionDefinition, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<FunctionTestResult>> {
+    test_as_defined(source_conn, definition, cancel).map_err(crate::sql::without_extensions)
+}
+
+fn test_as_defined(source_conn: &Connection, definition: &FunctionDefinition, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<FunctionTestResult>> {
     let mut definition = definition.clone();
     definition.name = definition.name.to_uppercase();
     let definition = &definition;
@@ -1354,6 +1358,10 @@ const SQL_BATCH_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 /// for each call, in order. They run in a database of their own that holds no data of the
 /// workbook, so this needs no lock and a call can read nothing but its arguments.
 pub fn run_sql_calls(items: &[WorkbookFunction], name: &str, calls: &[PendingCall], cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Vec<CallResult>> {
+    sql_calls_run(items, name, calls, cancel).map_err(crate::sql::without_extensions)
+}
+
+fn sql_calls_run(items: &[WorkbookFunction], name: &str, calls: &[PendingCall], cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Vec<CallResult>> {
     let conn = scratch_database()?;
     for v in ordered(items)?.iter().filter(|v| v.definition.kind == FunctionKind::Sql) {
         check_sql_definition(&conn, &v.definition)?;
@@ -1394,7 +1402,7 @@ pub fn run_sql_calls(items: &[WorkbookFunction], name: &str, calls: &[PendingCal
             out[i] = Some(match r {
                 Ok(v) => sql_result(v),
                 Err(_) if late() => slow(),
-                Err(e) => CallResult::error("#VALUE!", e.to_string().lines().next().unwrap_or_default().chars().take(300).collect::<String>(), false),
+                Err(e) => CallResult::error("#VALUE!", crate::sql::without_extensions(e.into()).to_string().lines().next().unwrap_or_default().chars().take(300).collect::<String>(), false),
             });
         }
     }
@@ -1490,10 +1498,11 @@ mod tests {
         assert_eq!((load.as_str(), install.as_str()), ("false", "false"));
     }
 
-    /// Neither is built in. Before, the error named the folder of the server where an extension would be.
+    /// Neither is built in, and nobody can add one. The error names what is missing, and neither a folder of the
+    /// server nor commands that would be refused.
     #[test]
     fn a_sql_function_that_needs_an_extension_fails_at_once() {
-        for (source, missing) in [("CAST(value AS VARCHAR) COLLATE de", "collation with name \"de\""), ("CAST(value AS INET)", "type with name \"inet\"")] {
+        for (source, missing) in [("CAST(value AS VARCHAR) COLLATE de", "\"de\""), ("CAST(value AS INET)", "\"inet\"")] {
             let definition = FunctionDefinition {
                 name: "NEEDS_MORE".into(),
                 kind: FunctionKind::Sql,
@@ -1509,11 +1518,14 @@ mod tests {
             let started = std::time::Instant::now();
             let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
             let clear = |why: String| {
-                assert!(why.to_lowercase().contains(missing) && why.contains("is not in the catalog"), "{source}: {why}");
+                assert!(why.to_lowercase().contains(missing) && why.contains("not available in Alephgrid"), "{source}: {why}");
+                assert!(!["INSTALL", "LOAD", "extension"].iter().any(|word| why.contains(word)), "{source} tells people to do what they cannot: {why}");
                 assert!(!why.contains(".duckdb") && (home.is_empty() || !why.contains(&home)), "{source} shows a folder of the server: {why}");
             };
             let wb = crate::Workbook::open_in_memory().unwrap();
             clear(format!("{:#}", test_definition(&wb.conn, &definition, &Default::default()).unwrap_err()));
+            let query = format!("SELECT {source} FROM (SELECT '1.2.3.4' AS value)");
+            clear(format!("{:#}", wb.run_query(&query, &[], 5).unwrap_err()));
 
             let version = FunctionVersion { version: 1, definition, adapter: ADAPTER.into(), duckdb_version: String::new(), dependencies: Default::default(), runtime: None };
             let item = WorkbookFunction { name: "NEEDS_MORE".into(), pinned: 1, versions: vec![version] };

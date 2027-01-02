@@ -6,6 +6,238 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Changed
+
+- **The import of a Parquet or Arrow file can use every thread.** The rows take their ids from the file's own row
+  numbers, and the Table is the same as before. This also holds for the first read of a linked Table. One thread does
+  the work, as before, when the file has one row group, when the row groups are large for the memory limit, or when a
+  column of the file is named `file_row_number`. The step that reads an Arrow file first still uses one thread.
+  An import that runs out of memory with every thread is tried once more with one. The first read of a linked Table
+  and an agent's import from a data lake are not tried again: they are refused.
+  Measured is the step that makes the Table, the middle of three runs. On a laptop with 8 cores and 8 GB, in a
+  development build: 2 million rows of 7 columns took 0.43 s before and 0.10 s now with 8 threads, and 0.50 s and
+  0.16 s with 4. On a large machine, in the database's own command line and not in Alephgrid: 100 million rows took
+  129 s before, 38 s with 4 threads and 22 s with 8. A file with very many columns gains less, or nothing when the
+  memory limit is small. With very small row groups as well, it can take a little longer than before: about 2 s more
+  in an import of 17 to 18 s, for 1,000 columns in 200 row groups of 2,048 rows.
+- **Exporting a big Table no longer sorts it when its rows lie in the right order already.** Such an export needs no
+  temporary disk space for a sort. It can still use some when memory is short. The file holds the same rows in the
+  same order as before. This is for downloads of a Table without a sort or filter, and for publishing a Table to a
+  lake. Each export checks the order first. It still sorts if rows were inserted between others, if a delete between
+  others was undone, or if the Table has a lookup or a formula that reads other rows.
+  Measured on a laptop with 8 cores and 8 GB, in a development build. With 2 million rows, the middle of six runs,
+  Parquet took 0.10 s both ways, and CSV 0.26 s in place of 0.41 s. The check took 0.02 s. With little memory the gain
+  is larger. A Table of 800,000 rows of long text, with 256 MiB for the database and two threads, took about two
+  thirds of the time, as Parquet and as CSV. With 192 MiB the export with the sort failed in 7 of 20 runs, and the one
+  without it in none of 20.
+  With 1 billion rows only the database alone was timed, not Alephgrid: from its own command line, in a slightly newer
+  version with its own default settings, on a large machine (16 processors, 100 GB of memory for it). Parquet took
+  100 s and about 53 GB of memory, in place of 342 s and more than 90 GB. CSV took 174 s, and failed each time with the
+  sort. A simpler form of the check took 4 s and 2 GB there. The one in this version was not timed at that size.
+
+### Fixed
+
+- **A CSV file for spreadsheet applications holds the rows in the right order** (#490). In an export of more than
+  122,880 rows with a text column (`csv_excel`), blocks of rows could change places, with or without a sort. The
+  rows themselves were right. Other formats were not affected.
+- **A file or query with a column named `_rf_id` keeps its row order.** The Table was ordered by the values of that
+  column, or the import was refused when they were text. A Table that was made this way before keeps its order;
+  import the file again to get the right one.
+- **Stopping one read could stop another person's read.** When somebody cancelled a query, closed the page or
+  ran out of time, another read of the same workbook could stop with it. Key figures then came back without a
+  value, evidence for a change was shown as not checked, or an agent's tool call failed for no reason. Now
+  only the read that was meant stops. The same could happen to a change that the server made itself, such as
+  storing results of functions, and is fixed too. All reads now wait in one line. So opening, sorting or
+  filtering a Table, a query, an export, totals and find no longer start while the workbook is being copied,
+  its key figures or the evidence of a change are worked out, or missing function results are searched for.
+  They wait until that has ended. Opening the workbook does not wait for it. An agent that lists its workbooks
+  still gets the others when one is too busy to answer. When 192 requests of people, or 192 reads of agents,
+  wait in the whole server, the next one is told to try again shortly.
+- **What-if tools no longer show numbers that did not follow the value they stand for** (#443). Goal seek, data
+  tables, scenario reports and the solver try values on a copy of the sheets. There, what a formula takes from a
+  Table kept its present value. So a result that depends on the tried cell through a Table was wrong, with no mark.
+  Now goal seek, the solver and a new data table refuse such a result and name the cell. A scenario report says
+  `not worked out` and why. A data table that you already have keeps its numbers, marked as out of date, and the list of
+  data tables gives the reason. This version also marks such data tables of earlier versions when you open the workbook.
+  The same goes for results of another data table and for the cells of a pivot table. A formula over a Table and a
+  pivot table that go by a marked result of a data table are marked now too, and so is what reads them. The
+  advanced filter refuses a criteria formula that reads a Table: it compared with an error or with empty cells.
+- **Goal seek says when its time was up.** After ten seconds it stops. It then said *No answer was found*, as if
+  there were none, which a slow computer or a large workbook could bring about. Now it says that there may be one.
+- **Data tables and pivot tables that read each other follow in one change, however many there are** (#446). A pivot
+  table over the results of a data table showed the numbers from before the last change, with no mark, until
+  something else changed. So did the later ones in a row of more than four pivot tables.
+- **A data table follows every cell that its formula goes by.** It kept old numbers, with no mark, when the cell stood
+  beside a total over a Table, as `D2` in `=SUM(big[amount])*D2`, or was reached with `INDIRECT` or `OFFSET`. A data
+  table with one of these two functions on the way is now worked out again with every change.
+- **A pivot table over a Table follows when the Table changes twice in one step.** A calculated column can read a cell
+  that goes by another pivot table or a data table. Then the pivot table kept an old total, with no mark. This was
+  wrong in 0.7.0 and before as well.
+- **A data table or pivot table that reads its own numbers is marked as out of date.** Its numbers grew
+  with every change, with no mark. It follows again when the formulas allow it.
+- **A SQL function or query that needs something Alephgrid does not have says so.** It told you to install an
+  extension of the database, which nobody can do here.
+- **A deleted sheet that you bring back with Undo has its formulas again** (#450). Formulas over Tables
+  that read a cell of their own sheet came back as `#REF!`, even when you pressed Undo at once, and the
+  address was lost. The same happened when you deleted rows, columns or cells that such a formula reads, or
+  pasted a cell over one, also in calculated columns. Now each formula comes back as it was, with its result.
+  This is so after Redo and another Undo, and when the workbook was closed in between. Web addresses on the
+  cells of a deleted sheet come back too.
+  - What an earlier version deleted comes back with the `#REF!` that the formulas have by then: those of a deleted
+    sheet, and those that read deleted rows, columns or cells.
+  - When an earlier version deleted the first or last row or column of a range that a formula over a Table reads,
+    the formula kept its address and showed an error, and Undo put it on other cells. Now Undo is refused, also
+    when the formula was moved since. The message names the cell and says how to get both back.
+  - When you delete the first or last row or column of a range that a formula over a Table reads, the range gets
+    shorter, and Undo makes it whole again. Before, the formula kept the old address and could show a wrong
+    number later, with no mark. (#454)
+  - Undo of the step that added a sheet is refused when formulas over Tables on other sheets read that sheet,
+    as deleting it is. The message names them.
+- **Undo no longer brings back a formula that reads other cells than before** (#433). This happened when rows,
+  columns or cells moved between a change and its Undo, or when a sheet was renamed or replaced: the formula
+  came back with its old address and showed a wrong number with no mark. It could happen with the formulas of
+  a deleted sheet, with a calculated column that was deleted, changed or made values, and with named ranges.
+  Now Undo is refused then and changes nothing. The message names the sheet and the later change, for example:
+  "rows, columns or cells of “Report” were moved since (“insert rows”), and formulas on “Calc” read them".
+  Undo that change first. This holds for steps that were made in earlier versions as well, with one exception
+  that is named below.
+  - The same wrong number appeared when you deleted a sheet, gave another one its name, and undid both. The
+    formulas that had read the deleted sheet read the other one from then on. Now they wait for the deleted
+    sheet again, and read it when it is back. If one of them was changed since, Undo of the new name is refused.
+  - When a deleted sheet cannot come back because another one has its name, the message names the step to undo
+    first. If you rename the other sheet by hand instead, formulas that say this name go on reading that sheet.
+    The sheet does not come back either when another one had its name since, was deleted too, and formulas may
+    have read that one or were entered for it.
+  - **Steps of earlier versions say less.** They do not say which formulas named a sheet before it got its name,
+    or which formulas over a Table read a cell before another one was pasted over it. This version looks for
+    that in the other undo steps, and refuses when they do not tell. The exception: a formula named a sheet that
+    was never there, or that was deleted more than 200 steps ago, and then an earlier version gave another sheet
+    that name. If you undo that here, the formula goes on reading the other sheet.
+  - A deleted sheet comes back also when the tab on its left was deleted since.
+- **Undo and Redo work on hidden sheets** (#435). A change of a Table on a hidden sheet could not be undone:
+  the answer was "unknown sheet 0". Now Undo and Redo do the same there as on a sheet that is shown, and refuse
+  the same with the same words. Hiding or showing a sheet stands in the way only of an earlier hide or show of
+  that sheet. A sheet that Redo brings back is hidden or shown as it was before.
+  - An editor could change what is kept beside the cells of a locked sheet, such as its notes, rules and
+    charts, while that sheet was hidden. Now the lock holds for hidden sheets as well.
+  - In a workbook with a lock on any sheet, typing into a cell that a Table on a hidden sheet reads was refused
+    with "unknown sheet". So were other changes of that Table. Now they go through.
+- **A sheet that you moved goes back with Undo.** Undo was refused when you had typed the first formula over a
+  Table in the workbook since, and then no earlier change could be undone either.
+- **A change made while the server closes an unused workbook is saved** (#439). The server closes a workbook
+  that was not used for a while, or when it needs room for another one. A change made at that moment could be
+  lost, after 30 seconds on a team server and after 60 minutes on your own computer, and the panel still said
+  "Everything is saved". Now the page opens the workbook again by itself and saves the change. If somebody
+  else changed the cell of a value you typed meanwhile, the page says so and offers *Overwrite*. If the page
+  cannot connect for 90 seconds (60 minutes on your own computer), also because the computer slept, it says
+  "Not saved" and what was lost, and the panel no longer says that everything is saved. With nothing to save,
+  the workbook stays closed until you use it, as before.
+  - What you typed in a cell and did not finish stays there. The panel says that it is not saved yet, and after
+    *Open again* you go on in the same cell. Before, it could be lost, and the panel said "Everything is
+    saved".
+  - A formula that was still being checked when the connection was lost, for any reason, is now checked again
+    when the page is connected, and then saved. One that cannot be read is not saved: it is back in its cell,
+    with the reason. Before, a message appeared and the formula was gone.
+  - An entry that comes back to you to be corrected remembers what its cell showed when you typed it, and
+    where the cell was. If somebody else changed the cell since, the page asks before it replaces that. If rows
+    or columns were moved since, a note says so. Before, the corrected entry could replace their value or land
+    in another row, also when the connection was never lost.
+- **What waited behind a lost change no longer replaces what somebody else entered** (#449).
+  A change that cannot be sent in time is lost, as before. But what you did after it was still done: a fill
+  copied the cell without your value over what somebody else had entered meanwhile, a row was deleted together
+  with their new value, and Undo took back an older step. Then the page said "Saved". Now a fill, a paste of
+  copied cells, a format, rows and columns that you put in or delete, a change of the sheets, Undo and Redo are
+  lost together with the change before them. Values that you typed are still saved, unless somebody else
+  changed their cells. A value that you typed into the cell of the lost one, or after an Undo that was lost, is
+  not saved at once: a note gives it back to you, and you can enter it again.
+  - The message, the status and the panel name everything that was lost. The page says "Not saved" until
+    something is saved that you changed after the loss.
+  - Rows and columns that you put in or delete wait until the values that you typed before are saved. Before,
+    such a value could land in another row.
+- **A command is for what you saw when you gave it** (#456). While a menu was open, or while an entry made
+  before was still being saved, somebody else could put in, delete or move rows or columns. *Delete row*,
+  *Clear contents*, *Insert row above*, *Delete column* and other commands then changed what had come to that
+  place. A record that somebody else had just added could be deleted in place of the one you chose. Now the page
+  remembers what was there when you pressed the key or opened the menu. Records of a Table are found wherever they
+  are by then. When ordinary cells were moved meanwhile, nothing is changed, and the page says so.
+  - A paste of cells that you cut could move other cells, when rows or columns of the sheet had been moved since.
+    Now the page asks you to cut them again. *Cut* after a copy that did not succeed no longer moves the cells of
+    the copy before it.
+- **What the page has not read yet is not replaced without a question** (#458). After you open a sheet or go to
+  a far cell, its cells are "loading" for a moment. What you typed, pasted or filled there at once replaced
+  whatever the cells held, also what somebody else had just entered, and *Delete* cleared it. Now the page knows
+  what it read last in each cell. If somebody else changed the cell since, or if it is not empty and was never
+  on your screen, nothing is changed. The page says so and offers *Overwrite*. It does not ask about a value that
+  you entered there yourself. It does ask when your own sort, *Remove duplicates* or the Undo of a paste brought
+  something into the cell that you have not seen there.
+  - When several values that you typed in a row cannot be saved, the page asks about the first one. The others
+    are kept in a note, and you can enter them again. So is the value of a question that you do not answer, when
+    another message takes its place or after 16 seconds. Before, all these values were lost. *Close* gives the
+    value up. If you leave the workbook while the question is there, the page asks first.
+  - The question goes when you enter something else in its cell. Before, it stayed, and *Overwrite* then put the
+    older value over the newer one.
+  - *Undo* and *Redo* that you press while a typed value, *Delete*, a paste or a fill is still being saved are for
+    that change. When it is refused, they do nothing and say so. They do not take back something older.
+  - After *Overwrite* the keyboard is in the cells again. Before, what you typed next went nowhere.
+
+### Faster
+
+- **The first page of a large Table with deleted or inserted rows comes sooner.** To find a row by its place,
+  Alephgrid needs to know how many rows stand before each part of the Table. It sorted the whole Table for that. Now
+  it counts. Windows that ask for the same Table at once share one count. Adding rows at the end, and
+  editing a cell or deleting rows that are named by their record, no longer need it. An edit that names rows by
+  their place, as an agent's does, still does.
+  Measured on a laptop with 8 cores and 8 GB, in a development build, with one row deleted from the middle of the
+  Table and no place known yet. The middle of five runs, before and now:
+
+  | Rows | First page | Edit of a cell | One row added at the end |
+  |---|---|---|---|
+  | 2 million | 21 ms, 8 ms | 36 ms, 20 ms | 38 ms, 23 ms |
+  | 20 million | 132 ms, 32 ms | 147 ms, 22 ms | 150 ms, 32 ms |
+  | 50 million | 322 ms, 65 ms | 400 ms, 25 ms | 373 ms, 41 ms |
+
+  The memory it takes was not measured there. An early form of the database statement behind it was also timed on a
+  large machine with 16 processors, with the database alone and not in Alephgrid. 100 million rows took 980 ms
+  before and 230 ms now. 1 billion rows took 8.93 s and 26.7 GB before, and 2.20 s and 2.3 GB now.
+  Later pages are not faster than before.
+
+### Known issues
+
+- A data table or pivot table that reads its own results through `INDIRECT` or `OFFSET`, with a random number such
+  as `RAND` on the way, is not marked, and its numbers change with every edit. (#476)
+- A data table or pivot table with `INDIRECT` or `OFFSET` on the way can keep older numbers, marked as out of date,
+  although it could follow: a data table beside a pivot table whose source also uses one of them, and a pivot table
+  over a random number that is read through `INDIRECT`. (#478)
+- When somebody else sorts ordinary cells while you have a menu open, the page does not notice it. *Delete row*
+  then deletes the row that stands in that place now. (#481)
+- A paste, a fill or a move of cells replaces what somebody else enters in its cells at the same moment, without a
+  question. Undo brings it back. (#482)
+- *Remove duplicates*, *Split text to columns* and *Group rows* go by the place that you had selected. When somebody
+  else puts in, deletes or moves rows or columns before they are done, they change the cells, or group the rows,
+  that stand there now. (#473)
+- After a value is refused, the status can say "Saved" for a moment, until the message about it is there. (#483)
+- After you sort ordinary cells or press Undo, rows far down show their old values for a moment. What you type there
+  is not saved at once. The page asks, and says that somebody else changed the cell, although you did. What you
+  paste there replaces the value without a question. Undo brings it back. (#485)
+- *Undo* takes back an older change when you press it right after you entered a column name that is refused, or a
+  formula beside a Table, also one without a mistake. (#495)
+- When you enter a formula with a mistake, press Undo and type at once, what you type goes into the formula, which is
+  open again in its cell. (#496)
+- In 0.7.0 or 0.6.0 you deleted a sheet with a formula that reads a range of another sheet and a Table, and then gave
+  that other sheet the name of the deleted one. Undo of both here brings back the name, and refuses to bring back the
+  deleted sheet, as nothing in the file tells which of the two sheets the formula read. (#504)
+- In 0.7.0 or 0.6.0 you deleted the first or last row or column of a range that a formula over a Table reads, and the
+  formula shows an error. It can show a number again without Undo, from the cells that stand at the old address now,
+  with no mark: for example when the Table changes, when the sheet gets another name, or when the formula or its sheet
+  is deleted and comes back with Undo. Enter the formula again. (#454)
+- In 0.7.0 or 0.6.0 you deleted a sheet with a formula over a Table that reads a cell of another sheet, and then deleted
+  rows of that other sheet or put some in. When another formula over a Table reads a cell of that sheet too, Undo here
+  does not bring the deleted sheet back: "cells that formulas over Tables read were moved since (“delete rows”); nothing
+  was changed". There is no way around that after the upgrade. Undo it in the earlier version before you upgrade, and
+  check the formulas there. (#507)
+
+## 0.7.1-rc.1 - 2027-01-02
+
 ### Read before upgrading
 
 - **Back up first.** The storage format of workbooks stays at 14, so no copy is made at the first open. To go
@@ -15,6 +247,52 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   formulas. Where this version shows `#REF!` because the cell cannot be told, an earlier version can show a
   wrong number again. A change made there can also cost a formula over a Table on a hidden sheet the address of
   a cell it reads. Back in this version it shows `#REF!`, and you have to enter that address again.
+- **If a package manager installed Alephgrid, look where your workbooks are.** If there is an `alephgrid-data` in
+  the folder that holds the program, stop Alephgrid and move it to your home folder before you upgrade. The
+  package manager can delete it with the program. If your home folder has an `alephgrid-data` already, leave that
+  one there. Move the one beside the program to another place, and start Alephgrid with `--data-dir`. Do not mix
+  the two.
+
+- **Some formulas on sheets may have lost brackets, and this version cannot bring them back.** See the first
+  entry under Fixed. A workbook from 0.7.0 or earlier opens with the numbers it showed. But if the brackets are
+  gone from the file, the next change works out the formula without them, and the number can change.
+  **Look for these formulas** on your sheets, also in workbooks that were made from an imported file:
+  - a percent sign after a reference or a function that follows an operator, such as `=A1+B1%`, if you
+    meant `=(A1+B1)%`. The same with `-`, `*`, `/`, `^`, `&` and comparisons.
+  - `&` and a comparison together, such as `=A1&B1=C1`, if you meant `=A1&(B1=C1)`.
+  - two comparisons, such as `=A1<B1=C1`, if you meant `=A1<(B1=C1)`.
+  - `&` together with `+`, `-`, `*` or `/`, such as `=A1+B1&C1`, if you meant `=A1+(B1&C1)`.
+  - **in a workbook where cells were cut and pasted before**, on any sheet: also brackets after a minus, beside
+    `^`, and around a sum that is joined with `+` or `-`. Examples are `=10-A1-B1`, if you meant `=10-(A1-B1)`,
+    and `=A1+B1^2`, if you meant `=(A1+B1)^2`. These already show the wrong number.
+
+  If brackets are missing, type the formula again. It then keeps them. If the cut is still among the steps, Undo
+  brings them back too. Then cut again. Do not use Redo: it brings back the formulas without brackets.
+- **After you undo a step that was made before the upgrade, check the formulas it brings back.** An earlier
+  version may have recorded them without their brackets, and Undo then brings them back that way. For example,
+  `=(A1+B1)%` can come back as `=A1+B1%` and show 2.03 in place of 0.05. Type such a formula again. Steps that
+  you make in this version are not concerned.
+- **Some formulas may read the wrong cell, if you cut a block and pasted it over a part of its old place**, for
+  example one row or one column further. See the third entry under Fixed. This version cannot tell which
+  formulas these are. Look at the formulas in such a block, and correct the addresses that went too far.
+
+### What behaves differently
+
+- **New workbooks are no longer kept in a folder that a package manager deletes.** On Windows, a double-click on
+  the program starts it in the program's own folder, and its workbooks were kept there. A package manager can
+  delete that folder with the program, and every workbook in it. Now Alephgrid notices when it is started in a
+  folder of Scoop, winget, Homebrew, npm or a Python package manager such as uv or pipx. New workbooks then go to
+  `alephgrid-data` in your home folder, and Alephgrid says so. An `alephgrid-data` beside the program stays in
+  use, with a warning. Everywhere else nothing changes, also for a zip that you unpacked yourself
+  ([more](docs/OPERATIONS.md#where-workbooks-are-kept)).
+- **`alephgrid receipts export` reads `ALEPHGRID_DATA_DIR`**, as the server does. `--data-dir` still wins.
+- **The terminal is quieter on your own computer.** It no longer prints lines such as `allocation ready` for
+  every workbook. Warnings stay. To see all lines again, set `RUST_LOG=alephgrid=info`. Nothing changes on a
+  server with accounts.
+- **`docker-compose.yml` in the repository now opens port 7878 to the same computer only.** Before, every
+  computer on the network could reach it, without HTTPS. If yours is used from other computers, put HTTPS in
+  front of it, as [deploy/team](deploy/team/compose.yaml) does. If you move to deploy/team, you start with new,
+  empty volumes, and must [restore a backup](docs/OPERATIONS.md#restore) there.
 
 ### Security
 
@@ -25,6 +303,24 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Fixed
 
+- **A formula on a sheet keeps its brackets** (#457). In 0.7.0 and earlier, some brackets were left out when a
+  sheet was saved, and the formula then meant something else. With 2 in A1 and 3 in B1, `=(A1+B1)%` showed 0.05.
+  After a sheet was added it showed 2.03. The same happened after a restart and a change, after a row or a
+  column was put in, and in an exported or imported file. Nothing marked the wrong number. Two formulas that
+  differed only by such brackets could also show the same result at once. Concerned were a percent sign after
+  brackets, a comparison in brackets beside `&` or another comparison, and `&` in brackets beside `+`, `-`, `*`
+  or `/`. Now what is saved is read as the same formula. Brackets that change no number, as in `=A1+(B1+C1)`,
+  stay too.
+- **Cutting and pasting a cell no longer changes formulas that do not read it** (#459). In 0.7.0 and earlier it
+  took brackets out of formulas on every sheet of the workbook. `=10-(A1-B1)` became `=10-A1-B1` and went from
+  11 to 5, and `=(A1+B1)^2` became `=A1+B1^2`. Nothing marked it. Now a cut changes only the addresses of the
+  cells that moved. Undo of such a cut, if it is still among the steps, brings the formulas back.
+- **A block that is cut and pasted over a part of its old place keeps its formulas right** (#460). In 0.7.0 and
+  earlier, an address in the block could move twice. With `=F1*100` in H1, F1:H1 cut and pasted one column to the
+  right gave `=H1*100` and not `=G1*100`. That showed a wrong number with no mark, or `#CIRC!`. Now each address
+  moves once.
+- **A formula over a Table that fills several cells stays as it is when a cell is cut and pasted** (#451). It
+  showed `#ERROR!`. So did formulas with a list in braces, such as `=SUM({1,2,3})`.
 - **Hiding works again for every sheet: formulas on a hidden sheet are calculated like all others** (#393).
   The refusals of 0.7.0 are gone, also those of Undo and Redo. In 0.7.0 and earlier, a formula over
   a Table was not worked out again while its sheet was hidden. A cell on another sheet that showed the

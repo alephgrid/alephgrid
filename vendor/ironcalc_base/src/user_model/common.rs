@@ -19,6 +19,7 @@ use crate::{
         Alignment, ArrayKind, BorderItem, Cell, CellType, Col, Color, HorizontalAlignment,
         MergedCell, SheetProperties, SheetState, Style, Theme, VerticalAlignment,
     },
+    waiting::{Along, NameGiven},
 };
 
 use crate::user_model::history::{
@@ -727,6 +728,17 @@ impl<'a> UserModel<'a> {
         Ok(())
     }
 
+    /// Adds a sheet with this name (Alephgrid patch). [`UserModel::new_sheet`] and a rename would
+    /// give it another one first, and a formula that names a deleted sheet of that name would go
+    /// over to this one.
+    pub fn new_sheet_called(&mut self, name: &str) -> Result<(), String> {
+        let index = self.model.workbook.worksheets.len() as u32;
+        self.model.insert_sheet(name, index, None)?;
+        self.set_selected_sheet(index)?;
+        self.push_diff_list(vec![Diff::NewSheet { index, name: name.to_string() }]);
+        Ok(())
+    }
+
     /// Duplicates a sheet by index, placing the copy right after it and
     /// selecting it.
     ///
@@ -785,7 +797,10 @@ impl<'a> UserModel<'a> {
         if old_value == new_name {
             return Ok(());
         }
-        self.model.rename_sheet_by_index(sheet, new_name)?;
+        let given = self
+            .model
+            .rename_sheet_with(sheet, new_name, Along::References)?;
+        self.history.names_given.push(given);
         self.push_diff_list(vec![Diff::RenameSheet {
             index: sheet,
             old_value,
@@ -2510,6 +2525,12 @@ impl<'a> UserModel<'a> {
     pub(super) fn take_history(&mut self) -> Vec<DiffList> {
         self.history.redo_stack.clear();
         std::mem::take(&mut self.history.undo_stack)
+    }
+
+    /// What said the new name of a sheet before, for each name that a sheet got since the undo history was
+    /// last empty, in order. Given once, like [`UserModel::take_step`] (Alephgrid patch).
+    pub fn take_names_given(&mut self) -> Vec<NameGiven> {
+        std::mem::take(&mut self.history.names_given)
     }
 
     pub(super) fn evaluate_if_not_paused(&mut self) {

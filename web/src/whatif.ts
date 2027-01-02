@@ -11,13 +11,13 @@ import { dialogParts, el, FieldError, formErrors, openModal, toast } from "./ui"
 const inside = (a: CellArea, s: CellSpot) => s.row >= a.row && s.row < a.row + a.rows && s.column >= a.column && s.column < a.column + a.columns;
 
 export async function dataTableDialog(host: SheetHost): Promise<void> {
-  const sheet = host.sheet()!.index, tables = await host.rpc.call("sheet_data_tables", { sheet });
+  const { id, index: sheet } = host.sheet()!, tables = await host.rpc.call("sheet_data_tables", { sheet });
   const here = tables.find((t) => inside(t.area, host.cell())), block = here?.area ?? await host.block();
   const area = textInput(block ? areaText(block) : "", "A4:D10");
   const across = textInput(here?.row_input ? spotText(here.row_input) : "", "B1"), down = textInput(here?.column_input ? spotText(here.column_input) : "", "B2");
   const inputs = (t: DataTable) => [t.row_input && `top row into ${spotText(t.row_input)}`, t.column_input && `left column into ${spotText(t.column_input)}`].filter(Boolean).join(", ");
   const list = tables.length ? el("div", { class: "field" }, el("span", {}, "On this sheet"), el("ul", { class: "what-items" }, ...tables.map((t) => el("li", {},
-    el("span", { class: "what-item-text" }, el("strong", {}, areaText(t.area)), ` ${inputs(t)}${t.stale ? ". Needs recalculating" : ""}`))))) : null;
+    el("span", { class: "what-item-text" }, el("strong", {}, areaText(t.area)), ` ${inputs(t)}${t.reason ? `. Shows older results, ${t.reason}` : t.stale ? ". Needs recalculating" : ""}`))))) : null;
   const d = toolDialog(host, "Data table", "Shows what a formula gives for many values. Write the values along the top, the left side, or both, and the formula where they meet. The results follow every change.",
     here ? "Save" : "Fill the table", [
       cellsField(host, "Range", area, "With the values and the formula."),
@@ -27,7 +27,7 @@ export async function dataTableDialog(host: SheetHost): Promise<void> {
     ], async () => {
       const at = areaHere(host, area);
       const table: DataTable = { area: at, ...(across.value.trim() ? { row_input: spotHere(host, across) } : {}), ...(down.value.trim() ? { column_input: spotHere(host, down) } : {}) };
-      await host.rpc.call("sheet_data_table_set", { sheet, table });
+      await host.rpc.call("sheet_data_table_set", { sheet, table, layout: host.layout(id, at) });
       await host.changed();
       return `Data table ${areaText(at)} filled`;
     }, here ? { label: "Remove table", run: async () => {

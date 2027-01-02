@@ -107,7 +107,11 @@ gone. Each change is one undo step and survives reopening.
 stays where it was typed, in the cell or in the formula bar. A message beside it says what is wrong,
 and the caret moves there. Start
 with an apostrophe to enter the text as text. Input after a complete expression (`=1 2`) is an
-error.
+error. When the connection is lost before the server has answered, the page asks again once it is
+connected, and saves nothing before the answer. If it cannot connect in the time for which it keeps
+a change, the draft is back where it was typed, with a message that it is not saved. A draft remembers
+what its cell showed when it was typed, and where the cell was. So a corrected formula does not replace
+what somebody else entered meanwhile without a question, and is not saved in another row.
 
 **Error origins.** Selecting a cell that shows an error displays its message and, when it comes
 from another cell, that cell with a **Go to source** button (`#DIV/0!: Divide by 0 · comes from

@@ -163,7 +163,10 @@ impl Sheets {
         let names: Vec<(String, Option<u32>, String)> = m
             .get_defined_name_list()
             .into_iter()
-            .filter_map(|(name, scope, refers_to)| {
+            .zip(&m.get_model().workbook.defined_names)
+            // One of a sheet that was deleted stays as it was, for undo.
+            .filter(|((_, scope, _), kept)| scope.is_some() || kept.sheet_id.is_none())
+            .filter_map(|((name, scope, refers_to), _)| {
                 let text = if refers_to.starts_with('=') { refers_to } else { format!("={refers_to}") };
                 let after = formula_after(&text, "", &sheet_name, block)?;
                 Some((name, scope, after[1..].to_string()))

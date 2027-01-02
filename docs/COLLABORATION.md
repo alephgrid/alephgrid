@@ -39,13 +39,63 @@ A refusal is a `conflict` error and changes nothing: a request is all or nothing
 `moved: true` when what it addressed moved or is gone, so there is nothing to overwrite, only to
 refresh. Without `moved`, cells hold values the user did not see. The browser then refreshes,
 shows the other person's value and offers **Overwrite**, which resends the same change without
-its bases.
+its bases. It is still for the same rows: when rows or columns of the sheet were moved since, also by
+the same person, it is not saved, and a note says so. One such question is shown at a time. While it
+is there, the next typed values that are refused go to a note. So does the value of a question that
+nobody answers, because another message takes its place or 16 seconds have passed. **Close** gives the
+value up. The note keeps the newest value of each cell until it is entered or discarded, or until one
+that was entered later is saved in that cell. Then a question about the older one goes too. Who leaves
+the workbook while a value waits in the note or in a question is asked first.
 
 **Different cells never conflict**, even in the same row. **Area changes** (paste, fill, moving
 cells, find and replace, SQL `UPDATE`/`DELETE`) replace what is in their area when they run.
 They are refused if the area moved (`layout`, `generation`) but not because a cell inside it
 changed. Overwriting the area is what they are for, and the history and undo keep what they
 replaced.
+
+**A command is for what was on the screen when it was given.** The browser takes that once, at the key or the
+press, and for every menu when it opens (`web/src/aim.ts`): the sheet, its `layout`, the ids of the records in
+its rows, and what the cells held. A menu that stays open, a question in a dialog or an earlier entry that is
+still being saved changes nothing in it. So records are named by their ids, and positions go with the `layout`
+of that moment. A change that names a place of a sheet and has no `layout` to send is checked in the page before
+it goes. When the place cannot be told any more, nothing is sent and the person is told.
+
+**Cells that are not read yet.** When a sheet was just opened, or the person went far away from what was on the
+screen, its cells are "loading". The browser remembers what it read last in each cell, also of sheets that were
+left (`web/src/known.ts`), and sends that as the `base`. It shows none of it, because it may be out of date. A
+cell that was never read counts as empty.
+
+* When the server refuses such a change, the browser reads the cells and the history once. If nobody else
+  changed them since, it sends the change again with what they hold now. Otherwise the person is asked, as with
+  any conflict. Of a cell that was never read, the question says that it was changed before it was on the screen.
+* A paste, a fill and a move of cells have no bases. So the browser first reads the cells on the screen that were
+  not read yet, and asks when one is not empty. Cells further down are replaced, as in any area. Somebody else
+  can still change a cell between that look and the change.
+* A selection of more than 100 rows or 32 columns is cleared or filled as a whole, whatever its cells hold. When
+  it is cleared, the cells of it that were read before are compared.
+* What this page put into a cell itself is known: an entry, a paste, a fill. A paste of formats alone makes no cell
+  known. Nor does the person's own sort or *Remove duplicates*, which bring there what stood in other cells. Nor
+  does Undo, which brings back what was there before, unless it takes back a value that they typed over a cell
+  that was read. They are asked about what came there that way.
+* The history cannot always tell. When somebody else changed several cells at once, the person is asked. So they are
+  when there were 1,000 changes or more since the cell was read, or when cells of its sheet were moved since. But
+  then a cell that is empty now is not asked about: there is nothing to lose.
+
+**Known issues.**
+
+* A sort of ordinary cells and *Remove duplicates* do not change the `layout`. So when somebody else does one of
+  them while a menu is open, the page does not notice it, and *Delete row* deletes the row that stands in that
+  place now. Changes that send a `base`, such as *Clear contents*, are refused, and the person is asked. (#481)
+* A paste, a fill and a move replace what somebody else enters in their cells at the same moment, without a question.
+  Undo brings it back. (#482)
+* *Remove duplicates*, *Split text to columns* and *Group rows* name a place without the `layout` it was chosen in.
+  When somebody else puts in, deletes or moves rows or columns before they are done, they are for the cells or
+  rows that stand there then. (#473)
+* When a value is refused, the status says "Saved" until the browser has read the cells again and can say why. That
+  takes one more round trip. (#483)
+* After the person's own sort or Undo, rows far down show their old values until they are read again. What is typed
+  there is refused, and the question says that somebody else changed the cell. A paste there replaces the value
+  without a question. Undo brings it back. (#485)
 
 ## Events, gaps and reconnects
 
@@ -59,8 +109,10 @@ replaced.
   harmless).
 * A client that reads too slowly has its events dropped from that point until it catches up, then
   gets one `resync` naming the latest revision announced meanwhile. Replies are never dropped.
-* The browser sends one table's or sheet's edits one after another, in the user's order, and
-  remembers the values it wrote until a fetch started after they committed replaces them. A
+* The browser sends one table's or sheet's edits one after another, in the user's order. Fills,
+  pastes, Undo and Redo, and rows and columns that are put in or deleted wait in the same line.
+  Other changes, such as a sort, a merge or a format, are sent at once.
+* It remembers the values it wrote until a fetch started after they committed replaces them. A
   quick second edit of the same cell is therefore based on the user's own value, not taken for
   someone else's change. Rows it just appended are edited by record (`first_appended`).
 * Reads see committed changes only. The writer changes the sheet model in memory before it
@@ -77,6 +129,38 @@ replaced.
   other, so if someone changed the cell meanwhile it is refused and reported, not silently
   applied over their value. A refused change is not recorded, so its id can be sent again once
   rebased.
+* A change without an answer is kept in the page for 30 seconds, or for 60 minutes on the person's own
+  computer. The page connects again by itself to send it, also when the workbook was closed for being
+  idle. After that time the page gives the change up and says "Not saved". It does not wait longer,
+  because a fill, a paste or a format has no bases to check: a late one could replace newer work.
+* The time begins when the page notices that the connection is gone. From then on it goes on while the
+  computer sleeps, and also when the clock of the computer is changed. A change that is on its way when the
+  computer goes to sleep is not kept yet. The page sends it again when the computer is awake, however long
+  that was, with its original `mutation_id`. If it had not arrived the first time, it arrives late.
+* After an idle closing on a team server it is 90 seconds. A full server makes room only once another
+  workbook was not used for 30 seconds, and a start waits in line for up to 60. While this page can reach
+  the server, waiting longer does no harm: when somebody opens the workbook, this page is back within
+  seconds. When the page itself has no network, others can change the workbook in all of that time.
+* **A change that is given up takes others with it.** The page knows when the person made each change. What
+  they made after the lost one, and before it was given up, they made on top of something that is not there.
+  Of these the page gives up all that the server would not check: a fill, a paste of copied cells or over the
+  edge of a table, an **Overwrite**, a format, rows and columns put in or deleted, a change of the sheets,
+  Undo and Redo. A late fill would copy the cell without its value over what somebody else entered. Typed
+  values, pasted text and edits of records go on in their order, because each has its bases. A typed value
+  whose base is not known comes back to the person in a note. So does one that was typed over the lost one: its
+  base is then what the cell held before both.
+* The page names every change that was lost. It says "Not saved" until a change is saved that was made after
+  the loss. One that was made before the loss and is saved later does not end that.
+* An edit that waits in the page for the one before it has no time of its own yet. Its time begins when
+  that one is saved or given up.
+* The check of a formula is kept like the change that depends on it, and asked again first. So no
+  formula is saved unchecked because the connection was lost.
+* An entry can come back to the person: the server refused it, or could not check it in time. It keeps the
+  base and the place it had when it was typed. So when it is entered again, a value of somebody else is a
+  conflict as always. An entry that was refused as a conflict goes on from the value that the person was told
+  about, and from what this page enters there after that, as with **Overwrite**. When rows or columns were
+  moved since, also by the same person, it is not saved, and a note asks where it belongs. An edit of a table's
+  record goes to that record, in whichever row it is now.
 
 ## Undo
 
@@ -87,8 +171,9 @@ renamed or deleted column, a move of a table on its sheet. The log is stored in 
 
 * **What a step holds:** for records, copies of the rows as they were before and after; for
   ordinary cells, the sheet engine's own differences; for views, columns, table places and
-  comments, the value before and after. It also holds who made it, and the agent and run if an
-  agent made it for them.
+  comments, the value before and after. When it takes cells away that a formula over a table reads,
+  it holds the text of that formula as well. When it gives a sheet a name, it holds which formulas said
+  that name before. It also holds who made it, and the agent and run if an agent made it for them.
 * **Undo** (`step_undo`) takes back the caller's own latest step, in both engines, in one
   transaction. It is a new change in the history. **Redo** (`step_redo`) puts back the caller's
   own step that was undone last, until they make another change. Someone else's step is never
@@ -99,8 +184,28 @@ renamed or deleted column, a move of a table on its sheet. The log is stored in 
   (`conflict`) and nothing changes. Examples: a cell holds another value now; a row it added was
   edited or deleted; the sort is another one now; rows, columns or cells of the sheet moved since,
   so its addresses are out of date; a column it set was deleted. Undo the later change first.
+* **A formula that comes back reads the same cells as before,** or the undo is refused. It is refused
+  when rows, columns or cells moved since on a sheet that the formula reads, and when that sheet was
+  renamed, deleted or replaced by another one of its name. This is so for formulas on a deleted sheet,
+  for calculated columns and for named ranges. The message names the sheet and the later change.
+* **A deleted sheet whose name is taken** does not come back. The message names the step that gave the other
+  sheet this name: undo that one first. If you rename the other sheet by hand instead, formulas that say the
+  name go on reading that sheet. When the other sheet was deleted as well, the first one still does not come back
+  if formulas may have read the other one in between, or were entered for it. Undo the later changes first. If the
+  tab on its left is gone, the sheet comes back after the nearest one on its left that is still there.
+* **A name that a sheet got goes back alone.** A formula that names a deleted sheet reads the next sheet that
+  gets this name. Undo of that does not take the formula along: it waits for the deleted sheet again. It is
+  refused when somebody changed or moved such a formula since.
+* **Steps that an earlier version made or undid last** keep less. Undo looks in the other steps for what they do
+  not say. It is refused when nothing tells which cell or sheet a formula read. So it is when such a version
+  deleted a row or column at the edge of a range that a formula over a table reads. Clear the cell that the message
+  names, undo the deletion from Change history, and enter the formula again.
+* **Locks count as for any other change,** also on a hidden sheet: undo and redo change nothing that a
+  lock protects, and do not take a sheet with locked cells away.
 * **What does not block it:** a column added or renamed since, a table's sheet added or removed,
-  and changes elsewhere in the workbook. A new column that holds values in a row that undo would
+  and changes elsewhere in the workbook. Hiding or showing a sheet blocks only the undo of an earlier
+  hide or show of the same sheet. A sheet that redo brings back is hidden if it was hidden when undo took
+  it away. A new column that holds values in a row that undo would
   delete does block it: those values are someone's work.
 * **What cannot be undone:** making or deleting a table, refreshing a table from its source, a
   change of more than 1,000,000 rows, a sheet change of more than 64 MB, and deleting a column of
