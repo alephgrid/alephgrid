@@ -183,7 +183,7 @@ impl Reader {
     /// Whether something is marked beside the results over Tables that `waiting` names: by the file,
     /// which says of a data table that it is behind, or in memory only. Asked in the snapshot of the rows.
     fn marked_otherwise(&self, db: &crate::reads::Db) -> Result<bool> {
-        Ok(db.shared.marks_unsaved.load(Ordering::SeqCst) || crate::datatables::any_behind(db.conn)?)
+        Ok(db.shared.marks_unsaved.load(Ordering::SeqCst) || crate::datatables::any_behind(db.conn)? || crate::sheetpivots::any_restless(db.conn)?)
     }
 
     /// How many cells wait for a result.

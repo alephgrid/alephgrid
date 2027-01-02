@@ -1,8 +1,7 @@
-use super::{super::utils::quote_name, Node, Reference};
+use super::{super::utils::quote_name, ArrayNode, Node, Reference};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
-use crate::expressions::parser::move_formula::to_string_array_node;
 use crate::expressions::parser::static_analysis::remove_redundant_implicit_intersection;
-use crate::expressions::token::{OpSum, OpUnary};
+use crate::expressions::token::OpUnary;
 use crate::functions::Function;
 use crate::language::{get_language, Language};
 use crate::locale::{get_locale, Locale};
@@ -428,6 +427,32 @@ pub(crate) fn stringify_reference(
     }
 }
 
+fn format_number_locale(number: f64, locale: &Locale) -> String {
+    let s = to_excel_precision_str(number);
+    let decimal = &locale.numbers.symbols.decimal;
+    if decimal == "." {
+        s
+    } else {
+        s.replace('.', decimal)
+    }
+}
+
+fn to_string_array_node(node: &ArrayNode, locale: &Locale, language: &Language) -> String {
+    match node {
+        ArrayNode::Boolean(value) => {
+            if *value {
+                language.booleans.r#true.to_uppercase()
+            } else {
+                language.booleans.r#false.to_uppercase()
+            }
+        }
+        ArrayNode::Number(number) => format_number_locale(*number, locale),
+        ArrayNode::String(value) => format!("\"{value}\""),
+        ArrayNode::Error(kind) => format!("{kind}"),
+        ArrayNode::Empty => "0".to_string(),
+    }
+}
+
 fn format_function(
     name: &str,
     args: &Vec<Node>,
@@ -474,6 +499,109 @@ fn format_function(
     format!("{name}({arguments})")
 }
 
+// Alephgrid patch: the levels of the grammar in `parser/mod.rs`, from the operator that is worked
+// out last to what needs no brackets anywhere.
+const COMPARE: u8 = 1;
+const CONCAT: u8 = 2;
+const SUM: u8 = 3;
+const PRODUCT: u8 = 4;
+const POWER: u8 = 5;
+const SIGN: u8 = 6;
+const COMMON_CELLS: u8 = 7;
+const RANGE: u8 = 8;
+const REFERENCE_SIGN: u8 = 9;
+const PRIMARY: u8 = 10;
+
+/// The level at which the text of a node is read (Alephgrid patch).
+///
+/// This is the one rule for brackets. An operand gets them if its level is below the one that is
+/// read on its side of the operator. All operators with two sides group to the left, so on the
+/// left that is the level of the operator itself and on the right the next one: `1-2-3` is
+/// `(1-2)-3`, and `1-(2-3)` keeps its brackets. So does `1+(2+3)`: what is printed is parsed
+/// again, and must give the same tree. It is one look at the kind of the node, no walk.
+fn binding(node: &Node, export_to_excel: bool) -> u8 {
+    match node {
+        Node::CompareKind { .. } => COMPARE,
+        Node::OpConcatenateKind { .. } => CONCAT,
+        Node::OpSumKind { .. } => SUM,
+        Node::OpProductKind { .. } => PRODUCT,
+        Node::OpPowerKind { .. } => POWER,
+        Node::UnaryKind { .. } => SIGN,
+        Node::FunctionKind { .. } if crate::functions::extra::is_intersection(node) => COMMON_CELLS,
+        Node::OpRangeKind { .. } => RANGE,
+        // In a file these two are written as functions
+        Node::ImplicitIntersection { .. } | Node::SpillRangeOperator { .. } if !export_to_excel => {
+            REFERENCE_SIGN
+        }
+        _ => PRIMARY,
+    }
+}
+
+/// What never had brackets beside `^`.
+fn is_value_or_reference(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::BooleanKind(_)
+            | Node::NumberKind(_)
+            | Node::StringKind(_)
+            | Node::ReferenceKind { .. }
+            | Node::RangeKind { .. }
+            | Node::WrongReferenceKind { .. }
+            | Node::WrongRangeKind { .. }
+            | Node::DefinedNameKind(_)
+            | Node::TableNameKind(_)
+            | Node::NamedVariableKind { .. }
+    )
+}
+
+/// Whether the lexer takes the reference before a colon together with what comes after it, or
+/// expects a second reference there (Alephgrid patch). `A1:B2` is one range, also where the
+/// formula has two references, `(Other!A1):B2`. After a sheet name or a `$` nothing but a
+/// reference can follow the colon. `A1:INDEX(...)` is read as it is.
+fn read_with_the_colon(left: &Node, right: &Node) -> bool {
+    use self::Node::{
+        ImplicitIntersection, RangeKind, ReferenceKind, WrongRangeKind, WrongReferenceKind,
+    };
+    let first = match left {
+        ImplicitIntersection { child, .. } => child.as_ref(),
+        other => other,
+    };
+    let (ReferenceKind {
+        sheet_name,
+        absolute_row,
+        absolute_column,
+        ..
+    }
+    | WrongReferenceKind {
+        sheet_name,
+        absolute_row,
+        absolute_column,
+        ..
+    }) = first
+    else {
+        return false;
+    };
+    sheet_name.is_some()
+        || *absolute_row
+        || *absolute_column
+        || matches!(
+            right,
+            ReferenceKind {
+                sheet_name: None,
+                ..
+            } | RangeKind {
+                sheet_name: None,
+                ..
+            } | WrongReferenceKind {
+                sheet_name: None,
+                ..
+            } | WrongRangeKind {
+                sheet_name: None,
+                ..
+            }
+        )
+}
+
 // There is just one representation in the AST (Abstract Syntax Tree) of a formula.
 // But three different ways to convert it to a string.
 //
@@ -508,6 +636,15 @@ fn stringify(
     language: &Language,
 ) -> String {
     use self::Node::*;
+    let print = |n: &Node| stringify(n, context, displace_data, export_to_excel, locale, language);
+    // Alephgrid patch: one rule says which operands get brackets, see `binding`
+    let operand = |n: &Node, least: u8| {
+        if binding(n, export_to_excel) < least {
+            format!("({})", print(n))
+        } else {
+            print(n)
+        }
+    };
     match node {
         BooleanKind(value) => {
             if *value {
@@ -516,14 +653,7 @@ fn stringify(
                 language.booleans.r#false.to_string()
             }
         }
-        NumberKind(number) => {
-            let s = to_excel_precision_str(*number);
-            if locale.numbers.symbols.decimal == "." {
-                s
-            } else {
-                s.replace(".", &locale.numbers.symbols.decimal)
-            }
-        }
+        NumberKind(number) => format_number_locale(*number, locale),
         StringKind(value) => format!("\"{value}\""),
         WrongReferenceKind {
             sheet_name,
@@ -665,255 +795,50 @@ fn stringify(
             );
             format!("{s1}:{s2}")
         }
-        OpRangeKind { left, right } => format!(
-            "{}:{}",
-            stringify(
-                left,
-                context,
-                displace_data,
-                export_to_excel,
-                locale,
-                language
-            ),
-            stringify(
-                right,
-                context,
-                displace_data,
-                export_to_excel,
-                locale,
-                language
+        OpRangeKind { left, right } => {
+            let left = if read_with_the_colon(left, right) {
+                format!("({})", print(left))
+            } else {
+                operand(left, REFERENCE_SIGN)
+            };
+            format!("{left}:{}", operand(right, PRIMARY))
+        }
+        OpConcatenateKind { left, right } => {
+            format!("{}&{}", operand(left, CONCAT), operand(right, CONCAT + 1))
+        }
+        CompareKind { kind, left, right } => {
+            format!(
+                "{}{kind}{}",
+                operand(left, COMPARE),
+                operand(right, COMPARE + 1)
             )
-        ),
-        OpConcatenateKind { left, right } => format!(
-            "{}&{}",
-            stringify(
-                left,
-                context,
-                displace_data,
-                export_to_excel,
-                locale,
-                language
-            ),
-            stringify(
-                right,
-                context,
-                displace_data,
-                export_to_excel,
-                locale,
-                language
-            )
-        ),
-        CompareKind { kind, left, right } => format!(
-            "{}{}{}",
-            stringify(
-                left,
-                context,
-                displace_data,
-                export_to_excel,
-                locale,
-                language
-            ),
-            kind,
-            stringify(
-                right,
-                context,
-                displace_data,
-                export_to_excel,
-                locale,
-                language
-            )
-        ),
+        }
         OpSumKind { kind, left, right } => {
-            // CompareKind has lower precedence than +/-, so wrap it to preserve semantics
-            let left_str = if matches!(**left, CompareKind { .. }) {
-                format!(
-                    "({})",
-                    stringify(
-                        left,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                )
-            } else {
-                stringify(
-                    left,
-                    context,
-                    displace_data,
-                    export_to_excel,
-                    locale,
-                    language,
-                )
-            };
-            // if kind is minus then we need parentheses in the right side if they are OpSumKind or CompareKind
-            let right_str = if (matches!(kind, OpSum::Minus) && matches!(**right, OpSumKind { .. }))
-                | matches!(**right, CompareKind { .. })
-            {
-                format!(
-                    "({})",
-                    stringify(
-                        right,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                )
-            } else {
-                stringify(
-                    right,
-                    context,
-                    displace_data,
-                    export_to_excel,
-                    locale,
-                    language,
-                )
-            };
-
-            format!("{left_str}{kind}{right_str}")
+            format!("{}{kind}{}", operand(left, SUM), operand(right, SUM + 1))
         }
         OpProductKind { kind, left, right } => {
-            let x = match **left {
-                OpSumKind { .. } | CompareKind { .. } => format!(
-                    "({})",
-                    stringify(
-                        left,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                ),
-                _ => stringify(
-                    left,
-                    context,
-                    displace_data,
-                    export_to_excel,
-                    locale,
-                    language,
-                ),
-            };
-            let y = match **right {
-                OpSumKind { .. } | CompareKind { .. } | OpProductKind { .. } => format!(
-                    "({})",
-                    stringify(
-                        right,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                ),
-                _ => stringify(
-                    right,
-                    context,
-                    displace_data,
-                    export_to_excel,
-                    locale,
-                    language,
-                ),
-            };
-            format!("{x}{kind}{y}")
+            format!(
+                "{}{kind}{}",
+                operand(left, PRODUCT),
+                operand(right, PRODUCT + 1)
+            )
         }
         OpPowerKind { left, right } => {
-            let x = match **left {
-                BooleanKind(_)
-                | NumberKind(_)
-                | UnaryKind { .. }
-                | StringKind(_)
-                | ReferenceKind { .. }
-                | RangeKind { .. }
-                | WrongReferenceKind { .. }
-                | DefinedNameKind(_)
-                | TableNameKind(_)
-                | NamedVariableKind { .. }
-                | WrongRangeKind { .. } => stringify(
-                    left,
-                    context,
-                    displace_data,
-                    export_to_excel,
-                    locale,
-                    language,
-                ),
-                OpRangeKind { .. }
-                | OpConcatenateKind { .. }
-                | OpProductKind { .. }
-                | OpPowerKind { .. }
-                | FunctionKind { .. }
-                | NamedFunctionKind { .. }
-                | LambdaDefKind { .. }
-                | LambdaCallKind { .. }
-                | ArrayKind(_)
-                | ErrorKind(_)
-                | ParseErrorKind { .. }
-                | OpSumKind { .. }
-                | CompareKind { .. }
-                | ImplicitIntersection { .. }
-                | SpillRangeOperator { .. }
-                | EmptyArgKind => format!(
-                    "({})",
-                    stringify(
-                        left,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                ),
+            // More brackets than the rule asks for: `2^(-1)`, `(SUM(A1:B1))^2`. Undo compares a
+            // hash of this text with the one that earlier versions stored, so they stay.
+            let side = |n: &Node, bare: bool| {
+                if bare || crate::functions::extra::is_intersection(n) {
+                    print(n)
+                } else {
+                    format!("({})", print(n))
+                }
             };
-            let y = match **right {
-                BooleanKind(_)
-                | NumberKind(_)
-                | StringKind(_)
-                | ReferenceKind { .. }
-                | RangeKind { .. }
-                | WrongReferenceKind { .. }
-                | DefinedNameKind(_)
-                | TableNameKind(_)
-                | NamedVariableKind { .. }
-                | WrongRangeKind { .. } => stringify(
-                    right,
-                    context,
-                    displace_data,
-                    export_to_excel,
-                    locale,
-                    language,
-                ),
-                OpRangeKind { .. }
-                | OpConcatenateKind { .. }
-                | OpProductKind { .. }
-                | OpPowerKind { .. }
-                | FunctionKind { .. }
-                | NamedFunctionKind { .. }
-                | LambdaDefKind { .. }
-                | LambdaCallKind { .. }
-                | ArrayKind(_)
-                | UnaryKind { .. }
-                | ErrorKind(_)
-                | ParseErrorKind { .. }
-                | OpSumKind { .. }
-                | CompareKind { .. }
-                | ImplicitIntersection { .. }
-                | SpillRangeOperator { .. }
-                | EmptyArgKind => format!(
-                    "({})",
-                    stringify(
-                        right,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                ),
-            };
-            format!("{x}^{y}")
+            let signed = matches!(**left, UnaryKind { .. });
+            format!(
+                "{}^{}",
+                side(left, signed || is_value_or_reference(left)),
+                side(right, is_value_or_reference(right))
+            )
         }
         NamedFunctionKind { name, args, id: _ } => format_function(
             &name.to_lowercase(),
@@ -925,11 +850,9 @@ fn stringify(
             language,
         ),
         // The cells two references have in common: `A1:B3 B2:C9` (Alephgrid patch)
-        FunctionKind { args, .. } if crate::functions::extra::is_intersection(node) => args
-            .iter()
-            .map(|a| stringify(a, context, displace_data, export_to_excel, locale, language))
-            .collect::<Vec<_>>()
-            .join(" "),
+        FunctionKind { args, .. } if crate::functions::extra::is_intersection(node) => {
+            args.iter().map(print).collect::<Vec<_>>().join(" ")
+        }
         FunctionKind { kind, args } => {
             let name = if export_to_excel {
                 kind.to_xlsx_string()
@@ -995,111 +918,32 @@ fn stringify(
         NamedVariableKind { name, id: _ } => name.to_string(),
         UnaryKind { kind, right } => match kind {
             OpUnary::Minus => {
-                let needs_parentheses = match **right {
-                    BooleanKind(_)
-                    | NumberKind(_)
-                    | StringKind(_)
-                    | ReferenceKind { .. }
-                    | RangeKind { .. }
-                    | WrongReferenceKind { .. }
-                    | WrongRangeKind { .. }
-                    | OpRangeKind { .. }
-                    | OpProductKind { .. }
-                    | FunctionKind { .. }
-                    | NamedFunctionKind { .. }
-                    | LambdaDefKind { .. }
-                    | LambdaCallKind { .. }
-                    | ArrayKind(_)
-                    | DefinedNameKind(_)
-                    | TableNameKind(_)
-                    | NamedVariableKind { .. }
-                    | ImplicitIntersection { .. }
-                    | SpillRangeOperator { .. }
-                    | ErrorKind(_)
-                    | ParseErrorKind { .. }
-                    | EmptyArgKind => false,
-
-                    // Another minus goes right after this one: `--x`
+                // Another minus goes right after this one, `--x`. A percent sign does not: it is
+                // read after the minus, and `-x%` is `(-x)%`.
+                let signs = matches!(
+                    **right,
                     UnaryKind {
                         kind: OpUnary::Minus,
                         ..
-                    } => false,
-
-                    // What binds less than the minus: `-(A1=B1)` is not `-A1=B1`
-                    OpPowerKind { .. }
-                    | OpSumKind { .. }
-                    | OpConcatenateKind { .. }
-                    | CompareKind { .. }
-                    | UnaryKind { .. } => true,
-                };
-                if needs_parentheses {
-                    format!(
-                        "-({})",
-                        stringify(
-                            right,
-                            context,
-                            displace_data,
-                            export_to_excel,
-                            locale,
-                            language
-                        )
-                    )
+                    }
+                );
+                if signs || binding(right, export_to_excel) > SIGN {
+                    format!("-{}", print(right))
                 } else {
-                    format!(
-                        "-{}",
-                        stringify(
-                            right,
-                            context,
-                            displace_data,
-                            export_to_excel,
-                            locale,
-                            language
-                        )
-                    )
+                    format!("-({})", print(right))
                 }
             }
-            OpUnary::Percentage => {
-                format!(
-                    "{}%",
-                    stringify(
-                        right,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                )
-            }
+            OpUnary::Percentage => format!("{}%", operand(right, SIGN)),
         },
         ErrorKind(kind) => format!("{kind}"),
         ParseErrorKind { formula, .. } => formula.to_string(),
         EmptyArgKind => "".to_string(),
         SpillRangeOperator { child } => {
             if export_to_excel {
-                return format!(
-                    "_xlfn.ANCHORARRAY({})",
-                    stringify(
-                        child,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                );
-            };
-            format!(
-                "{}#",
-                stringify(
-                    child,
-                    context,
-                    displace_data,
-                    export_to_excel,
-                    locale,
-                    language
-                )
-            )
+                format!("_xlfn.ANCHORARRAY({})", print(child))
+            } else {
+                format!("{}#", operand(child, PRIMARY))
+            }
         }
         LambdaDefKind { parameters, body } => {
             let lambda_name = if export_to_excel {
@@ -1172,29 +1016,9 @@ fn stringify(
                 // Redundant operators have already been stripped by
                 // `remove_redundant_implicit_intersection`; whatever remains is
                 // meaningful and must be exported explicitly.
-                return format!(
-                    "_xlfn.SINGLE({})",
-                    stringify(
-                        child,
-                        context,
-                        displace_data,
-                        export_to_excel,
-                        locale,
-                        language
-                    )
-                );
+                return format!("_xlfn.SINGLE({})", print(child));
             }
-            format!(
-                "@{}",
-                stringify(
-                    child,
-                    context,
-                    displace_data,
-                    export_to_excel,
-                    locale,
-                    language
-                )
-            )
+            format!("@{}", operand(child, PRIMARY))
         }
     }
 }

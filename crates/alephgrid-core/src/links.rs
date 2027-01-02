@@ -962,6 +962,11 @@ impl Workbook {
         for t in data.difference(&structure) {
             storage::touch_table(&self.conn, t)?;
         }
+        if !data.is_empty() || !structure.is_empty() {
+            self.link_rounds += 1;
+            let round = self.link_rounds;
+            self.linked_at.extend(data.union(&structure).map(|t| (t.to_lowercase(), round)));
+        }
         if !anchors.is_empty() {
             self.sheet_epoch += 1;
             self.sheets().set_anchors(&anchors)?;

@@ -178,3 +178,57 @@ test("flash fill shows its results before it writes them", async ({ page }) => {
   await bar.getByRole("button", { name: "Fill" }).click();
   await expect.poll(async () => (await cells(ws, 0, 1, 2, 2)).map((r) => r[1])).toEqual(["Alan", "Grace"]);
 });
+
+/** `big` has `k` 1 to 1,000. D1 adds up what is above A1, and J1 is D1: no What-if tool can work that out. */
+async function overATable(page: Page, name: string, d1: string): Promise<{ ws: WsClient; sheet: number }> {
+  const ws = await open(page, name, [["0"]]);
+  await ws.call("create_table_from_query", { name: "big", sql: "SELECT i AS k, 1.0::DOUBLE AS amount FROM range(1, 1001) r(i)" });
+  const sheet = (await ws.call<{ index: number; name: string }[]>("sheets", {})).find((s) => s.name === "Plan")!.index;
+  await ws.call("sheet_set", { sheet, inputs: [{ row: 0, column: 3, value: d1 }, { row: 0, column: 9, value: "=D1" }, { row: 1, column: 8, value: "100" }, { row: 2, column: 8, value: "900" }] });
+  await page.getByRole("tab", { name: "Plan" }).click();
+  return { ws, sheet };
+}
+const above = '=SUMIFS(big[amount],big[k],">"&$A$1)';
+
+test("the What-if tools say why they cannot work through a Table, and stay open", async ({ page }) => {
+  const { ws, sheet } = await overATable(page, "What-if over a Table", above);
+  const why = (who: string) => `Plan!D1 reads a Table, and its result depends on A1. ${who} cannot work that out for other values yet.`;
+  await whatIf(page, "Data table…");
+  let d = page.getByRole("dialog", { name: "Data table" });
+  await d.getByLabel("Range").fill("I1:J3");
+  await d.getByLabel("Column input cell").fill("A1");
+  await d.getByRole("button", { name: "Fill the table" }).click();
+  await expect(d).toContainText(why("A data table"));
+  await expect(d).toBeVisible();
+  expect((await cells(ws, sheet, 1, 2, 10)).map((r) => r[9])).toEqual(["", ""]);
+  await page.keyboard.press("Escape");
+
+  await menuCommand(page, "Data", /^Goal seek/);
+  d = page.getByRole("dialog", { name: "Goal seek" });
+  await d.getByRole("textbox", { name: /Set this formula/ }).fill("J1");
+  await d.getByLabel("To this result").fill("500");
+  await d.getByRole("textbox", { name: /By changing this cell/ }).fill("A1");
+  await d.getByRole("button", { name: "Find" }).click();
+  await expect(d).toContainText(why("Goal seek"));
+  await expect(d).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  await whatIf(page, "Solver…");
+  d = page.getByRole("dialog", { name: "Solver" });
+  await d.getByLabel("Target cell").fill("J1");
+  await d.getByLabel("By changing cells").fill("A1");
+  await d.getByRole("button", { name: "Solve" }).click();
+  await expect(d).toContainText(why("The solver"));
+  await expect(d).toBeVisible();
+});
+
+test("a data table that can no longer follow says why beside Recalculate", async ({ page }) => {
+  const { ws, sheet } = await overATable(page, "Data table over a Table", "=$A$1*2+SUM(big[amount])");
+  await ws.call("sheet_data_table_set", { sheet, table: { area: { row: 0, column: 8, rows: 3, columns: 2 }, column_input: { row: 0, column: 0 } } });
+  await ws.call("sheet_set", { sheet, inputs: [{ row: 0, column: 3, value: above }] });
+  await whatIf(page, "Data table…");
+  const d = page.getByRole("dialog", { name: "Data table" });
+  await expect(d.getByRole("listitem")).toContainText("Plan!D1 reads a Table");
+  await expect(d.getByRole("button", { name: "Recalculate tables" })).toBeVisible();
+  expect((await cells(ws, sheet, 1, 2, 10)).map((r) => r[9])).toEqual(["1200", "2800"]);
+});

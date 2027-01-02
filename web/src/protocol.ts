@@ -1677,7 +1677,12 @@ column_input?: CellSpot,
  * It takes too long to follow every change: the results are from an earlier state until
  * somebody asks for them again.
  */
-stale?: boolean, };
+stale?: boolean, 
+/**
+ * Why it cannot be worked out again as the formulas are now: *Recalculate* does not help then. Worked
+ * out for the list of data tables, and never stored.
+ */
+reason?: string, };
 
 export type ScenarioCell = { row: number, column: number, 
 /**

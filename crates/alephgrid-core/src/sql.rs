@@ -141,6 +141,29 @@ pub(crate) fn translate(formula: &str) -> Translated {
     Translated { sql: out, origin, brackets }
 }
 
+
+/// The database tells people to install what it lacks, which nobody can do here. Says what is missing instead.
+pub(crate) fn without_extensions(e: anyhow::Error) -> anyhow::Error {
+    match missing(&format!("{e:#}")) {
+        Some(what) => anyhow::anyhow!("{what} is not available in Alephgrid"),
+        None => e,
+    }
+}
+
+/// What a message of the database says is missing, when it is part of an extension.
+pub(crate) fn missing(message: &str) -> Option<String> {
+    let extension = || Some(message.split_once("INSTALL ")?.1.split([';', '\n', ' ']).next()?.to_string()).filter(|n| !n.is_empty());
+    if !message.contains(" extension") || !(message.contains("exists in the ") || message.contains("INSTALL ")) {
+        return None;
+    }
+    // `Collation with name "de" is not in the catalog, but it exists in the icu extension.`
+    let named = message.split_once(" with name \"").and_then(|(before, after)| {
+        let kind = before.rsplit([':', '\n']).next()?.trim();
+        Some(format!("{kind} \"{}\"", after.split_once('"')?.0))
+    });
+    named.or_else(|| Some(format!("What this needs (\"{}\")", extension()?)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

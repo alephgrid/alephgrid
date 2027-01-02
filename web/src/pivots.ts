@@ -68,10 +68,13 @@ export class Pivots {
 
   private showChip(): void {
     const { r, c } = this.host.active(), p = this.at(r, c);
-    this.chip.hidden = !p?.stale;
-    if (!p?.stale) { this.chip.replaceChildren(); return; }
+    // A problem: why the numbers are from an earlier state. The panel says it in the same words.
+    const why = p?.problem;
+    this.chip.hidden = !p?.stale && !why;
+    if (!p || (!p.stale && !why)) { this.chip.replaceChildren(); return; }
     this.chip.replaceChildren(
-      el("button", { class: "source-chip-main", type: "button", title: `“${p.source_name}” has changed since this pivot table was made.`, onclick: () => this.panel.open(p, true) }, icon("clock", 14), el("strong", {}, "Pivot table is out of date")),
+      el("button", { class: "source-chip-main", type: "button", title: why ? `This is an earlier result: ${why}` : `“${p.source_name}” has changed since this pivot table was made.`, onclick: () => this.panel.open(p, true) },
+        icon("clock", 14), el("strong", {}, why ? "Earlier result" : "Pivot table is out of date"), ...(why ? [el("span", {}, `: ${why}`)] : [])),
       ...(this.host.canEdit() ? [el("button", { class: "source-chip-refresh", type: "button", onclick: () => void this.refresh(p) }, icon("refresh", 14), el("span", {}, "Refresh"))] : []));
   }
 
