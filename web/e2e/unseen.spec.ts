@@ -693,6 +693,37 @@ test("a value, a text that its column refuses, and Delete, all before the first 
   expect(await errors(page)).toEqual([]);
 });
 
+// A text in an ordinary cell can come back before it is sent. What the person enters over it meanwhile is saved, and when
+// the text is corrected then, nobody else is blamed for that.
+for (const [what, asks, text, good, is, again] of [
+  ["a formula that cannot be read", "sheet_check_formula", "=1+", "=1+1", "2", async () => {}],
+  ["a value that the rule of the cell does not allow", "sheet_rule_check", "abc", "7", "7", (page) => page.getByRole("button", { name: "Edit again" }).click()],
+] as [string, string, string, string, string, Act][]) for (const [then, later, act] of [
+  ["another value", "9", (page) => type(page, "9")],
+  ["Delete", null, (page) => page.keyboard.press("Delete")],
+] as [string, string | null, Act][]) test(`${what}, and ${then} in that cell before the answer: the corrected text is saved, and nobody is blamed`, async ({ page }) => {
+  const { ws, line } = await start(page, async (ws) => {
+    await put(ws, 2, ["20"]);
+    await ws.call("set_sheet_rules", { sheet: 0, rules: { colors: [], validations: [{ area: { row: 1, column: 1, rows: 1, columns: 1 }, kind: "whole", min: 1, max: 100, alert: "stop" }] } });
+  }), now = () => cells(ws, 2, 1);
+  await goToCell(page, "B2");
+  await expect(selected(page)).toHaveAttribute("aria-label", "B2: 20");
+  line.intercept(asks);
+  await type(page, text);
+  await expect.poll(() => line.caught?.op).toBe(asks);
+  await page.keyboard.press("ArrowUp");
+  await act(page);
+  line.pass();
+  await again(page);
+  await expect(editor(page)).toHaveValue(text);
+  await expect.poll(now).toEqual([later]);
+  await expect(selected(page)).toHaveAttribute("aria-label", `B2: ${later ?? "empty"}`);
+  await expect(status(page)).toHaveText("Saved");
+  await editor(page).fill(good);
+  await page.keyboard.press("Enter");
+  await expect.poll(async () => [await now(), await errors(page)]).toEqual([[is], []]);
+});
+
 for (const stays of [true, false]) test(`leaving the workbook while the question about a typed value waits asks first, and the value is ${stays ? "still there when the person stays" : "given up when they leave"}`, async ({ page }) => {
   await page.clock.install();
   const { ws, line } = await far(page, "theirs 901"), now = () => cells(ws, 901, 1), asked: string[] = [];
@@ -770,6 +801,28 @@ for (const [what, op, entry, act, undo, setUp] of [
   // The person knows now, so the next Undo is for the step before.
   await page.keyboard.press(UNDO);
   await expect.poll(before).toEqual([null]);
+});
+
+test("Undo pressed twice while a typed value is being saved, which is refused then: the first is for that value, and the second takes back the one entered before it", async ({ page }) => {
+  const { ws, line } = await far(page, "theirs 901"), before = () => cells(ws, 2, 2, { column: C });
+  await goToCell(page, "C2");
+  await type(page, "first");
+  await type(page, "second");
+  await expect.poll(before).toEqual(["first", "second"]);
+  await expect(status(page)).toHaveText("Saved");
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  line.intercept("sheet_set");
+  await type(page, "one");
+  await expect.poll(() => line.caught?.op).toBe("sheet_set");
+  await page.keyboard.press(UNDO);
+  await page.keyboard.press(UNDO);
+  line.pass();
+  line.release();
+  // This key waits until the page is done with both.
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(async () => [await selected(page).getAttribute("aria-label"), await before()]).toEqual(["B903: empty", ["first", null]]);
+  expect(line.sent.filter((x) => x.op === "step_undo")).toHaveLength(1);
 });
 
 test("Redo pressed while a typed value is being saved, which is refused then: what this person took back before that stays away", async ({ page }) => {
