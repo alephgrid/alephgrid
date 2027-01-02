@@ -28,6 +28,7 @@ Then two steps follow, and the program is closed:
 | sheet_edge | `Front` deleted | row 2 of `Plan` deleted, which is the first of a range |
 | sheet_taken | `Front` deleted | `Plan` renamed to "Front" |
 | turned | as typed_row_in, but each of the two steps undone and redone once | |
+| rename_undone | as typed_rename, and the rename undone | |
 
 In these, `Front` and `Third` read the same sheet `Plan` cell by cell. `Front` is deleted first:
 
@@ -40,9 +41,23 @@ In these, `Front` and `Third` read the same sheet `Plan` cell by cell. `Front` i
 After the row was put in, the first two files say the same. 0.7.0 brings the first one back right and the second
 one wrong.
 
+In these, `Front!A1` reads a sheet with 7 in `A1` and shows 14, and `Other!A1` is 500. The sheet with the 7 is deleted
+first:
+
+| File | `Front!A1` | Then |
+|---|---|---|
+| typed_gone | `=Report!A1*2` | text typed over the formula, and `Other` renamed to "Report" |
+| sheet_again | `=Report!A1*2` | a new sheet "Report" added |
+| first_name | `=Sheet1!A1*2` | a new sheet "Report" added |
+
+These releases add a sheet as `Sheet1` or the next number that is free, and rename it in the same step. When 0.7.0 undoes
+these three itself, `Front!A1` is `=Other!A1*2` (1000), `=Sheet1!A1*2` (`#REF!`) and right.
+
 | File | What |
 |---|---|
 | own_below | `Front!B1 =SUM(goods[x])*B9` (540); row 1 of `Front` deleted |
 | own_above | `Front!B5 =SUM(goods[x])*B1` (120); row 5 of `Front` deleted |
 | name | the name `factor` of `Front` is `=Plan!$A$2` (2), `Front!A1 =factor*10`; `Front` deleted, `Plan` renamed to "Old" |
+| pasted | `Front!A1 =SUM(goods[x])*Plan!A1` (60), `Front!B1 =Plan!A3*1` (3), `Front!C1 =SUM(goods[x],Plan!A3:A4)` (67); `Plan!A1` cut and pasted over `Plan!A3` |
+| pasted_over | `Front!A1 =SUM(goods[x])*Plan!A1` (60), `Front!A2 =SUM(goods[x])*Plan!A3` (180); the same paste, then text typed over `Front!A1`. 0.7.0 brings `Front!A2` back as `=SUM(goods[x])*Plan!A1` (60) |
 | replaced | `Report!A1` 7, `Other!A1` 500, `Front!A1 =Report!A1*2` (14), `Front!A2 =Other!A1*3`; `Report` deleted, `Other` renamed to "Report" |

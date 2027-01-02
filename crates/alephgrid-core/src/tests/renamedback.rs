@@ -186,6 +186,10 @@ const TAKEN_AWAY_FIRST: &[Chain] = &[
         ],
     },
     Chain {
+        name: "cells typed over while they wait",
+        changes: &[REPORT_OUT, Change("sheet_set", |wb| type_in(wb, "Front", &[("A1", "1"), ("A3", "2"), ("B1", "3"), ("C1", "4")])), OTHER_TO_REPORT],
+    },
+    Chain {
         name: "a calculated column deleted",
         changes: &[
             Change("", |wb| wb.add_formula_column_as("goods", "x", "=[@n]*Report!$A$1+Other!$A$1", FormulaLanguage::Sheet)),
@@ -252,7 +256,9 @@ fn other_changes_before_and_after_the_rename() {
 struct Between {
     name: &'static str,
     ben: Change,
-    /// What these cells say when her Undo goes through.
+    /// His change has nothing to do with what waited, so her Undo goes through.
+    apart: bool,
+    /// What these cells say when it does.
     right: &'static [(&'static str, &'static str)],
 }
 
@@ -266,111 +272,212 @@ const BETWEEN: &[Between] = &[
     Between {
         name: "a formula that says the new name",
         ben: Change("sheet_set", |wb| type_in(wb, "Third", &[("B1", "=Report!A2*5")])),
+        apart: true,
         right: &[("Third!B1", "=Other!A2*5"), ("Front!A1", "=Report!A1*2"), ("Front!A2", "=Other!A1*3"), ("Front!B2", "=Report!A2+1")],
     },
     Between {
         // The engine keeps it as the same formula as the two above it.
         name: "the same formula as one that waited",
         ben: Change("sheet_set", |wb| type_in(wb, "Front", &[("B3", "=Report!A3+1")])),
+        apart: true,
         right: &[("Front!B3", "=Other!A3+1"), ("Front!B1", "=Report!A1+1"), ("Front!B2", "=Report!A2+1")],
     },
     Between {
         name: "a formula that waited is typed over",
         ben: Change("sheet_set", |wb| type_in(wb, "Front", &[("B1", "5")])),
+        apart: false,
         right: &[("Front!B1", "5"), ("Front!B2", "=Report!A2+1"), ("Front!A1", "=Report!A1*2")],
     },
     Between {
         name: "a row above the formulas",
         ben: Change("sheet_insert_rows", |wb| rows(wb, index_of(wb, "Front"), 0, 1)),
+        apart: false,
         right: &[("Front!A2", "=Report!A1*2"), ("Front!A3", "=Other!A1*3"), ("Front!A4", "=Report!A1+Other!A1"), ("Front!B2", "=Report!A1+1"), ("Front!B3", "=Report!A2+1")],
     },
     Between {
         name: "a formula that waited is moved",
         ben: Change("sheet_move", |wb| cut(wb, index_of(wb, "Front"), "A1", "F9")),
+        apart: false,
         right: &[("Front!F9", "=Report!A1*2"), ("Front!B1", "=Report!A1+1")],
     },
     Between {
         name: "the sheet with the formulas is deleted",
         ben: FRONT_OUT,
+        apart: false,
         right: &[],
     },
     Between {
         name: "the sheet with the formulas gets another name",
         ben: Change("sheet_rename", |wb| rename(wb, "Front", "Start")),
+        apart: true,
         right: &[("Start!A1", "=Report!A1*2"), ("Start!A2", "=Other!A1*3"), ("Start!A3", "=Report!A1+Other!A1"), ("Third!A1", "=Start!A1*2")],
     },
     Between {
         name: "a name is given another cell",
         ben: Change("sheet_update_name", |wb| wb.with_sheets(|s| s.update_name("factor", None, "factor", None, "=Report!$A$2"))),
+        apart: false,
         right: &[("the name factor", "=Other!$A$2"), ("Front!A1", "=Report!A1*2")],
     },
     Between {
         name: "a sheet gets the name that is free",
         ben: Change("sheet_rename", |wb| rename(wb, "Third", "Other")),
+        apart: false,
         right: &[],
     },
 ];
 
-/// Ana's Undo of the rename gives every formula the sheet that it meant, or it is refused and changes nothing. What went
-/// through can be taken back. And when Ben undoes his change first, all comes back as it was.
-#[test]
-fn somebody_else_changes_something_while_the_sheet_has_the_name() {
-    /// Undo or Redo of `who`. Refused, it says why and leaves all as it was.
-    fn turn(t: &mut TempWb, who: &str, redo: bool) -> Result<(), String> {
-        let was = fingerprint(&t.wb);
-        match flip(&mut t.wb, who, None, redo) {
-            Ok(done) => {
-                assert!(done.is_some(), "{who} has nothing to undo or redo");
-                Ok(())
-            }
-            Err(why) => {
-                let why = format!("{why:#}");
-                assert!(why.contains(if redo { " cannot be redone: " } else { " cannot be undone: " }), "{why}");
-                assert!(fingerprint(&t.wb) == was, "something changed: {why}");
-                Err(why)
-            }
+/// Undo or Redo of `who`. Refused, it says why and leaves all as it was.
+fn turn(t: &mut TempWb, who: &str, redo: bool) -> Result<(), String> {
+    let was = fingerprint(&t.wb);
+    match flip(&mut t.wb, who, None, redo) {
+        Ok(done) => {
+            assert!(done.is_some(), "{who} has nothing to undo or redo");
+            Ok(())
+        }
+        Err(why) => {
+            let why = format!("{why:#}");
+            assert!(why.contains(if redo { " cannot be redone: " } else { " cannot be undone: " }), "{why}");
+            assert!(fingerprint(&t.wb) == was, "something changed: {why}");
+            Err(why)
         }
     }
+}
+
+#[track_caller]
+fn same_as(right: &Places, t: &mut TempWb, when: &str) {
+    let wrong = differ(right, &here(&mut t.wb), &[""]);
+    assert!(wrong.is_empty(), "{when}: {} wrong\n    {}", wrong.len(), wrong.join("\n    "));
+}
+
+/// Ana's Undo of the rename gives every formula the sheet that it meant, or it is refused and changes nothing. What went
+/// through can be taken back at once. And when Ben undoes his change first, all comes back as it was.
+#[test]
+fn somebody_else_changes_something_while_the_sheet_has_the_name() {
     each(BETWEEN, |case| {
         for opens in [false, true] {
-            let mut t = book();
-            let start = sound(here(&mut t.wb));
-            REPORT_OUT.run(&mut t.wb, "ana").unwrap();
-            OTHER_TO_REPORT.run(&mut t.wb, "ana").unwrap();
-            case.ben.run(&mut t.wb, "ben").unwrap();
+            let made = || {
+                let mut t = book();
+                let start = sound(here(&mut t.wb));
+                REPORT_OUT.run(&mut t.wb, "ana").unwrap();
+                OTHER_TO_REPORT.run(&mut t.wb, "ana").unwrap();
+                case.ben.run(&mut t.wb, "ben").unwrap();
+                if opens {
+                    t.reopen();
+                }
+                let changed = here(&mut t.wb);
+                (t, start, changed)
+            };
+            // In the order of the changes, back and forward.
+            let (mut t, start, changed) = made();
+            for (redo, people, right) in [(false, ["ben", "ana", "ana"], &start), (true, ["ana", "ana", "ben"], &changed)] {
+                for who in people {
+                    turn(&mut t, who, redo).unwrap_or_else(|why| panic!("{who} is refused in the order of the changes: {why}"));
+                }
+                same_as(right, &mut t, if redo { "all redone" } else { "all undone" });
+            }
+
+            // Ana first.
+            let (mut t, start, changed) = made();
+            if let Err(why) = turn(&mut t, "ana", false) {
+                assert!(!case.apart, "{why}");
+                continue;
+            }
+            let once = here(&mut t.wb);
+            let wrong: Vec<String> = case.right.iter().filter(|(place, text)| once.get(*place).is_none_or(|held| held.0 != *text)).map(|(place, text)| format!("{place} says {:?}, and not {text}", once.get(*place))).collect();
+            assert!(wrong.is_empty(), "{}", wrong.join("\n    "));
+            for (redo, right) in [(true, &changed), (false, &once)] {
+                turn(&mut t, "ana", redo).unwrap_or_else(|why| panic!("what went through is not taken back: {why}"));
+                same_as(right, &mut t, if redo { "redone at once" } else { "undone again" });
+            }
+            // The rest of it too, as far as it goes. What Ben typed can name the wrong sheet by now: then his Redo is refused.
+            let mut done = vec!["ana"];
+            done.extend(["ana", "ben"].into_iter().filter(|who| turn(&mut t, who, false).is_ok()));
+            if done.len() == 3 {
+                same_as(&start, &mut t, "all undone, his change last");
+            }
+            let again = done.iter().rev().filter(|who| turn(&mut t, who, true).is_ok()).count();
+            if again == 3 {
+                same_as(&changed, &mut t, "all redone, his change first");
+            }
+        }
+    });
+}
+
+/// Two sheets were called `Calc`, one after the other, while a formula waited that had read the first one. It says
+/// `Calc` by now, and nothing tells which of the two it means. Once their own names are back, it comes back too.
+#[test]
+fn a_formula_waits_while_two_sheets_have_one_name_after_the_other() {
+    let ben = [
+        Change("sheet_rename", |wb| rename(wb, "Report", "Calc")),
+        Change("sheet_delete", |wb| wb.delete_sheet(index_of(wb, "Calc"))),
+        Change("sheet_rename", |wb| rename(wb, "Other", "Calc")),
+    ];
+    for opens in [false, true] {
+        let mut t = book();
+        let start = sound(here(&mut t.wb));
+        Change("sheet_set", |wb| type_in(wb, "Front", &[("A1", "typed"), ("A4", "typed")])).run(&mut t.wb, "ana").unwrap();
+        for change in &ben {
+            change.run(&mut t.wb, "ben").unwrap();
+        }
+        if opens {
+            t.reopen();
+        }
+        let why = turn(&mut t, "ana", false).unwrap_err();
+        assert!(why.contains("“Report” or “Other”"), "{why}");
+        for who in ["ben", "ben", "ben", "ana"] {
+            turn(&mut t, who, false).unwrap_or_else(|why| panic!("{who}: {why}"));
+        }
+        same_as(&start, &mut t, "all undone");
+    }
+}
+
+/// Only names of `Calc` read `Report` and `Other`. While `Calc` is deleted, these two change names. Undo of the deletion
+/// gives each name of `Calc` the sheet that it read, as that is called now.
+#[test]
+fn names_of_a_deleted_sheet_say_what_the_sheets_are_called_now() {
+    fn with_names() -> TempWb {
+        let mut t = book();
+        let wb = &mut t.wb;
+        let calc = wb.with_sheets(|s| s.create("Calc")).unwrap().index;
+        wb.with_sheets(|s| {
+            s.define_name("one", Some(calc), "=Report!$A$1")?;
+            s.define_name("two", Some(calc), "=Other!$A$1:$A$2")
+        }).unwrap();
+        put(wb, calc, &[("A1", "=one+SUM(two)*10")]).unwrap();
+        t
+    }
+    const SWAPPED: [Change; 3] = [
+        Change("sheet_rename", |wb| rename(wb, "Report", "Between")),
+        Change("sheet_rename", |wb| rename(wb, "Other", "Report")),
+        Change("sheet_rename", |wb| rename(wb, "Between", "Other")),
+    ];
+    let mut right = with_names();
+    let start = sound(here(&mut right.wb));
+    for change in &SWAPPED {
+        change.run(&mut right.wb, "ben").unwrap();
+    }
+    let right = sound(here(&mut right.wb));
+    assert_eq!(["one", "two"].map(|name| right[&format!("the name {name}")].0.as_str()), ["=Other!$A$1", "=Report!$A$1:$A$2"]);
+    for opens in [false, true] {
+        let mut t = with_names();
+        Change("sheet_delete", |wb| wb.delete_sheet(index_of(wb, "Calc"))).run(&mut t.wb, "ana").unwrap();
+        for change in &SWAPPED {
+            change.run(&mut t.wb, "ben").unwrap();
+        }
+        for redo in [false, true, false] {
             if opens {
                 t.reopen();
             }
-            let changed = here(&mut t.wb);
-            let mut done: Vec<&str> = Vec::new();
-            if turn(&mut t, "ana", false).is_ok() {
-                done.push("ana");
-                let now = here(&mut t.wb);
-                let wrong: Vec<String> = case.right.iter().filter(|(place, text)| now.get(*place).is_none_or(|held| held.0 != *text)).map(|(place, text)| format!("{place} says {:?}, and not {text}", now.get(*place))).collect();
-                assert!(wrong.is_empty(), "{}", wrong.join("\n    "));
-                for who in ["ana", "ben"] {
-                    if turn(&mut t, who, false).is_ok() {
-                        done.push(who);
-                    }
-                }
-                let now = here(&mut t.wb);
-                if done.len() == 3 {
-                    let wrong = differ(&start, &now, &[""]);
-                    assert!(wrong.is_empty(), "all undone, his change last: {} wrong\n    {}", wrong.len(), wrong.join("\n    "));
-                }
+            turn(&mut t, "ana", redo).unwrap();
+            if !redo {
+                same_as(&right, &mut t, "the sheet is back");
             }
-            for who in done.into_iter().rev() {
-                turn(&mut t, who, true).unwrap_or_else(|why| panic!("{who} cannot redo what was undone just now: {why}"));
-            }
-            let wrong = differ(&changed, &here(&mut t.wb), &[""]);
-            assert!(wrong.is_empty(), "redone: {} wrong\n    {}", wrong.len(), wrong.join("\n    "));
-            for who in ["ben", "ana", "ana"] {
-                turn(&mut t, who, false).unwrap_or_else(|why| panic!("{who} cannot undo in the order of the changes: {why}"));
-            }
-            let wrong = differ(&start, &here(&mut t.wb), &[""]);
-            assert!(wrong.is_empty(), "all undone: {} wrong\n    {}", wrong.len(), wrong.join("\n    "));
         }
-    });
+        for who in ["ben", "ben", "ben"] {
+            turn(&mut t, who, false).unwrap();
+        }
+        same_as(&start, &mut t, "and so are the names");
+    }
 }
 
 /// Ben writes a formula that says `Other` while no sheet is called that. It reads the sheet as soon as Undo gives it
@@ -431,6 +538,63 @@ fn the_words_about_a_taken_name_lead_back_to_the_start() {
         }
     }
     assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.join("\n"));
+}
+
+// ---- Copies of a sheet ----
+
+fn copy(wb: &mut Workbook, sheet: &str) -> anyhow::Result<()> {
+    let from = index_of(wb, sheet);
+    let copy = wb.with_sheets(|s| s.duplicate(from))?.index;
+    wb.copy_sheet_things(from, copy)
+}
+
+const COPY_REPORT: Change = Change("sheet_duplicate", |wb| copy(wb, "Report"));
+const READS_THE_COPY: Change = Change("sheet_set", |wb| type_in(wb, "Third", &[("B1", "='Report (1)'!A1*3"), ("B2", "=SUM(goods[n],'Report (1)'!A1:A2)"), ("B3", "=SUM(goods[n])*'Report (1)'!A2")]));
+
+const COPIES: &[Chain] = &[
+    Chain { name: "formulas that read it", changes: &[COPY_REPORT, READS_THE_COPY] },
+    Chain {
+        name: "another name for it, and another copy",
+        changes: &[COPY_REPORT, READS_THE_COPY, Change("sheet_rename", |wb| rename(wb, "Report (1)", "Second")), COPY_REPORT, Change("sheet_set", |wb| type_in(wb, "Third", &[("C1", "='Report (1)'!A1+Second!A1")]))],
+    },
+    Chain {
+        name: "a copy of the copy",
+        changes: &[COPY_REPORT, READS_THE_COPY, COPY_REPORT, Change("", |wb| copy(wb, "Report (1)")), Change("sheet_set", |wb| type_in(wb, "Third", &[("C1", "='Report (2)'!A1+'Report (1) (1)'!A1")]))],
+    },
+    Chain {
+        name: "a copy deleted, and a new one with its name",
+        changes: &[
+            COPY_REPORT,
+            Change("sheet_set", |wb| type_in(wb, "Third", &[("B1", "='Report (1)'!A1*3")])),
+            Change("sheet_delete", |wb| wb.delete_sheet(index_of(wb, "Report (1)"))),
+            Change("sheet_duplicate", |wb| copy(wb, "Other")),
+            Change("sheet_rename", |wb| rename(wb, "Other (1)", "Report (1)")),
+        ],
+    },
+];
+
+/// Redo of the copy gives it the same name again, so what reads it can be redone as well.
+#[test]
+fn a_copied_sheet_and_the_formulas_that_read_it() {
+    walk_each(COPIES);
+}
+
+/// Ben undoes his copy. Before he makes it again, another sheet has its name, so the copy gets the next one. The
+/// formula that he typed for the copy is not brought back: it would read the other sheet.
+#[test]
+fn a_copy_that_gets_another_name_when_it_is_redone() {
+    let mut t = book();
+    Change("sheet_duplicate", |wb| copy(wb, "Other")).run(&mut t.wb, "ana").unwrap();
+    Change("sheet_rename", |wb| rename(wb, "Other (1)", "Report (1)")).run(&mut t.wb, "ana").unwrap();
+    Change("sheet_delete", |wb| wb.delete_sheet(index_of(wb, "Report (1)"))).run(&mut t.wb, "ana").unwrap();
+    COPY_REPORT.run(&mut t.wb, "ben").unwrap();
+    READS_THE_COPY.run(&mut t.wb, "ben").unwrap();
+    for (who, redo) in [("ben", false), ("ben", false), ("ana", false), ("ben", true)] {
+        turn(&mut t, who, redo).unwrap();
+    }
+    assert!(here(&mut t.wb)["the tabs"].0.contains("Report (2)"));
+    let why = turn(&mut t, "ben", true).unwrap_err();
+    assert!(why.contains("there is a new sheet called “Report (1)”"), "{why}");
 }
 
 // ---- The order of the sheets ----

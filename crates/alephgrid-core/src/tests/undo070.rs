@@ -105,6 +105,30 @@ fn two_numbers(wb: &mut Workbook) -> anyhow::Result<()> {
     put(wb, index_of(wb, "Front"), &[("A1", "=Report!A1*2"), ("A2", "=Other!A1*3")])
 }
 
+/// `Front` reads a sheet that is deleted later.
+fn one_number(wb: &mut Workbook, name: &str) -> anyhow::Result<()> {
+    sheet(wb, name, &[("A1", "7")])?;
+    sheet(wb, "Front", &[])?;
+    sheet(wb, "Other", &[("A1", "500")])?;
+    put(wb, index_of(wb, "Front"), &[("A1", &format!("={name}!A1*2"))])
+}
+
+/// `Plan!A1` is pasted over `A3` later, which a plain formula and a range read, or a second formula over the Table.
+fn read_once(wb: &mut Workbook) -> anyhow::Result<()> {
+    sheet(wb, "Plan", PLAN)?;
+    sheet(wb, "Front", &[("A1", "=SUM(goods[x])*Plan!A1"), ("B1", "=Plan!A3*1"), ("C1", "=SUM(goods[x],Plan!A3:A4)")])
+}
+
+fn read_twice(wb: &mut Workbook) -> anyhow::Result<()> {
+    sheet(wb, "Plan", PLAN)?;
+    sheet(wb, "Front", &[("A1", "=SUM(goods[x])*Plan!A1"), ("A2", "=SUM(goods[x])*Plan!A3")])
+}
+
+fn without_report(wb: &mut Workbook) -> anyhow::Result<()> {
+    one_number(wb, "Report")?;
+    wb.delete_sheet(index_of(wb, "Report"))
+}
+
 const ROW_IN: Option<Make> = Some(|wb| rows(wb, index_of(wb, "Plan"), 0, 1));
 const ROW_OUT: Option<Make> = Some(|wb| rows(wb, index_of(wb, "Plan"), 0, -1));
 const EDGE_OUT: Option<Make> = Some(|wb| rows(wb, index_of(wb, "Plan"), 1, -1));
@@ -133,7 +157,10 @@ const COME_BACK: &[Stored] = &[
     stored!("turned", front, ROW_IN),
     stored!("shared_rename", same_cell, TO_OLD),
     stored!("own_above", cell_above, None),
+    stored!("pasted", read_once, None),
     stored!("name", name_of_front, TO_OLD),
+    // 0.7.0 adds a sheet as `Sheet1`, and renames it in the same step.
+    stored!("sheet_again", |wb| one_number(wb, "Report"), Some(|wb| sheet(wb, "Report", &[]))),
     stored!("v060_typed_row_in", front, ROW_IN),
     stored!("v060_row_row_in", front, ROW_IN),
     stored!("v060_sheet_row_in", front, ROW_IN),
@@ -174,6 +201,82 @@ fn what_an_earlier_version_took_away_comes_back_as_it_was() {
     });
 }
 
+/// The second step goes back, forth and back in this version before the first one is undone. What waits for that is the
+/// same then as it was.
+#[test]
+fn a_later_step_is_redone_before_the_first_one_is_undone() {
+    let two: Vec<Stored> = COME_BACK.iter().filter(|case| case.second.is_some()).copied().collect();
+    each(&two, |case| {
+        let before = sound(all(&mut made(&[case.before]).wb));
+        for opens in [false, true] {
+            let mut t = case.open();
+            let closed = all(&mut t.wb);
+            let mut turn = |redo: bool| {
+                if opens {
+                    t.reopen();
+                }
+                flip(&mut t.wb, "local", None, redo).unwrap().expect("a step");
+                all(&mut t.wb)
+            };
+            let between = turn(false);
+            for (when, redo, right) in [("redone", true, &closed), ("undone", false, &between), ("both undone", false, &before)] {
+                let wrong = differ(right, &turn(redo), &[""]);
+                assert!(wrong.is_empty(), "{when}: {} wrong\n    {}", wrong.len(), wrong.join("\n    "));
+            }
+        }
+    });
+}
+
+/// 0.7.0 took the second step back itself before the workbook was closed. What waits had gone along with the new name
+/// there, and came back with the old one.
+#[test]
+fn a_step_that_an_earlier_version_undid_is_redone() {
+    let typed: Make = |wb| put(wb, index_of(wb, "Front"), &["A1", "B1", "C1", "D1"].map(|cell| (cell, "typed")));
+    let case = stored!("rename_undone", front, None);
+    let right = [&[front as Make][..], &[front, typed], &[front, typed, TO_OLD.unwrap()]].map(|makes| all(&mut made(makes).wb));
+    for opens in [false, true] {
+        let mut t = case.open();
+        let wrong = differ(&right[1], &all(&mut t.wb), &[""]);
+        assert!(wrong.is_empty(), "as it was closed: {}", wrong.join("\n    "));
+        for (redo, to) in [(true, 2), (false, 1), (false, 0), (true, 1), (true, 2), (false, 1), (false, 0)] {
+            if opens {
+                t.reopen();
+            }
+            flip(&mut t.wb, "local", None, redo).unwrap().expect("a step");
+            let wrong = differ(&right[to], &all(&mut t.wb), &[""]);
+            assert!(wrong.is_empty(), "with {to} of the two steps: {} wrong\n    {}", wrong.len(), wrong.join("\n    "));
+        }
+    }
+}
+
+/// 0.7.0 added `Report` as `Sheet1` and renamed it then. The sheet that was deleted had that name, so the formula that
+/// waited for it went along, and reads the new sheet. Undo of both steps brings all back. Redo leaves the formula
+/// waiting for the one that it read.
+#[test]
+fn a_formula_that_went_along_with_a_new_sheet_goes_back() {
+    let case = stored!("first_name", |wb| one_number(wb, "Sheet1"), Some(|wb| sheet(wb, "Report", &[])));
+    let before = sound(all(&mut made(&[case.before]).wb));
+    for opens in [false, true] {
+        let mut t = case.open();
+        assert_eq!(all(&mut t.wb)["Front!A1"], ("=Report!A1*2".to_string(), "0".to_string()));
+        for redo in [false, true, false] {
+            for _ in 0..case.steps() {
+                if opens {
+                    t.reopen();
+                }
+                flip(&mut t.wb, "local", None, redo).unwrap().expect("a step");
+            }
+            let now = all(&mut t.wb);
+            if redo {
+                assert_eq!(now["Front!A1"], ("=Sheet1!A1*2".to_string(), "#REF!".to_string()));
+            } else {
+                let wrong = differ(&before, &now, &[""]);
+                assert!(wrong.is_empty(), "{} wrong\n    {}", wrong.len(), wrong.join("\n    "));
+            }
+        }
+    }
+}
+
 /// The first of the two steps is undone by its number, and the second one still counts. That is refused and changes
 /// nothing, or it gives what there is when only the second step is made.
 #[test]
@@ -204,10 +307,16 @@ const REFUSED: &[Stored] = &[
     stored!("shared_row_in", same_cell, ROW_IN),
     stored!("next_row_in", next_cell, ROW_IN),
     stored!("own_below", cell_below, None),
+    // Both formulas say `Plan!A3` since `A1` was pasted there, and one of them read what was there before. Then text was
+    // typed over the other one.
+    stored!("pasted_over", read_twice, Some(|wb| put(wb, index_of(wb, "Front"), &[("A1", "typed")]))),
     // A range of `Plan` and one of `Front` itself: both say `Front` by now.
     stored!("sheet_taken", front, Some(|wb| rename(wb, "Plan", "Front"))),
     // Both formulas of `Front` say `Report`, and only one of them goes back to `Other`.
     stored!("replaced", two_numbers, Some(|wb| rename(wb, "Other", "Report"))),
+    // The formula that was typed over said `Report` when that was deleted. The other sheet had this name then, so the
+    // formula says `Other` once that has its own name again.
+    stored!("typed_gone", without_report, Some(|wb| rename(wb, "Other", "Report"))),
 ];
 
 /// 0.7.0 brought these back with other addresses, all but the first, and said nothing.
@@ -218,7 +327,9 @@ fn what_an_earlier_version_left_open_is_refused_with_the_reason() {
         let (fine, says): (usize, &[&str]) = match case.name {
             "shared_row_in" | "next_row_in" => (1, &["“delete sheet” cannot be undone: ", "“insert rows”", "; nothing was changed"]),
             "own_below" => (0, &["“delete rows” cannot be undone: ", "by the same change", "; nothing was changed"]),
+            "pasted_over" => (1, &["“cut and paste” cannot be undone: ", "pasted over Plan!A3", "by hand"]),
             "sheet_taken" => (1, &["“delete sheet” cannot be undone: ", "“Front”", "; nothing was changed"]),
+            "typed_gone" => (1, &["“edit” cannot be undone: ", "“Other” or “Report”", "; nothing was changed"]),
             _ => (0, &["“rename sheet” cannot be undone: ", "“Report”", "by hand"]),
         };
         for opens in [false, true] {
@@ -245,7 +356,7 @@ fn what_an_earlier_version_left_open_is_refused_with_the_reason() {
     });
 }
 
-/// The way out of the last of these: the person renames the sheet by hand, and the deleted one comes back.
+/// The way out for one of these: the person renames the sheet by hand, and the deleted one comes back.
 #[test]
 fn a_deleted_sheet_comes_back_after_the_other_one_is_renamed_by_hand() {
     let case = REFUSED.iter().find(|case| case.name == "replaced").unwrap();
