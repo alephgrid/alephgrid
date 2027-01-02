@@ -66,6 +66,12 @@ fn is_restless(problem: Option<&str>) -> bool {
     problem.is_some_and(|p| p == RESTLESS || p == MAYBE_RESTLESS)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most rounds in which one call of [`Workbook::sync_pivots`] wrote pivots on this thread.
+    pub(crate) static PIVOT_ROUNDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The staged cells of a range while its pivot is worked out.
 const STAGE: &str = "_rf_pivot_source";
 const BLANK: &str = "(blank)";
@@ -1364,6 +1370,8 @@ impl Workbook {
                 break;
             }
             let Some(written) = self.sync_pivots_once()? else { break };
+            #[cfg(test)]
+            PIVOT_ROUNDS.with(|n| n.set(n.get().max(round as u32 + 1)));
             let all = cells_of(&self.conn)?.len();
             let last = round > 2 * all + 1;
             if round > all {
