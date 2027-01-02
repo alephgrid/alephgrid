@@ -2,7 +2,7 @@
 //! Table that waits for Undo go along with the cells it read, this one lets it stand. So every formula that comes back
 //! reads what it read before the step, or Undo is refused, says why, and changes nothing. What is right is taken from
 //! a workbook that is made here. See `tests/fixtures/undo070/README.md`.
-use super::hiddenundo::{each, flip, latest, put, rows};
+use super::hiddenundo::{area, cut, each, flip, latest, put, rows, Change};
 use super::sheetcomesback::{all, differ, index_of, sound, Places};
 use super::*;
 
@@ -381,11 +381,39 @@ fn a_deleted_sheet_comes_back_after_the_other_one_is_renamed_by_hand() {
     assert_eq!(["A1", "A2"].map(|cell| now[&format!("Front!{cell}")].0.as_str()), ["=Other!A1*2", "=Other!A1*3"]);
 }
 
-/// Three columns of numbers, and a formula over the Table and two of them.
-fn tens(wb: &mut Workbook) -> anyhow::Result<()> {
+/// Three columns of numbers on one sheet, and formulas over the Table and ranges of them on `Front`.
+fn numbers(wb: &mut Workbook, name: &str, formulas: &[(&str, &str)]) -> anyhow::Result<()> {
     let cells: Vec<(String, String)> = (1..=5).flat_map(|r| [("A", 1), ("B", 10), ("C", 100)].map(|(c, by)| (format!("{c}{r}"), (r * by).to_string()))).collect();
-    sheet(wb, "Plan", &cells.iter().map(|(cell, value)| (cell.as_str(), value.as_str())).collect::<Vec<_>>())?;
-    sheet(wb, "Front", &[("A1", "=SUM(goods[x],Plan!B2:B3)")])
+    sheet(wb, name, &cells.iter().map(|(cell, value)| (cell.as_str(), value.as_str())).collect::<Vec<_>>())?;
+    sheet(wb, "Front", formulas)
+}
+
+fn tens(wb: &mut Workbook) -> anyhow::Result<()> {
+    numbers(wb, "Plan", &[("A1", "=SUM(goods[x],Plan!B2:B3)")])
+}
+
+fn whole_columns(wb: &mut Workbook) -> anyhow::Result<()> {
+    numbers(wb, "Plan", &[("A1", "=SUM(goods[x],Plan!B:C)"), ("A2", "=SUM(goods[x],Plan!A:C)")])
+}
+
+fn whole_rows(wb: &mut Workbook) -> anyhow::Result<()> {
+    numbers(wb, "Plan", &[("A1", "=SUM(goods[x],Plan!2:3)"), ("A2", "=SUM(goods[x],Plan!1:3)")])
+}
+
+fn fixed(wb: &mut Workbook) -> anyhow::Result<()> {
+    numbers(wb, "Plan", &[("A1", "=SUM(goods[x],Plan!$B$2:$B$3)"), ("A2", "=SUM(goods[x],Plan!$B$1:$B$3)")])
+}
+
+fn two(wb: &mut Workbook) -> anyhow::Result<()> {
+    numbers(wb, "Plan", &[("A1", "=SUM(goods[x],Plan!B2:B3)"), ("A2", "=SUM(goods[x],Plan!B1:B3)")])
+}
+
+fn on_plus(wb: &mut Workbook) -> anyhow::Result<()> {
+    numbers(wb, "a+b", &[("A1", "=SUM(goods[x],'a+b'!B2:B3)"), ("A2", "=SUM(goods[x],'a+b'!B1:B3)")])
+}
+
+fn on_quote(wb: &mut Workbook) -> anyhow::Result<()> {
+    numbers(wb, "it's", &[("A1", "=SUM(goods[x],'it''s'!B2:B3)"), ("A2", "=SUM(goods[x],'it''s'!B1:B3)")])
 }
 
 const EDGES: &[Stored] = &[
@@ -397,6 +425,17 @@ const EDGES: &[Stored] = &[
     stored!("v060_edge_rows", tens, None),
     stored!("v060_edge_first", tens, None),
     stored!("v060_edge_last", tens, None),
+    // `A2` got shorter and is right. In the file of `turned` the earlier version also undid and redid the deletion.
+    stored!("edge_columns", whole_columns, None),
+    stored!("edge_lines", whole_rows, None),
+    stored!("edge_fixed", fixed, None),
+    stored!("edge_plus", on_plus, None),
+    stored!("edge_quote", on_quote, None),
+    stored!("edge_turned", two, None),
+    stored!("v060_edge_columns", whole_columns, None),
+    stored!("v060_edge_lines", whole_rows, None),
+    stored!("v060_edge_fixed", fixed, None),
+    stored!("v060_edge_turned", two, None),
 ];
 
 /// The edge of a range was deleted with its row or column, and the formula kept its address. Undo would put that on
@@ -423,11 +462,111 @@ fn a_range_that_lost_its_edge_in_an_earlier_version() {
                 t.reopen();
             }
             flip(&mut t.wb, "local", Some(deletion), false).unwrap().unwrap();
-            put(&mut t.wb, front, &[("A1", "=SUM(goods[x],Plan!B2:B3)")]).unwrap();
+            put(&mut t.wb, front, &[("A1", before["Front!A1"].0.as_str())]).unwrap();
             let wrong = differ(&before, &all(&mut t.wb), &[""]);
             assert!(wrong.is_empty(), "{} wrong\n    {}", wrong.len(), wrong.join("\n    "));
         }
     });
+}
+
+/// Two ranges lost an edge with row 2, and two beside them did not: one moved up, one got shorter. Only the first two
+/// stand in the way.
+#[test]
+fn healthy_ranges_beside_one_that_lost_its_edge() {
+    for case in [stored!("edge_beside", tens, None), stored!("v060_edge_beside", tens, None)] {
+        let mut t = case.open();
+        let (deletion, front) = (latest(&t.wb, "local"), index_of(&t.wb, "Front"));
+        for cell in ["A1", "A3"] {
+            let why = format!("{:#}", flip(&mut t.wb, "local", Some(deletion), false).unwrap_err());
+            assert!(why.contains(&format!("the formula in Front!{cell} may have read")), "{case:?}: {why}");
+            put(&mut t.wb, front, &[(cell, "")]).unwrap();
+        }
+        flip(&mut t.wb, "local", Some(deletion), false).unwrap_or_else(|why| panic!("{case:?}: {why:#}")).unwrap();
+        let now = all(&mut t.wb);
+        for (cell, text, shows) in [("A2", "=SUM(goods[x],Plan!B3:B5)", "180"), ("A4", "=SUM(goods[x],Plan!A1:A3)", "66")] {
+            assert_eq!(now[&format!("Front!{cell}")], (text.to_string(), shows.to_string()), "{case:?}");
+        }
+    }
+}
+
+/// The cell of such a formula is moved here. It is the same formula, also while it stands somewhere else, and once it
+/// is back.
+#[test]
+fn a_range_that_lost_its_edge_and_then_its_cell_is_moved() {
+    let moves = [
+        (Change("sheet_move", |wb| cut(wb, index_of(wb, "Front"), "A1", "F9")), "F9"),
+        (Change("sheet_shift_cells", |wb| wb.shift_sheet_cells(index_of(wb, "Front"), area("A1"), crate::CellShift::Down).map(|_| ())), "A2"),
+        (
+            Change("sheet_sort", |wb| {
+                let front = index_of(wb, "Front");
+                put(wb, front, &[("A2", "5")])?;
+                wb.with_sheets(|s| s.sort_range(front, area("A1:A2"), &[crate::SortBy { column: 0, ..Default::default() }], false))
+            }),
+            "A2",
+        ),
+        (Change("sheet_insert_rows", |wb| rows(wb, index_of(wb, "Front"), 0, 1)), "A2"),
+    ];
+    for case in [EDGES[0], EDGES[2], EDGES[7]] {
+        for (change, to) in moves {
+            for (opens, back) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut t = case.open();
+                let deletion = latest(&t.wb, "local");
+                change.run(&mut t.wb, "local").unwrap();
+                if back {
+                    flip(&mut t.wb, "local", None, false).unwrap().unwrap();
+                }
+                if opens {
+                    t.reopen();
+                }
+                all(&mut t.wb);
+                let (was, place) = (fingerprint(&t.wb), if back { "A1" } else { to });
+                let told = format!("{case:?}, {}, back: {back}, opened again: {opens}", change.0);
+                let why = match flip(&mut t.wb, "local", Some(deletion), false) {
+                    Ok(_) => panic!("{told}: it is done, and {place} is {:?}", all(&mut t.wb)[&format!("Front!{place}")]),
+                    Err(why) => format!("{why:#}"),
+                };
+                assert!(why.contains(&format!("the formula in Front!{place} may have read")), "{told}: {why}");
+                assert!(fingerprint(&t.wb) == was, "{told}: something changed");
+                let front = index_of(&t.wb, "Front");
+                put(&mut t.wb, front, &[(place, "")]).unwrap();
+                flip(&mut t.wb, "local", Some(deletion), false).unwrap_or_else(|why| panic!("{told}, cleared: {why:#}")).unwrap();
+            }
+        }
+    }
+}
+
+/// The sheet of such a formula was deleted there too. The formula waits for that, and is no more right when the lost
+/// column is back. In the order of the changes it stands again first.
+#[test]
+fn a_range_that_lost_its_edge_on_a_sheet_that_went_too() {
+    for case in [stored!("edge_gone", tens, None), stored!("v060_edge_gone", tens, None)] {
+        for opens in [false, true] {
+            let mut t = case.open();
+            let (sheet, column) = (latest(&t.wb, "local"), first_of_two(&t.wb));
+            let closed = all(&mut t.wb);
+            let mut turn = |step: u64, redo: bool| {
+                if opens {
+                    t.reopen();
+                }
+                let was = fingerprint(&t.wb);
+                let done = flip(&mut t.wb, "local", Some(step), redo).map_err(|why| format!("{why:#}"));
+                assert!(done.is_ok() || fingerprint(&t.wb) == was, "something changed: {done:?}");
+                done.map(|_| all(&mut t.wb))
+            };
+            turn(column, false).unwrap();
+            let why = match turn(sheet, false) {
+                Ok(now) => panic!("{case:?}: it is done, and A1 is {:?}", now["Front!A1"]),
+                Err(why) => why,
+            };
+            assert!(why.contains("“delete sheet” cannot be undone: ") && why.contains("Redo “delete columns” first"), "{case:?}: {why}");
+            // As the words say.
+            let wrong = differ(&closed, &turn(column, true).unwrap(), &[""]);
+            assert!(wrong.is_empty(), "{case:?}: {}", wrong.join("\n    "));
+            turn(sheet, false).unwrap();
+            let why = turn(column, false).unwrap_err();
+            assert!(why.contains("the formula in Front!A1 may have read"), "{case:?}: {why}");
+        }
+    }
 }
 
 /// A formula that was entered after that, over the cells at the same place, goes along with them.

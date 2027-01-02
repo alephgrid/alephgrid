@@ -65,7 +65,15 @@ these three itself, `Front!A1` is `=Other!A1*2` (1000), `=Sheet1!A1*2` (`#REF!`)
 | edge_rows | the same; rows 2 and 3 deleted |
 | edge_first | the same; row 2 deleted |
 | edge_last | the same; row 3 deleted |
+| edge_gone | as edge_column, and then `Front` deleted |
+| edge_beside | the same numbers, `A1 =SUM(goods[x],Plan!B2:B3)` (110), `A2 =SUM(goods[x],Plan!B3:B5)` (180), `A3 =SUM(goods[x],Plan!C1:C2)` (360) and `A4 =SUM(goods[x],Plan!A1:A3)` (66); row 2 deleted |
+| edge_columns | the same numbers, `A1 =SUM(goods[x],Plan!B:C)` (1710) and `A2 =SUM(goods[x],Plan!A:C)` (1725); column B deleted |
+| edge_lines | the same numbers, `A1 =SUM(goods[x],Plan!2:3)` (615) and `A2 =SUM(goods[x],Plan!1:3)` (726); row 2 deleted |
+| edge_fixed | the same numbers, `A1 =SUM(goods[x],Plan!$B$2:$B$3)` (110) and `A2 =SUM(goods[x],Plan!$B$1:$B$3)` (120); row 2 deleted |
+| edge_plus | as edge_fixed without the `$`, and the sheet is called `a+b` |
+| edge_quote | the same, and the sheet is called `it's` |
+| edge_turned | the same on `Plan`, and the deletion undone and redone |
 | replaced | `Report!A1` 7, `Other!A1` 500, `Front!A1 =Report!A1*2` (14), `Front!A2 =Other!A1*3`; `Report` deleted, `Other` renamed to "Report" |
 
-In the four `edge_` files the formula kept its address and shows an error. Undo in these releases puts it on other cells:
+In the first four `edge_` files the formula kept its address and shows an error. Undo in these releases puts it on other cells:
 `C2:C3` (560), `B4:B5` (150), `B3:B4` (130) and `B2:B4` (150).
