@@ -803,6 +803,22 @@ for (const [what, op, entry, act, undo, setUp] of [
   await expect.poll(before).toEqual([null]);
 });
 
+for (const key of [UNDO, REDO]) test(`what is typed right after ${key === UNDO ? "an Undo" : "a Redo"} that does nothing, because the value before it was refused, is saved`, async ({ page }) => {
+  const { ws, line } = await far(page, "theirs 901");
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  line.intercept("sheet_set");
+  await type(page, "one");
+  await expect.poll(() => line.caught?.op).toBe("sheet_set");
+  await page.keyboard.press(key);
+  await type(page, "next");
+  line.pass();
+  line.release();
+  await expect.poll(() => cells(ws, 901, 2)).toEqual(["theirs 901", "next"]);
+  await expect(note(page)).toContainText("B901, “one”. Not saved: B901 is not empty");
+  expect((await errors(page)).filter((x) => !x.includes("B901 is not empty"))).toEqual([]);
+});
+
 test("Undo pressed twice while a typed value is being saved, which is refused then: the first is for that value, and the second takes back the one entered before it", async ({ page }) => {
   const { ws, line } = await far(page, "theirs 901"), before = () => cells(ws, 2, 2, { column: C });
   await goToCell(page, "C2");
