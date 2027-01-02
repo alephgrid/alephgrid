@@ -107,13 +107,15 @@ renamed or deleted column, a move of a table on its sheet. The log is stored in 
 * **A deleted sheet whose name is taken** does not come back. The message names the step that gave the other
   sheet this name: undo that one first. If you rename the other sheet by hand instead, formulas that say the
   name go on reading that sheet. When the other sheet was deleted as well, the first one still does not come back
-  if formulas may have read the other one in between. Undo the later changes first. If the tab on its left is
-  gone, the sheet comes back after the nearest one on its left that is still there.
+  if formulas may have read the other one in between, or were entered for it. Undo the later changes first. If the
+  tab on its left is gone, the sheet comes back after the nearest one on its left that is still there.
 * **A name that a sheet got goes back alone.** A formula that names a deleted sheet reads the next sheet that
   gets this name. Undo of that does not take the formula along: it waits for the deleted sheet again. It is
   refused when somebody changed or moved such a formula since.
 * **Steps that an earlier version made or undid last** keep less. Undo looks in the other steps for what they do
-  not say. It is refused when nothing tells which cell or sheet a formula read.
+  not say. It is refused when nothing tells which cell or sheet a formula read. So it is when such a version
+  deleted a row or column at the edge of a range that a formula over a table reads. Clear the cell that the message
+  names, undo the deletion from Change history, and enter the formula again.
 * **Locks count as for any other change,** also on a hidden sheet: undo and redo change nothing that a
   lock protects, and do not take a sheet with locked cells away.
 * **What does not block it:** a column added or renamed since, a table's sheet added or removed,

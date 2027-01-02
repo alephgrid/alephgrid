@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{bail, Result};
 use duckdb::{params, OptionalExt};
-use ironcalc::base::{LineChange, StepCell, StepDiffs};
+use ironcalc::base::{LineChange, StepCell, StepDiffs, StepLines};
 use serde::{Deserialize, Serialize};
 
 use crate::cellshift::CellShift;
@@ -38,10 +38,10 @@ use crate::links::{cells_read, sheets_read};
 use crate::model::{Conflict, FormulaLanguage};
 use crate::sheetlocks::Tabs;
 use crate::sheetnames::{same, Follows, Log, Names, Read, Says, When};
-use crate::sheets::{LINK_SHEET, SPILL_PREFIX};
+use crate::sheets::{LINK_SHEET, MAX_ROWS, SPILL_PREFIX};
 use crate::steps::{all_parts, unknown_since, Footprint, Part, SheetStep, StepDraft, StepInfo, TOO_MUCH};
 use crate::storage;
-use crate::table_formula::{lost_reference, references, rename_column, rename_table, rename_table_column, rewrite_cells, rewrite_ranges, CellRef, FormulaError, RangeRef, Reference, Remember};
+use crate::table_formula::{lost_reference, references, rename_column, rename_table, rename_table_column, rewrite_cells, rewrite_ranges, CellRef, FormulaError, RangeForm, RangeRef, Reference, Remember};
 use crate::workbook::Workbook;
 
 /// A formula over Tables. Its text is stored beside the sheets.
@@ -311,7 +311,7 @@ pub(crate) fn ranges_of(formula: &str) -> Vec<RangeRef> {
 fn may_have_moved(diffs: &[StepDiffs], sheet: u32, cell: &CellRef) -> bool {
     let (row, column) = (cell.row as i32, cell.column as i32);
     let lines: Vec<_> = diffs.iter().flat_map(StepDiffs::lines).filter(|l| l.sheet == sheet).collect();
-    let past = |l: &ironcalc::base::StepLines| {
+    let past = |l: &StepLines| {
         let first = if let LineChange::Moved(by) = l.change { l.at.min(l.at + by) } else { l.at };
         (if l.rows { row } else { column }) >= first
     };
@@ -359,7 +359,7 @@ pub(crate) fn mixes(diffs: &[StepDiffs], parts: &[Part]) -> bool {
 }
 
 /// The slot of a cell with a formula over Tables, from its content in either notation.
-fn slot_in(content: &str) -> Option<u32> {
+pub(crate) fn slot_in(content: &str) -> Option<u32> {
     let content = content.strip_prefix('=').unwrap_or(content);
     if let Some(rest) = content.strip_prefix(SPILL_PREFIX) {
         return rest.split_once('!')?.0.parse().ok();
@@ -725,6 +725,7 @@ impl Workbook {
         let _known = Remember::formulas();
         self.expect_own_moves_known(flip)?;
         self.expect_own_paste_known(flip)?;
+        self.expect_own_edges_known(flip)?;
         let back = self.slots_back(flip);
         let loose = self.loose(flip, &back)?;
         let follow = loose.iter().filter(|(_, l)| l.ranges.as_ref().is_some_and(|r| !r.is_empty())).map(|(slot, _)| *slot).collect();
@@ -936,6 +937,49 @@ impl Workbook {
                 let (what, cell) = (flip.what, cell.text((false, false)));
                 bail!(Conflict::moved(format!("{what}: a cell was pasted over {cell}, and nothing tells which formulas over Tables read the one that was there before. Move the cell back by hand, and check these formulas.")));
             }
+        }
+        Ok(())
+    }
+
+    /// Before 0.8.0 a formula over Tables kept its address when a whole row or column went that was an edge of a
+    /// range in it. Putting the row back moves that address on, and it is the one of other cells then. The text
+    /// does not tell that from a formula that is right.
+    fn expect_own_edges_known(&self, flip: &Flip) -> Result<()> {
+        if flip.ours() {
+            return Ok(());
+        }
+        // What the step took out last, and would put back now.
+        let out = if flip.undo() { LineChange::Deleted } else { LineChange::Inserted };
+        let lines: Vec<StepLines> = flip.diffs.iter().flat_map(StepDiffs::lines).collect();
+        if !lines.iter().any(|l| l.change == out) || !self.sheets().lost_ranges() {
+            return Ok(());
+        }
+        // Formulas that were entered after that are right.
+        let mut known: BTreeSet<u32> = flip.kept().iter().filter_map(|t| if let TextOf::Slot(slot) = t.of { Some(slot) } else { None }).collect();
+        for later in flip.others().filter(|o| o.step > flip.info.last) {
+            let diffs = self.diffs_of(later.step)?.unwrap_or_default();
+            let sheets = self.sheets();
+            known.extend(diffs.iter().flat_map(|d| sheets.step_formulas(d, false)).filter_map(|f| slot_in(&f.text)));
+        }
+        let names: Vec<(u32, String)> = self.sheets().every_sheet();
+        let edge = |range: &RangeRef, l: &StepLines| {
+            let (here, all, (first, last)) = match l.rows {
+                true => (range.form != RangeForm::Columns, MAX_ROWS, (range.row, range.end_row)),
+                false => (range.form != RangeForm::Rows, u32::MAX, (range.column, range.end_column)),
+            };
+            // With several changes to the lines the places of the later ones count from those of the first.
+            let one = lines.iter().filter(|o| (o.sheet, o.rows) == (l.sheet, l.rows)).count() == 1;
+            let within = |at: u32| at < all && at as i32 >= l.at && (!one || (at as i32) < l.at + l.count);
+            here && (within(first) || within(last))
+        };
+        for c in storage::table_cells(&self.conn)?.iter().filter(|c| self.stands(c.slot) && !known.contains(&c.slot)) {
+            let lost = |range: &RangeRef| lines.iter().any(|l| names.iter().any(|(id, name)| *id == l.sheet && same(name, &range.sheet)) && edge(range, l));
+            if !ranges_of(&c.formula).iter().any(lost) {
+                continue;
+            }
+            let place = self.sheets().slot_cells().into_iter().find(|p| p.slot == c.slot).map_or_else(|| "a sheet cell".into(), |p| p.cell.text((false, false)));
+            let (label, turn) = (&flip.info.label, if flip.undo() { "undo" } else { "redo" });
+            bail!(Conflict::moved(format!("{}: the formula in {place} may have read cells that it took away, and nothing tells which. Clear that cell, {turn} “{label}” in Change history, and enter the formula again.", flip.what)));
         }
         Ok(())
     }

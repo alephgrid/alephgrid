@@ -713,6 +713,14 @@ impl Sheets {
             })
     }
 
+    /// Whether a range of a formula over Tables ever lost an edge. Its tracker did then, and a formula stays in
+    /// the list of its sheet when no cell holds it any more.
+    pub(crate) fn lost_ranges(&self) -> bool {
+        let Some(m) = &self.model else { return false };
+        let links = m.get_model().workbook.worksheets.iter().find(|w| w.name == LINK_SHEET);
+        links.is_some_and(|w| w.shared_formulas.iter().any(|f| f.starts_with("ROWS(") && f.contains("#REF!")))
+    }
+
     /// The result of calling `d` with `args` as cell inputs, as displayed, and its kind.
     pub fn test_function_call(&mut self, d: &crate::functions::FunctionDefinition, args: &[crate::functions::TestValue]) -> Result<(String, crate::functions::TestValueKind)> {
         use crate::functions::{TestValue, TestValueKind, TypedTestValue, TEST_ERRORS};

@@ -25,10 +25,10 @@ use anyhow::{bail, Result};
 use ironcalc::base::new_empty::copy_name;
 use ironcalc::base::{Along, NameGiven, StepCell, StepDiffs, StepSheet};
 
-use crate::comesback::{ranges_of, sheets_named, Flip};
+use crate::comesback::{ranges_of, sheets_named, slot_in, Flip};
 use crate::links::cells_read;
 use crate::model::Conflict;
-use crate::steps::{sheet_steps, Footprint, SheetStep};
+use crate::steps::{sheet_steps, Footprint, SheetStep, StepInfo};
 use crate::storage;
 use crate::workbook::Workbook;
 
@@ -528,9 +528,12 @@ impl<'l> Log<'l> {
         past.reads(says, name, (&was, &is), own, |at| Ok(self.whole()?.gone(at)), reads)
     }
 
-    /// The sheets that had this name at some time since `revision`.
-    fn had(&self, name: &str, revision: u64) -> BTreeSet<u32> {
-        self.past.since(revision).flat_map(|turn| [called(&turn.before, name), called(&turn.play().0, name)]).flatten().collect()
+    /// The sheets that went with this name since `revision`, and are not there. What reads a sheet that gets
+    /// another name goes along with it, or the step says what waits. So one of those left nothing behind.
+    fn went_as(&self, name: &str, revision: u64) -> BTreeSet<u32> {
+        let had: BTreeSet<u32> = self.past.since(revision).flat_map(|turn| [called(&turn.before, name), called(&turn.play().0, name)]).flatten().collect();
+        let gone = self.past.gone(u64::MAX).names.into_iter();
+        gone.filter(|(sheet, last)| had.contains(sheet) && last.as_ref().is_none_or(|last| same(last, name))).map(|(sheet, _)| sheet).collect()
     }
 
     /// Every name that a sheet had since `revision`, in lowercase.
@@ -607,9 +610,10 @@ impl Gone {
 }
 
 impl Workbook {
-    /// Refuse when a sheet that comes back, or gets its earlier name back, finds another one with it.
-    pub(crate) fn expect_free_names(&self, diffs: &[StepDiffs], undo: bool, what: &str) -> Result<()> {
-        let changes = changes_of(diffs);
+    /// Refuse when a sheet that comes back, or gets its earlier name back, finds another one with it. For `since`
+    /// see [`Flip`].
+    pub(crate) fn expect_free_names(&self, diffs: &[StepDiffs], info: &StepInfo, since: &[SheetStep], what: &str) -> Result<()> {
+        let (undo, changes) = (info.done, changes_of(diffs));
         if changes.is_empty() {
             return Ok(());
         }
@@ -621,16 +625,34 @@ impl Workbook {
                 let other = names.iter().find(|(id, called)| **id != sheet && called.as_ref().is_some_and(|called| same(called, &is)));
                 if let Some((other, Some(called))) = other {
                     let hidden = tabs.iter().any(|(id, _, hidden)| id == other && *hidden);
-                    bail!(Conflict::values(format!("{what}: there is a new sheet called “{called}”. {}", self.how_to_free(*other, called, hidden)?)));
+                    bail!(Conflict::values(format!("{what}: {}", self.how_to_free(*other, called, hidden, info, since)?)));
                 }
             }
         }
         Ok(())
     }
 
-    /// What to do about a sheet that has the name which another one is to get back. Renaming it by hand frees
-    /// the name too. But then all that says the name goes along, also what waits for the other sheet.
-    fn how_to_free(&self, sheet: u32, name: &str, hidden: bool) -> Result<String> {
+    /// The sheet that has the name which another one is to get back, and what to do about it. Renaming it by hand
+    /// frees the name too. But then all that says the name goes along, also what waits for the other sheet.
+    fn how_to_free(&self, sheet: u32, name: &str, hidden: bool, info: &StepInfo, since: &[SheetStep]) -> Result<String> {
+        // It can have come back with a step that was undone since: that one is redone.
+        for step in since.iter().rev().filter(|step| step.step != info.step && step.turned_since(info.last)) {
+            let changes = self.diffs_of(step.step)?.map(|diffs| changes_of(&diffs)).unwrap_or_default();
+            let gives = |change: &StepSheet| match change {
+                StepSheet::Removed { sheet: id, name: called } | StepSheet::Renamed { sheet: id, from: called, .. } if !step.done => *id == sheet && same(called, name),
+                StepSheet::Added { sheet: id, .. } | StepSheet::Copied { sheet: id, .. } | StepSheet::Renamed { sheet: id, .. } if step.done => *id == sheet,
+                _ => false,
+            };
+            if !changes.iter().any(gives) {
+                continue;
+            }
+            if !step.done {
+                let rename = if hidden { "show the sheet and rename it" } else { "rename the sheet" };
+                return Ok(format!("there is a sheet called “{name}” again. Redo “{}” first. If you {rename} by hand instead, formulas that read “{name}” now go on reading it.", step.label));
+            }
+            break;
+        }
+        let new = format!("there is a new sheet called “{name}”.");
         let mut gave = None;
         for step in sheet_steps(&self.conn, 0)?.into_iter().rev() {
             if !step.done || !(step.foot.tabs.contains(&sheet) || step.foot.settings.contains(&sheet)) {
@@ -651,11 +673,11 @@ impl Workbook {
         Ok(match gave {
             Some(step) => {
                 let rename = if hidden { "show the sheet and rename it" } else { "rename the sheet" };
-                format!("Undo “{}” first. If you {rename} by hand instead, formulas that read “{name}” now go on reading it.", step.label)
+                format!("{new} Undo “{}” first. If you {rename} by hand instead, formulas that read “{name}” now go on reading it.", step.label)
             }
             None => {
                 let rename = if hidden { "Show it and rename it" } else { "Rename it" };
-                format!("{rename}, and try again. Formulas that read “{name}” now go on reading it.")
+                format!("{new} {rename}, and try again. Formulas that read “{name}” now go on reading it.")
             }
         })
     }
@@ -696,7 +718,7 @@ impl Workbook {
         let log = Log::new(self, flip)?;
         for (sheet, then) in log.comes() {
             let Some(Some(name)) = then.get(&sheet) else { continue };
-            let mut others = log.had(name, flip.info.last);
+            let mut others = log.went_as(name, flip.info.last);
             others.remove(&sheet);
             if others.is_empty() || !self.says(name)? {
                 continue;
@@ -708,6 +730,11 @@ impl Workbook {
                 };
                 if went_along {
                     bail!(Conflict::values(format!("{}: another sheet was called “{name}” since (“{}”), and formulas that read “{name}” may mean that one; nothing was changed", flip.what, other.label)));
+                }
+                // What was written while it had the name reads that one too.
+                let then = log.past.at(other.flips.last().copied().unwrap_or(other.step));
+                if called(then, name).is_some_and(|sheet| others.contains(&sheet)) && self.wrote(other, name)? {
+                    bail!(Conflict::values(format!("{}: formulas that read “{name}” were written since (“{}”), when another sheet was called that; nothing was changed", flip.what, other.label)));
                 }
             }
         }
@@ -781,6 +808,24 @@ impl Workbook {
             (false, _) => "Rename the sheet by hand, and check these formulas: they go with it.",
         };
         bail!(Conflict::values(format!("{}: {was} another sheet called “{name}” before, and formulas that read “{}” may mean that one. {by_hand}", flip.what, rename.loses)))
+    }
+
+    /// Whether the last turn of a step wrote a formula or a name that says the name of a sheet.
+    fn wrote(&self, step: &SheetStep, name: &str) -> Result<bool> {
+        if !step.foot.formulas && !step.foot.names {
+            return Ok(false);
+        }
+        let Some(diffs) = self.diffs_of(step.step)? else { return Ok(true) };
+        let texts: Vec<String> = {
+            let sheets = self.sheets();
+            diffs.iter().flat_map(|d| sheets.step_formulas(d, !step.done)).map(|f| f.text).collect()
+        };
+        if texts.iter().any(|text| names(text, name)) {
+            return Ok(true);
+        }
+        let slots: BTreeSet<u32> = texts.iter().filter_map(|text| slot_in(text)).collect();
+        let reads = |text: &str| sheets_named(text).iter().any(|(first, _)| same(first, name));
+        Ok(!slots.is_empty() && storage::table_cells(&self.conn)?.iter().any(|c| slots.contains(&c.slot) && reads(&c.formula)))
     }
 
     /// Whether a formula or a name that the step brings back says the name of a sheet.

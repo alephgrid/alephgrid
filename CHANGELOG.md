@@ -52,6 +52,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   cells of a deleted sheet come back too.
   - What an earlier version deleted comes back with the `#REF!` that the formulas have by then: those of a deleted
     sheet, and those that read deleted rows, columns or cells.
+  - When an earlier version deleted the first or last row or column of a range that a formula over a Table reads,
+    the formula kept its address and showed an error, and Undo put it on other cells. Now Undo is refused. The
+    message names the cell and says how to get both back.
   - When you delete the first or last row or column of a range that a formula over a Table reads, the formula
     shows `#REF!` until you undo that or enter the range again. Before, it kept the old address and could
     show a wrong number later, with no mark.
@@ -71,7 +74,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - When a deleted sheet cannot come back because another one has its name, the message names the step to undo
     first. If you rename the other sheet by hand instead, formulas that say this name go on reading that sheet.
     The sheet does not come back either when another one had its name since, was deleted too, and formulas may
-    have read that one.
+    have read that one or were entered for it.
   - **Steps of earlier versions say less.** They do not say which formulas named a sheet before it got its name,
     or which formulas over a Table read a cell before another one was pasted over it. This version looks for
     that in the other undo steps, and refuses when they do not tell. The exception: a formula named a sheet that

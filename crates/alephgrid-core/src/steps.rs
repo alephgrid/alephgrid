@@ -1290,7 +1290,7 @@ impl Workbook {
         };
         // This step is one of them.
         let since = sheet_steps(&self.conn, info.step.saturating_sub(1))?;
-        self.expect_free_names(&diffs, undo, &what)?;
+        self.expect_free_names(&diffs, &info, &since, &what)?;
         let mut along = Vec::new();
         {
             let flip = Flip { info: &info, foot: foot.as_ref(), parts: &parts, diffs: &diffs, since: &since, what: &what };
