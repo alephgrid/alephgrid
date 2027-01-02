@@ -55,7 +55,7 @@ pub struct Proposal {
 pub(crate) fn facts_now(state: &Shared, space: &str, workbook: &str, cs: &Changeset, rules: &[policy::PolicyRule]) -> Result<Facts> {
     let mut f = policy::facts_for(&state.auth.store, space, workbook, cs, rules)?;
     if cs.state == "pending" && !cs.effect.premises.is_empty() && rules.iter().any(|r| r.when.premise_moved.is_some()) {
-        let checks = state.get(workbook)?.with_reader(|r| Ok(super::premises::evaluate(state, workbook, r, &cs.effect.premises)))?;
+        let checks = state.get(workbook)?.read_blocking(super::premises::read_for(state), |r| Ok(super::premises::evaluate(state, workbook, r, &cs.effect.premises)))?;
         f = f.with_premise_checks(&checks);
     }
     Ok(f)
@@ -1404,10 +1404,10 @@ pub mod routes {
         })
         .await?;
         let w = id.clone();
-        let (mut v, c, link) = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| {
+        let (mut v, c, link, revision) = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| {
             let c = wb.changeset(&cs)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
             let link = super::super::sources::linked_target(wb, &c.op).ok().flatten();
-            Ok((super::view_for_readers(wb, &w, &c, hiding), c, link))
+            Ok((super::view_for_readers(wb, &w, &c, hiding), c, link, wb.revision()?))
         })
         .await?;
         // A linked table (E2): whether approving writes to its source, or what was written.
@@ -1460,38 +1460,32 @@ pub mod routes {
                 v["sample"] = sv;
             }
         }
-        // While it waits: its evidence checked against the data now (F1), and what it does to
-        // its agent's exposure budgets now (F3).
-        let (s, w) = (state.clone(), id.clone());
-        let live = crate::http::blocking(move || -> anyhow::Result<(Option<Value>, Option<Value>)> {
-            if c.state != "pending" && c.state != "applied" {
-                return Ok((None, None));
-            }
-            let premises = if c.effect.premises.is_empty() || c.state != "pending" {
-                None
-            } else {
-                let checks = s.get(&w)?.with_reader(|r| Ok(super::super::premises::evaluate(&s, &w, r, &c.effect.premises)))?;
-                let mut list = c.effect.premises.clone();
+        let c = std::sync::Arc::new(c);
+        // While it waits: its evidence checked against the data now (F1). When the data cannot be
+        // read, the page says so at each premise.
+        if c.state == "pending" && !c.effect.premises.is_empty() {
+            let (s, w, c2) = (state.clone(), id.clone(), c.clone());
+            let premises = crate::http::blocking(move || {
+                let mut list = c2.effect.premises.clone();
+                let read = s.get(&w).and_then(|h| h.read_blocking(super::super::premises::read_for(&s), |r| Ok(super::super::premises::evaluate(&s, &w, r, &list))));
+                let checks = read.unwrap_or_else(|e| super::super::premises::unchecked(&list, revision, &e));
                 for (p, ch) in list.iter_mut().zip(checks) {
                     p.check = Some(ch);
                 }
-                Some(super::super::premises::view_for_people(&list))
-            };
-            let exposure = match c.proposer.strip_prefix("agent:") {
-                Some(_) => {
-                    let owners = super::super::exposure::owners_of_proposer(&s.auth.store, &c.proposer)?;
-                    Some(json!(super::super::exposure::lines_all(&s.auth.store, &owners, &w, &c.effect, &c.id)?))
-                }
-                None => None,
-            };
-            Ok((premises, exposure))
-        })
-        .await;
-        if let Ok((premises, exposure)) = live {
-            if let Some(p) = premises {
+                Ok(super::super::premises::view_for_people(&list))
+            });
+            if let Ok(p) = premises.await {
                 v["premises"] = p;
             }
-            if let Some(e) = exposure {
+        }
+        // And what it does to its agent's exposure budgets now (F3). Needs no reader.
+        if matches!(c.state.as_str(), "pending" | "applied") && c.proposer.starts_with("agent:") {
+            let (s, w, c2) = (state.clone(), id.clone(), c.clone());
+            let exposure = crate::http::blocking(move || {
+                let owners = super::super::exposure::owners_of_proposer(&s.auth.store, &c2.proposer)?;
+                Ok(json!(super::super::exposure::lines_all(&s.auth.store, &owners, &w, &c2.effect, &c2.id)?))
+            });
+            if let Ok(e) = exposure.await {
                 v["exposure"] = e;
             }
         }

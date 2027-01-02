@@ -14,14 +14,14 @@ use alephgrid_core::ColumnLabel;
 
 use crate::auth::{Cap, Principal};
 use crate::http::{blocking, ApiResult};
-use crate::state::{Shared, Work};
+use crate::state::{ReadFor, Shared, Work};
 
 /// `GET /api/workbooks/{id}/labels`: every column label of the workbook.
 pub async fn get(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<Json<Vec<ColumnLabel>>> {
     Ok(Json(
         blocking(move || {
             state.require_workbook(&p, &id, Cap::View)?;
-            state.get(&id)?.with_reader(|r| r.labels())
+            state.get(&id)?.read_blocking(ReadFor::person(&state), |r| r.labels())
         })
         .await?,
     ))
@@ -72,7 +72,7 @@ pub async fn sheet_get(State(state): State<Shared>, Extension(p): Extension<Prin
     Ok(Json(
         blocking(move || {
             state.require_workbook(&p, &id, Cap::View)?;
-            state.get(&id)?.with_reader(|r| r.sheet_labels())
+            state.get(&id)?.read_blocking(ReadFor::person(&state), |r| r.sheet_labels())
         })
         .await?,
     ))

@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use alephgrid_server::sched::Ticket;
+use alephgrid_server::state::ReadFor;
 use common::*;
 use serde_json::{json, Value};
 use waiting::*;
@@ -770,7 +771,7 @@ async fn the_reviewer_is_told_that_evidence_still_waits() {
     let h = server.state.controller.handle(&wb).unwrap();
     let id = out["changeset"].as_str().unwrap().to_string();
     let changeset = h.with_engine(move |wb| wb.changeset(&id)).unwrap().unwrap();
-    let checks = h.with_reader(|r| Ok(alephgrid_server::governance::premises::evaluate(&server.state, &wb, r, &changeset.effect.premises))).unwrap();
+    let checks = h.read_blocking(ReadFor::server(), |r| Ok(alephgrid_server::governance::premises::evaluate(&server.state, &wb, r, &changeset.effect.premises))).unwrap();
     drop(h);
     assert_eq!((checks.len(), checks[0].status.as_str()), (1, "holds"), "{}", checks[0].reason);
     assert!(checks[0].reason.contains("2 of the cells it read still wait for new results"), "{}", checks[0].reason);
@@ -1334,7 +1335,7 @@ async fn issue_321_the_reviewer_is_told_that_rows_in_the_evidence_still_wait() {
         use alephgrid_server::governance::premises::{evaluate, for_proposal};
         let (premises, _) = for_proposal(&server.state, &connection, run, &wb).unwrap();
         assert_eq!(premises.len(), 4, "each read is evidence");
-        let checks = h.with_reader(|r| Ok(evaluate(&server.state, &wb, r, &premises))).unwrap();
+        let checks = h.read_blocking(ReadFor::server(), |r| Ok(evaluate(&server.state, &wb, r, &premises))).unwrap();
         premises.iter().zip(checks).map(|(p, c)| (format!("{} {}", p.tool, p.request), c.status, c.reason)).collect()
     };
     for (what, status, reason) in check("before") {
