@@ -4062,10 +4062,18 @@ export class WorkbookScreen {
         out.push(e);
         continue;
       }
-      // What was never sent left the cell as it was.
-      while (w.over && w.state === "unsent") w = w.over;
+      const clears = e.value === null;
+      // What was never sent left the cell as it was. So did what was refused.
+      while (w.over && (w.state === "unsent" || (clears && w.state === "refused"))) w = w.over;
       const base = w.state === "saved" ? told(w.text) : w.base, now: GridEdit = { ...e, over: undefined, base };
-      if (w.state === "refused") return w.text === undefined ? "the paste or fill made over this cell just before was refused." : "the entry made in this cell just before was refused.";
+      if (w.state === "refused") {
+        if (w.text === undefined) return "the paste or fill made over this cell just before was refused.";
+        if (!clears || base !== undefined) return "the entry made in this cell just before was refused.";
+        // It was refused for what the cell holds (see `asked`). Delete was pressed before the person saw that, so it is
+        // asked about in its turn.
+        out.push({ ...now, base: null, since: NEVER });
+        continue;
+      }
       if (!w.state || (w.state === "unsent" && base === undefined)) return lost;
       if (w.state === "saved" && base === undefined) unsure.push({ e: now, since: { at: w.at ?? 0 } });
       out.push(now);
