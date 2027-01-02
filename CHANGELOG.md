@@ -27,10 +27,14 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   that goes by another pivot table or a data table. Then the pivot table kept an old total, with no mark. This was
   wrong in 0.7.0 and before as well.
 - **A data table or pivot table that reads its own numbers is marked as out of date.** Its numbers grew
-  with every change, with no mark. It follows again when the formulas allow it. This is found too when `INDIRECT` or
-  `OFFSET` hides it and random numbers are on the way.
+  with every change, with no mark. It follows again when the formulas allow it.
 - **A SQL function or query that needs something Alephgrid does not have says so.** It told you to install an
   extension of the database, which nobody can do here.
+
+### Known issues
+
+- A data table or pivot table that reads its own results through `INDIRECT` or `OFFSET`, with a random number such
+  as `RAND` on the way, is not marked, and its numbers change with every edit. (#476)
 
 ## 0.7.1-rc.1 - 2027-01-02
 

@@ -34,7 +34,7 @@ thread_local! {
     /// How many rounds of data tables and pivots were made on this thread.
     pub(crate) static FOLLOW_ROUNDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
-pub(crate) fn follow_time() -> Duration {
+fn follow_time() -> Duration {
     #[cfg(test)]
     return LONGEST_FOLLOW.with(std::cell::Cell::get);
     #[cfg(not(test))]
@@ -173,22 +173,7 @@ impl DataTable {
         let here = |a: &CellArea| Block { sheet, ..Block::of(0, a) };
         let cells = self.formulas().into_iter().map(|c| CellArea { row: c.row, column: c.column, rows: 1, columns: 1 });
         let from: Vec<Block> = cells.chain(self.values()).map(|a| here(&a)).collect();
-        judge.circle(s, &from, &here(&self.results()), &self.tries(s, sheet))
-    }
-
-    /// The values it tries, each with the input cells they go into.
-    fn tries(&self, s: &Sheets, sheet: u32) -> Vec<Vec<(CellPlace, String)>> {
-        let a = &self.area;
-        let value = |row: u32, column: u32| s.held(sheet, row, column).map(|v| v.input()).unwrap_or_default();
-        let into = |spot: CellSpot, v: &String| (CellPlace { sheet, row: spot.row, column: spot.column }, v.clone());
-        let top: Vec<String> = (1..a.columns).map(|c| value(a.row, a.column + c)).collect();
-        let left: Vec<String> = (1..a.rows).map(|r| value(a.row + r, a.column)).collect();
-        match (self.row_input, self.column_input) {
-            (Some(ri), Some(ci)) => left.iter().flat_map(|l| top.iter().map(move |t| vec![into(ri, t), into(ci, l)])).collect(),
-            (None, Some(ci)) => left.iter().map(|l| vec![into(ci, l)]).collect(),
-            (Some(ri), None) => top.iter().map(|t| vec![into(ri, t)]).collect(),
-            (None, None) => Vec::new(),
-        }
+        judge.circle(s, &from, &here(&self.results()))
     }
 
     /// Keep the results and say that they may be wrong.
@@ -686,7 +671,7 @@ impl Workbook {
 
     /// The data tables, and the pivots that go by their results: those were written before the results were.
     pub(crate) fn settle_data_tables_and_pivots(&mut self) -> Result<()> {
-        let mut until = Instant::now() + follow_time();
+        let until = Instant::now() + follow_time();
         // A data table may read a pivot in turn: after as many rounds as there are such data tables all are
         // right, unless one goes by itself. A few rounds are made without counting.
         let mut circle_seen = 0;
@@ -708,7 +693,7 @@ impl Workbook {
             #[cfg(test)]
             FOLLOW_ROUNDS.with(|n| n.set(n.get() + 1));
             let before = self.sheet_epoch;
-            self.settle_data_tables(&mut until, patience)?;
+            self.settle_data_tables(until, patience)?;
             let settled = self.sheet_epoch;
             if settled == before || !crate::sheetpivots::any_pivots(&self.conn)? {
                 break;
@@ -725,7 +710,7 @@ impl Workbook {
     /// Undo and redo as well: a step puts back the results it knew, and those are of other inputs
     /// when the table did not follow then (up to 0.7.0 one on a hidden sheet did not) or was worked
     /// out since by no step. Where the step's results are the right ones, comparing is all it costs.
-    fn settle_data_tables(&mut self, until: &mut Instant, patience: Patience) -> Result<()> {
+    fn settle_data_tables(&mut self, until: Instant, patience: Patience) -> Result<()> {
         if !any(&self.conn)? {
             return Ok(());
         }
@@ -777,7 +762,7 @@ impl Workbook {
                 let patience = patience.min(if rounds > 2 * tables_before + 1 { Patience::None } else if rounds > tables_before { Patience::Little } else { Patience::Full });
                 let (mut given_up, mut unsure) = (false, HashSet::new());
                 if patience < Patience::Full && formulas.is_some() {
-                    let (s, at) = (self.sheets(), Instant::now());
+                    let s = self.sheets();
                     due.retain(|i| {
                         let t = &mut all.tables[*i];
                         let (circle, last) = (t.comes_back(judge, &s, info.index), patience == Patience::None);
@@ -788,8 +773,6 @@ impl Workbook {
                         }
                         !t.stale && (!last || unsure.contains(i))
                     });
-                    // Looking for a circle has a limit of its own, and takes no time from the tables.
-                    *until += at.elapsed();
                 }
                 if due.is_empty() {
                     if judged || given_up {
@@ -803,7 +786,7 @@ impl Workbook {
                 for i in due {
                     let t = &mut all.tables[i];
                     let values = match (&mut trial, &marks[i]) {
-                        (Some(trial), Some(_)) => work_out(trial, info.index, t, *until).ok().flatten(),
+                        (Some(trial), Some(_)) => work_out(trial, info.index, t, until).ok().flatten(),
                         _ => None,
                     };
                     match values {
