@@ -199,6 +199,52 @@ impl<'a> Model<'a> {
         self.parsed_defined_names = parsed_defined_names;
     }
 
+    /// Only what these names refer to has changed: reads the names again, and of the formulas
+    /// those that use one of them, as they hold its text (Alephgrid patch). The caller evaluates.
+    pub(crate) fn reset_names(&mut self, names: &[&str]) {
+        let defined_names = self.workbook.get_defined_names_with_scope();
+        self.parser
+            .set_worksheets_and_names(self.workbook.get_worksheet_names(), defined_names);
+        self.parse_defined_names();
+        let lower: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        let is_name = |word: &str| {
+            if word.is_ascii() {
+                lower.iter().any(|n| n.eq_ignore_ascii_case(word))
+            } else {
+                lower.contains(&word.to_lowercase())
+            }
+        };
+        let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?');
+        let uses_one = |formula: &str| formula.split(|c: char| !in_name(c)).any(is_name);
+
+        let (locale, language) = (self.locale, self.language);
+        self.parser.set_locale(get_default_locale());
+        self.parser.set_language(get_default_language());
+        self.parser.set_lexer_mode(LexerMode::R1C1);
+        for (worksheet, parsed) in self
+            .workbook
+            .worksheets
+            .iter()
+            .zip(&mut self.parsed_formulas)
+        {
+            let cell_reference = CellReferenceRC {
+                sheet: worksheet.get_name(),
+                row: 1,
+                column: 1,
+            };
+            for (formula, parsed) in worksheet.shared_formulas.iter().zip(parsed) {
+                if uses_one(formula) {
+                    let node = self.parser.parse(formula, &cell_reference);
+                    let static_result = run_static_analysis_on_node(&node);
+                    *parsed = (std::sync::Arc::new(node), static_result);
+                }
+            }
+        }
+        self.parser.set_lexer_mode(LexerMode::A1);
+        self.parser.set_locale(locale);
+        self.parser.set_language(language);
+    }
+
     /// Reparses all formulas and defined names
     pub(crate) fn reset_parsed_structures(&mut self) {
         let defined_names = self.workbook.get_defined_names_with_scope();

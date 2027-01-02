@@ -214,7 +214,7 @@ export class RulesPanel {
 
   private cellsText(f: { sheet_id: number; area: CellArea }): string {
     const s = this.host.sheets().find((x) => x.id === f.sheet_id);
-    return s ? `${quoteSheet(s.name)}!${areaText(f.area)}` : "cells that are gone";
+    return s && f.area.rows ? `${quoteSheet(s.name)}!${areaText(f.area)}` : "cells that are gone";
   }
 
   /** The form for what cells may hold; `read` gives the rule or says what is missing. */

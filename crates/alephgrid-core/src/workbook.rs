@@ -2191,6 +2191,11 @@ impl Workbook {
     /// What it did becomes part of the change's undo step (`steps.rs`).
     pub fn with_sheets<T>(&mut self, f: impl FnOnce(&mut Sheets) -> Result<T>) -> Result<T> {
         self.mutating("sheets", None, |wb| {
+            if !wb.sheets().areas_known {
+                // The first change after the workbook was opened: what moves depends on where the Tables are.
+                let places = crate::formula_route::Places::load(&wb.db())?;
+                wb.sheets().set_table_areas(places.areas(), places.area_names());
+            }
             let (result, change, copied, names, carried) = {
                 let mut sheets = wb.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
                 sheets.veil = Default::default();

@@ -1009,6 +1009,8 @@ fn write_validations(rules: &[SheetValidation], sheet_name: &impl Fn(u32) -> Opt
         let name = match kind {
             RuleKind::List => {
                 let f = match &v.from {
+                    // Its cells were deleted.
+                    Some(f) if f.area.rows == 0 => "#REF!".to_string(),
                     Some(f) => {
                         let Some(s) = sheet_name(f.sheet_id) else { continue };
                         let a = &f.area;

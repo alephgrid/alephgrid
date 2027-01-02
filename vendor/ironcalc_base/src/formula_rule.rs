@@ -113,7 +113,7 @@ impl<'a> Model<'a> {
         let put = |cell: (i32, i32), at: i32| if line.rows { (at, cell.1) } else { (cell.0, at) };
         let by = |at: i32, delta: i32| {
             if line.rows {
-                DisplaceData::Row { sheet: changed, row: at, delta }
+                self.rows_displaced(changed, at, delta)
             } else {
                 DisplaceData::Column { sheet: changed, column: at, delta }
             }

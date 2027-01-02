@@ -216,10 +216,7 @@ impl Workbook {
             let Some(mut rules) = crate::sheetfollow::stored::<SheetRules>(&self.conn, other)? else { continue };
             let mut changed = false;
             for from in rules.validations.iter_mut().filter_map(|v| v.from.as_mut()).filter(|f| f.sheet_id == id) {
-                if let Some(to) = block.area_after(&from.area) {
-                    changed |= to != from.area;
-                    from.area = to;
-                }
+                changed |= from.follow(block.area_after(&from.area));
             }
             if changed {
                 self.put_thing_of(other, &rules)?;

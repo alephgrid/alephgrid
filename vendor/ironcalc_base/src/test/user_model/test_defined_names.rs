@@ -665,3 +665,68 @@ fn cut_paste_range_defined_name_no_update_when_partial_overlap() {
         vec![("BigRange".to_string(), None, "Sheet1!$B$1:$D$3".to_string())]
     );
 }
+
+#[test]
+fn names_follow_rows_and_columns() {
+    let mut model = new_empty_user_model();
+    model.new_sheet().unwrap();
+    let lambda = "LAMBDA(x, x*Sheet1!$B$2)";
+    for (name, scope, formula) in [
+        ("cell", None, "Sheet1!$B$2"),
+        ("range", Some(1), "Sheet1!$B$2:$B$4"),
+        ("rows", None, "Sheet1!$2:$4"),
+        ("times", None, lambda),
+        ("other", None, "Sheet2!$B$2"),
+    ] {
+        model.new_defined_name(name, scope, formula).unwrap();
+    }
+    for (row, value) in [(2, "1"), (3, "2"), (4, "4")] {
+        model.set_user_input(0, row, 2, value).unwrap();
+    }
+    model.set_user_input(1, 1, 1, "=SUM(range)").unwrap();
+    let told = |model: &crate::UserModel| -> Vec<String> {
+        let names = model.get_defined_name_list();
+        names
+            .into_iter()
+            .map(|(_, _, f)| f.replace(' ', ""))
+            .collect()
+    };
+    let shown = |model: &crate::UserModel| model.get_formatted_cell_value(1, 1, 1).unwrap();
+    let start = told(&model);
+    assert_eq!(shown(&model), "7");
+
+    model.insert_rows(0, 1, 1).unwrap();
+    let after = [
+        "Sheet1!$B$3",
+        "Sheet1!$B$3:$B$5",
+        "Sheet1!$3:$5",
+        "LAMBDA(x,x*Sheet1!$B$3)",
+        "Sheet2!$B$2",
+    ];
+    assert_eq!(told(&model), after);
+    assert_eq!(shown(&model), "7");
+    model.undo().unwrap();
+    assert_eq!(told(&model), start);
+    assert_eq!(shown(&model), "7");
+    model.redo().unwrap();
+    assert_eq!(told(&model), after);
+    model.undo().unwrap();
+
+    // The first row of the range goes, and with it the cell.
+    model.delete_rows(0, 2, 1).unwrap();
+    assert_eq!(
+        told(&model)[..3],
+        ["#REF!", "Sheet1!$B$2:$B$3", "Sheet1!$2:$3"]
+    );
+    assert_eq!(shown(&model), "6");
+    // A name without its cell can be deleted, and comes back.
+    model.delete_defined_name("cell", None).unwrap();
+    model.undo().unwrap();
+    assert!(told(&model).contains(&"#REF!".to_string()));
+    model.undo().unwrap();
+    assert_eq!(shown(&model), "7");
+
+    model.insert_columns(0, 1, 2).unwrap();
+    assert!(told(&model).contains(&"Sheet1!$D$2:$D$4".to_string()));
+    assert!(told(&model).contains(&"Sheet1!$2:$4".to_string()));
+}

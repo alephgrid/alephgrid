@@ -551,6 +551,49 @@ Not changed: the shape of the stored steps.
 Regression: `test/user_model/test_waiting_names.rs`; alephgrid-core `tests::sheetcomesback`, `tests::hiddenundo`,
 `tests::keptformulas`, `tests::renamedback`, `tests::undo070`.
 
+## References follow rows and columns (#453, #454; 1 January 2027)
+
+- `expressions/parser/stringify.rs`: a range that loses rows or columns at its edge gets shorter: `B2:B4` is
+  `B2:B3` without row 2. It became `#REF!:B3`. It is `#REF!` when nothing of it is left. Formulas, rules by
+  formula and names use this one rule.
+- `actions.rs`, `user_model/common.rs`: defined names follow rows and columns put in or deleted. They stayed, and
+  then named other cells. The step records them as a cut does (`UpdateDefinedName`), after the rows or columns.
+  A `LAMBDA` follows when all its references have `$`; one without is counted from the cell that calls it.
+- `actions.rs` (`clear_spill_of`): a formula that fills several cells and gets another text empties them first. When
+  it filled fewer afterwards, the last ones kept their old values.
+- `expressions/parser/stringify.rs` (`RowBesideTables`), `actions.rs` (`rows_displaced`): an address that lies
+  wholly in `guarded_columns` keeps its rows when ordinary rows beside a Table are put in or deleted.
+- `new_empty.rs` (`reset_names`), `model.rs`: when only the cells of a name change, only the formulas that use the
+  name are read again, and the caller evaluates. Every formula was read again for each name.
+- `model.rs` (`restore_defined_name`), `user_model/undo_redo.rs`: a deleted name that was `#REF!` comes back.
+
+`test_actions.rs` pinned `#REF!:K4`, with a note that it should be `E4:K4`. It is `D4:K4`: `E4:K4` leaves a cell out.
+
+Regression: `test/test_actions.rs`, `test/user_model/test_defined_names.rs`; alephgrid-core `tests::refsfollow`,
+`tests::holdersfollow`.
+
+## What goes with deleted lines comes back with them (#455; 2 January 2027)
+
+- `expressions/parser/stringify.rs` (`cuts`), `actions.rs` (`CutFormula`, `delete_rows_telling`,
+  `delete_columns_telling`): the pass that rewrites formulas after a deletion tells which ones lost a cell or the
+  edge of a range, and what they were.
+- `user_model/common.rs`: the list of the deletion gets each of them as a `SetCellValue` in front of the
+  `DeleteRows` or `DeleteColumns`, with the whole formula on both sides. Undo puts the lines back and then the formula.
+- `user_model/steps.rs`: `cells`, `footprint` and the others do not count these, nor names that followed. `kept`,
+  `cells_kept` and `names_kept` give them. `StepFootprint` has `kept` and `followed`.
+- `user_model/steps.rs` (`replay_lines`): when lines go, by redo of a deletion or undo of an insertion, the list is
+  made anew, as others may have written formulas since. The result has the step as it is to be stored. When they
+  come, all names follow, also those that the step does not know. With `follow` false, names and addresses in
+  `guarded_columns` go by the old rules, to undo what an earlier version did.
+
+- `user_model/steps.rs` (`not_for_earlier_versions`): diffs that no version can undo or redo, and that say nothing. The
+  host stores them behind a step that an earlier version would undo in a wrong way.
+
+Not changed: the shape of the stored steps. An earlier version undoes them one by one. For plain formulas and for names
+that gives the same. Formulas over Tables are not in the step, so there the host uses the diffs above.
+
+Regression: `test/user_model/test_taken_references.rs`; alephgrid-core `tests::refsfollow`.
+
 ## The engine's own suite (25 December 2026)
 
 Last rerun on 2 January 2027, with every patch above: 2807 pass, none fails, 8 ignored (as upstream).

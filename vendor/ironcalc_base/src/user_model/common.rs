@@ -9,7 +9,7 @@ use crate::{
     cf_types::ExtendedStyle,
     constants::{LAST_COLUMN, LAST_ROW},
     expressions::{
-        parser::CompletionContext,
+        parser::{stringify::DisplaceData, CompletionContext},
         types::Area,
         utils::{is_valid_column_number, is_valid_row},
     },
@@ -27,6 +27,7 @@ use crate::user_model::history::{
 };
 
 use super::border_utils::is_max_border;
+use super::steps::with_lines;
 use super::ui::WorkbookView;
 
 #[derive(Serialize, Deserialize)]
@@ -1220,6 +1221,23 @@ impl<'a> UserModel<'a> {
         Ok(())
     }
 
+    /// Lets the defined names follow rows or columns put in or deleted, in the same step, as a cut
+    /// does (Alephgrid patch). They come after the lines in the list, so that undoing it gives
+    /// each name its own text back and nothing has to be worked out from the lines.
+    fn names_follow(&mut self, data: &DisplaceData, diff_list: &mut DiffList) {
+        let changed = self.model.displace_names(data);
+        diff_list.extend(changed.into_iter().map(|(name, scope, old, new)| {
+            Diff::UpdateDefinedName {
+                new_name: name.clone(),
+                new_scope: scope,
+                name,
+                scope,
+                old_formula: old,
+                new_formula: new,
+            }
+        }));
+    }
+
     /// Inserts `row_count` blank rows starting at `row` (both 0-based).
     ///
     /// Parameters
@@ -1243,6 +1261,8 @@ impl<'a> UserModel<'a> {
             row,
             count: row_count,
         });
+        let data = self.model.rows_displaced(sheet, row, row_count);
+        self.names_follow(&data, &mut diff_list);
         self.push_diff_list(diff_list);
         self.evaluate_if_not_paused();
         Ok(())
@@ -1275,6 +1295,12 @@ impl<'a> UserModel<'a> {
             column,
             count: column_count,
         });
+        let data = DisplaceData::Column {
+            sheet,
+            column,
+            delta: column_count,
+        };
+        self.names_follow(&data, &mut diff_list);
         self.push_diff_list(diff_list);
         self.evaluate_if_not_paused();
         Ok(())
@@ -1288,6 +1314,19 @@ impl<'a> UserModel<'a> {
     ///
     /// See also [`Model::delete_rows`].
     pub fn delete_rows(&mut self, sheet: u32, row: i32, row_count: i32) -> Result<(), String> {
+        let diff_list = self.delete_rows_diffs(sheet, row, row_count)?;
+        self.push_diff_list(diff_list);
+        self.evaluate_if_not_paused();
+        Ok(())
+    }
+
+    /// Deletes rows, and gives the diffs of that. Nothing enters the history (Alephgrid patch).
+    pub(super) fn delete_rows_diffs(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        row_count: i32,
+    ) -> Result<DiffList, String> {
         let worksheet = self.model.workbook.worksheet(sheet)?;
         let mut old_data = Vec::new();
         // Collect data for all rows to be deleted
@@ -1332,19 +1371,20 @@ impl<'a> UserModel<'a> {
         })?;
 
         let old_merged_cells = self.model.get_merged_cells(sheet)?.to_vec();
-        self.model.delete_rows(sheet, row, row_count)?;
+        let cut = self.model.delete_rows_telling(sheet, row, row_count)?;
 
         let mut diff_list = self.merged_cells_snapshot_diffs(sheet, old_merged_cells)?;
         diff_list.extend(link_diffs);
+        diff_list.extend(cut.into_iter().map(with_lines));
         diff_list.push(Diff::DeleteRows {
             sheet,
             row,
             count: row_count,
             old_data,
         });
-        self.push_diff_list(diff_list);
-        self.evaluate_if_not_paused();
-        Ok(())
+        let data = self.model.rows_displaced(sheet, row, -row_count);
+        self.names_follow(&data, &mut diff_list);
+        Ok(diff_list)
     }
 
     /// Deletes `column_count` columns starting at `column`.
@@ -1360,6 +1400,19 @@ impl<'a> UserModel<'a> {
         column: i32,
         column_count: i32,
     ) -> Result<(), String> {
+        let diff_list = self.delete_columns_diffs(sheet, column, column_count)?;
+        self.push_diff_list(diff_list);
+        self.evaluate_if_not_paused();
+        Ok(())
+    }
+
+    /// Deletes columns, and gives the diffs of that. Nothing enters the history (Alephgrid patch).
+    pub(super) fn delete_columns_diffs(
+        &mut self,
+        sheet: u32,
+        column: i32,
+        column_count: i32,
+    ) -> Result<DiffList, String> {
         let worksheet = self.model.workbook.worksheet(sheet)?;
         let mut old_data = Vec::new();
         // Collect data for all columns to be deleted
@@ -1412,19 +1465,24 @@ impl<'a> UserModel<'a> {
         })?;
 
         let old_merged_cells = self.model.get_merged_cells(sheet)?.to_vec();
-        self.model.delete_columns(sheet, column, column_count)?;
+        let cut = self.model.delete_columns_telling(sheet, column, column_count)?;
 
         let mut diff_list = self.merged_cells_snapshot_diffs(sheet, old_merged_cells)?;
         diff_list.extend(link_diffs);
+        diff_list.extend(cut.into_iter().map(with_lines));
         diff_list.push(Diff::DeleteColumns {
             sheet,
             column,
             count: column_count,
             old_data,
         });
-        self.push_diff_list(diff_list);
-        self.evaluate_if_not_paused();
-        Ok(())
+        let data = DisplaceData::Column {
+            sheet,
+            column,
+            delta: -column_count,
+        };
+        self.names_follow(&data, &mut diff_list);
+        Ok(diff_list)
     }
 
     /// Moves a column horizontally and adjusts formulas
