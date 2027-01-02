@@ -1037,7 +1037,8 @@ impl Workbook {
     /// range in it. Putting the row back moves that address on, and it is the one of other cells then. The text
     /// does not tell that from a formula that is right, but what is left of its tracker does ([`Edges`]).
     fn expect_own_edges_known(&self, flip: &Flip) -> Result<()> {
-        if flip.ours() {
+        // A formula that waited while this version undid and redid the step is as it was before that.
+        if flip.ours() && flip.foot.is_some_and(|f| f.ours(flip.info.step)) {
             return Ok(());
         }
         let Some(edges) = self.edges(flip.diffs, flip.undo(), true) else { return Ok(()) };
