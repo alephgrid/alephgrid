@@ -9,7 +9,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 ### Read before upgrading
 
 - **Do not go on using a workbook in 0.7.0 after this version has opened it.** 0.7.0 refuses to undo a deletion of
-  rows or columns made here when a formula over a Table has a shorter range because of it. Undo it in this version.
+  rows or columns made here when a formula over a Table lost a cell or the edge of a range with it. It says "sheets
+  were added, removed or moved since", which is not the reason. Undo it in this version.
   A list of allowed values whose cells were deleted here keeps 0.7.0 from saving any rule of that sheet, and an
   Excel file that 0.7.0 makes of it offers two other cells.
 
@@ -233,8 +234,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Known issues
 
-- A chart, a key figure and a link to a place keep their old addresses when rows or columns come or go, and when a
-  sheet gets another name. Names and formulas follow now, these do not yet. (#463, #464, #465)
+- A chart, a key figure and a link to a place keep their old addresses when rows or columns come or go. A key figure
+  and a link also keep the old name of a sheet that gets another one. Names and formulas follow now, these do not
+  yet. (#463, #464, #465)
 - A data table or pivot table that reads its own results through `INDIRECT` or `OFFSET`, with a random number such
   as `RAND` on the way, is not marked, and its numbers change with every edit. (#476)
 - A data table or pivot table with `INDIRECT` or `OFFSET` on the way can keep older numbers, marked as out of date,

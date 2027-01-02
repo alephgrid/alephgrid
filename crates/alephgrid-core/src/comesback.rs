@@ -786,8 +786,8 @@ impl Workbook {
     }
 
     /// Whether an earlier version would get a formula over a Table wrong when it undoes this step (`done`) or redoes it.
-    /// It does not know the kept texts and goes by where the cells are. A lost reference stays `#REF!` there. But a
-    /// range that got shorter stays too short when its edge comes back, with no mark.
+    /// It does not know the kept texts and goes by where the cells are. A range that got shorter stays too short when its
+    /// edge comes back. A lost reference stays `#REF!`, and 0.7.0 lets `IFERROR` hide that. So neither need have a mark.
     pub(crate) fn not_for_earlier_versions(foot: &Footprint, diffs: &[StepDiffs], done: bool) -> bool {
         let comes = if done { LineChange::Deleted } else { LineChange::Inserted };
         let lines: Vec<StepLines> = diffs.iter().flat_map(StepDiffs::lines).collect();
@@ -802,7 +802,8 @@ impl Workbook {
         };
         let short = |t: &StepText| {
             let (now, next) = t.sides(done);
-            !lost_reference(now) && ranges_of(next).iter().any(edge)
+            let lost = |text: &str| text.matches("#REF!").count();
+            lost(now) > lost(next) || ranges_of(next).iter().any(edge)
         };
         lines.iter().any(|l| l.change == comes) && foot.texts.iter().any(short)
     }

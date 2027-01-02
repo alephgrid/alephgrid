@@ -1532,31 +1532,56 @@ impl Workbook {
         let now = self.formulas_left(flip.diffs, flip.undo());
         // An earlier version writes something else into these cells, and no marks of that.
         if !now.is_empty() && (!flip.ours() || now.len() != follows.left.len()) {
-            bail!(Conflict::values(format!("{}: an earlier version did it last, and left other formulas. Go back to that version to take it back there, or change these formulas by hand; nothing was changed", flip.what)));
+            bail!(Conflict::values(format!("{}: an earlier version did it last, and left other formulas. Change these formulas by hand; nothing was changed", flip.what)));
         }
         let tabs = self.sheets().tabs();
-        let place = |cell: &StepCell| {
-            let sheet = tabs.iter().find(|t| t.0 == cell.sheet).map(|t| format!("{}!", t.1)).unwrap_or_default();
-            format!("{sheet}{}{}", crate::sheets::column_name(cell.column as u32 - 1), cell.row)
-        };
-        let cells = now.iter().zip(&follows.left).filter(|((_, now), left)| now != *left).map(|((cell, _), _)| cell.as_ref().map(place).unwrap_or_default());
-        let names = names_kept(flip.diffs, flip.undo()).into_iter().filter_map(|n| {
-            let name = n.name?;
-            (self.sheets().name_says(n.sheet, &name).as_ref() != Some(&n.text)).then(|| format!("the name {name}"))
-        });
-        let changed: Vec<String> = cells.chain(names).collect();
+        // Each that says something else by now: what the message calls it, what it says, and whether somebody wrote it.
+        let mut changed: Vec<(String, String, bool)> = Vec::new();
+        let mut later = Vec::new();
+        for other in flip.others().filter(|o| o.turned_since(flip.info.last)) {
+            later.push((other, self.diffs_of(other.step)?.unwrap_or_default()));
+        }
+        for ((cell, _), _) in now.iter().zip(&follows.left).filter(|((_, now), left)| now != *left) {
+            let Some(cell) = cell else { continue };
+            let (row, column) = (cell.row as u32 - 1, cell.column as u32 - 1);
+            let index = tabs.iter().position(|t| t.0 == cell.sheet);
+            let sheet = index.map(|i| format!("{}!", tabs[i].1)).unwrap_or_default();
+            let says = index.map(|i| self.sheets().typed_in(i as u32, row, column)).unwrap_or_default();
+            let wrote = later.iter().any(|(_, diffs)| diffs.iter().flat_map(StepDiffs::cells).any(|(c, content)| content && c == *cell));
+            changed.push((format!("{sheet}{}{}", crate::sheets::column_name(column), cell.row), says, wrote));
+        }
+        for left in names_kept(flip.diffs, flip.undo()) {
+            let Some(name) = left.name else { continue };
+            let says = self.sheets().name_says(left.sheet, &name);
+            if says.as_ref() == Some(&left.text) {
+                continue;
+            }
+            let sheets = self.sheets();
+            let written = |d: &StepDiffs| [true, false].iter().any(|undo| sheets.step_formulas(d, *undo).iter().any(|f| !f.kept && f.sheet == left.sheet && f.name.as_ref().is_some_and(|n| n.to_uppercase() == name.to_uppercase())));
+            let wrote = says.is_none() || later.iter().flat_map(|(_, diffs)| diffs).any(written);
+            changed.push((format!("the name {name}"), says.unwrap_or_default(), wrote));
+        }
         if changed.is_empty() {
             return Ok(());
         }
-        // A formula and a name say the new name of a sheet too.
-        for other in flip.others().filter(|o| o.turned_since(flip.info.last) && !o.foot.settings.is_empty()) {
-            let renamed = self.diffs_of(other.step)?.unwrap_or_default().iter().flat_map(StepDiffs::sheet_changes).any(|c| matches!(c, StepSheet::Renamed { .. }));
-            if renamed {
-                bail!(Conflict::moved(format!("{}: a sheet that its formulas read got another name since (“{}”). Undo that first; nothing was changed", flip.what, other.label)));
+        // What nobody wrote says something else because a sheet that it reads got another name, or its cells moved.
+        if changed.iter().all(|(_, _, wrote)| !wrote) {
+            let read = |id: u32| tabs.iter().find(|t| t.0 == id).is_some_and(|t| changed.iter().any(|(_, says, _)| crate::sheetnames::names(says, &t.1)));
+            for (other, diffs) in &later {
+                let renamed = diffs.iter().flat_map(StepDiffs::sheet_changes).any(|c| matches!(c, StepSheet::Renamed { sheet, .. } if read(sheet)));
+                let why = match () {
+                    _ if renamed => "a sheet that its formulas read got another name since",
+                    _ if other.foot.moved.iter().any(|sheet| read(*sheet)) => "rows, columns or cells that its formulas read were moved since",
+                    _ => continue,
+                };
+                bail!(Conflict::moved(format!("{}: {why} (“{}”). Undo that first; nothing was changed", flip.what, other.label)));
             }
         }
-        let more = if changed.len() > 5 { format!(" and {} more", changed.len() - 5) } else { String::new() };
-        bail!(Conflict::values(format!("{}: {}{more} changed since; nothing was changed", flip.what, changed[..changed.len().min(5)].join(", "))))
+        // The others come right once the later changes are undone.
+        let wrote = changed.iter().any(|(_, _, wrote)| *wrote);
+        let named: Vec<&str> = changed.iter().filter(|(_, _, by)| *by || !wrote).map(|(place, ..)| place.as_str()).collect();
+        let more = if named.len() > 5 { format!(" and {} more", named.len() - 5) } else { String::new() };
+        bail!(Conflict::values(format!("{}: {}{more} changed since; nothing was changed", flip.what, named[..named.len().min(5)].join(", "))))
     }
 
     /// An earlier version let names stand still when rows or columns came or went, and moved addresses in Tables with
@@ -1575,11 +1600,11 @@ impl Workbook {
         }
         for other in flip.others().filter(|o| o.turned_since(flip.info.last)) {
             let what = match () {
-                _ if other.foot.writes_names() => "a name was",
-                _ if tables && other.foot.writes() => "formulas were",
+                _ if other.foot.writes_names() => "a name was changed",
+                _ if tables && other.foot.writes() => "formulas were changed",
                 _ => continue,
             };
-            bail!(Conflict::values(format!("{}: {what} written since (“{}”). An earlier version did this step, and there they did not follow the rows and columns. Undo that first; nothing was changed", flip.what, other.label)));
+            bail!(Conflict::values(format!("{}: {what} since (“{}”). An earlier version did this step, and there they did not follow the rows and columns. Undo that first; nothing was changed", flip.what, other.label)));
         }
         Ok(())
     }

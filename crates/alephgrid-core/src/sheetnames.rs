@@ -546,7 +546,7 @@ impl<'l> Log<'l> {
 // ------------------------------------------------------------------ what goes along with a new name
 
 /// Whether a formula names a sheet, alone or at an end of several.
-fn names(formula: &str, sheet: &str) -> bool {
+pub(crate) fn names(formula: &str, sheet: &str) -> bool {
     formula.contains('!') && sheets_named(formula).iter().any(|(first, last)| same(first, sheet) || last.as_ref().is_some_and(|last| same(last, sheet)))
 }
 
