@@ -223,9 +223,13 @@ export function toastRoom(): HTMLElement {
   return toastHost;
 }
 
-/** Show a message. What is returned tells by `isConnected` whether it is still there. */
+/** The message that shows, and what is done when it goes without an answer. */
+let showing: { t: HTMLElement; left?: () => void } | undefined;
+
+/** Show a message. What is returned tells by `isConnected` whether it is still there. `left` is called when it goes
+ *  without an answer: another message takes its place, or its time is over. */
 export function toast(message: string, kind: "info" | "error" | "success" = "info", ms = 4000,
-  action?: ToastAction | ToastAction[]): HTMLElement {
+  action?: ToastAction | ToastAction[], left?: () => void): HTMLElement {
   const host = toastRoom();
   host.classList.remove("toasts-behind");
   const actions = action ? [action].flat() : [];
@@ -236,11 +240,14 @@ export function toast(message: string, kind: "info" | "error" | "success" = "inf
       el("button", { class: "icon-btn toast-close", type: "button", "aria-label": "Close", title: "Close", onclick: () => t.remove() }, icon("x"))));
   placeToast();
   // One message at a time: the newest replaces what is showing.
+  const before = showing?.t.isConnected ? showing.left : undefined;
+  showing = { t, left };
   host.replaceChildren(t);
+  before?.();
   // A toast with an action stays long enough to use it.
   const stays = (kind === "error" ? ms * 2 : ms) * (actions.length ? 2 : 1);
   // One without an end stays until it is closed, or another one comes.
-  if (Number.isFinite(stays)) setTimeout(() => t.remove(), stays);
+  if (Number.isFinite(stays)) setTimeout(() => { if (t.isConnected) { t.remove(); left?.(); } }, stays);
   return t;
 }
 

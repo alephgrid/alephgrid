@@ -136,6 +136,8 @@ const within = (s: Range, r: number, c: number): boolean => r >= s.r0 && r <= s.
 export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue; from?: SheetRange[];
   /** Typed into this one cell: when it is refused, the text is kept to be corrected. */
   typed?: boolean;
+  /** When the person entered it: its place among all changes of this page. It stays that when it is sent again. */
+  entered?: number;
   /** The value it is checked against is not `base`: it was made over a change of ours that was still
    *  on its way, or before an Undo was on screen. */
   over?: Write | "undo";
