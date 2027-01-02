@@ -281,6 +281,12 @@ fn answers_as_sorted(conn: &Connection, index: &PosIndex, most: u64) -> anyhow::
             anyhow::ensure!(place == below(k) as u64, "{} rows stand before key {k}, the index says {place}", below(k));
         }
     }
+    // Many keys at once: in no order, some twice, between rows, and beyond the first and the last one.
+    let many: Vec<i64> = places.iter().rev().flat_map(|&p| [keys[p].saturating_add(1), keys[p], keys[p].saturating_sub(1)]).chain([i64::MAX, 0, i64::MIN, 0]).collect();
+    let at: Vec<u64> = many.iter().map(|k| below(*k) as u64).collect();
+    let got = index.positions(conn, "t", &many)?;
+    anyhow::ensure!(got == at, "the keys {many:?} stand at {at:?}, the index says {got:?}");
+    anyhow::ensure!(index.positions(conn, "t", &[])?.is_empty(), "no key has no place");
     anyhow::ensure!(index.ord_at(conn, "t", rows).is_err(), "there is no row past the end");
 
     let count = |condition: &str| -> anyhow::Result<usize> {
@@ -365,6 +371,45 @@ fn rows_at_the_edge_of_a_bucket_are_counted_once() {
                 assert_eq!(index.position(&conn, "t", key).unwrap(), p, "the key at {p} of {rows} from {first}");
             }
             assert!(index.ord_at(&conn, "t", rows).is_err());
+        }
+    }
+}
+
+/// Keys from all over a Table, in many chunks. Rows between two of them are read along when they fill
+/// eight chunks or fewer, and the smallest of the wider gaps too when there are more than 200 stretches
+/// without them. Rows read along count for the keys after them, and for no other.
+#[test]
+fn many_keys_far_apart_have_the_right_places() {
+    const ROWS: usize = 40_000;
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(&format!("CREATE TABLE main.t AS SELECT i AS _rf_id, i * {ORD_GAP} AS _rf_ord FROM range({ROWS}) r(i) ORDER BY hash(i);")).unwrap();
+    let keys = sorted(&conn).unwrap();
+    let index = PosIndex::build_in_chunks(&conn, "t", 1, SMALL).unwrap();
+    let chunks = index.chunks();
+    assert!(chunks.len() == ROWS / SMALL as usize && chunks.iter().all(|c| c.1 == SMALL), "chunks of {SMALL} rows");
+    let chunk_of = |key: i64| chunks.partition_point(|c| c.0 <= key) - 1;
+
+    let even = |n: usize, step: usize| -> Vec<usize> { (0..n).map(|i| i * step).collect() };
+    let cases: [(&str, Vec<usize>, usize); 4] = [
+        ("200 keys, 100 rows apart", even(200, 100), 200),
+        ("300 keys, further and further apart", (0..300).map(|i| i * i / 5).collect(), 110),
+        ("500 keys, 40 rows apart", even(500, 40), 1),
+        // Over the limit of 200: the wider gaps are left out, and the others are read along.
+        ("300 keys, all far apart", (0..300).map(|i| 90 * i + i * i / 10).collect(), 300),
+    ];
+    for (what, places, far_apart) in cases {
+        let plain: Vec<i64> = places.iter().map(|p| keys[*p]).collect();
+        let stretches = 1 + plain.windows(2).filter(|k| chunk_of(k[1]) > chunk_of(k[0]) + 9).count();
+        assert_eq!(stretches, far_apart, "{what}: stretches with more than eight chunks between them; the case this test is about");
+        // The keys beside them, and the first key of every third chunk, in no order.
+        let firsts = plain.iter().step_by(3).map(|k| chunks[chunk_of(*k)].0);
+        let mut more: Vec<i64> = plain.iter().flat_map(|k| [k + 1, *k, k - 1]).chain(firsts).collect();
+        more.sort_by_key(|k| (k / ORD_GAP).wrapping_mul(7_919) % 1_009);
+        for asked in [plain, more] {
+            let right: Vec<u64> = asked.iter().map(|k| keys.partition_point(|x| x < k) as u64).collect();
+            let got = index.positions(&conn, "t", &asked).unwrap();
+            let wrong: Vec<(i64, u64, u64)> = asked.iter().zip(right.iter().zip(&got)).filter(|(_, (r, g))| r != g).map(|(k, (r, g))| (*k, *r, *g)).collect();
+            assert!(got.len() == asked.len() && wrong.is_empty(), "{what}: {} of {} keys are wrong; key, right place, place given: {:?}", wrong.len(), asked.len(), &wrong[..wrong.len().min(5)]);
         }
     }
 }
@@ -770,6 +815,28 @@ fn readers_that_ask_at_once_share_one_build() {
     got.extend(rest.map(|j| j.join().unwrap().unwrap()));
     assert_eq!(got, wanted);
     assert_eq!(t.wb.shared().index_builds(), 1, "one build for four readers");
+    assert_eq!(t.wb.shared().index_waiters(), 0);
+}
+
+/// A find needs the index for the places of its hits. While another reader builds it, a find takes that
+/// one and builds none.
+#[test]
+fn a_find_shares_the_build_of_another_reader() {
+    let (t, view) = holed(200_000, "n = 5");
+    let first = hold(&t, view, 0, Then::Reads);
+    let find = |from: u64, backwards: bool| -> JoinHandle<Page> {
+        let reader = t.wb.reader().unwrap();
+        std::thread::spawn(move || {
+            let found = reader.find_in_view(view, "9999", false, from, backwards, false, &FindWithin::default())?;
+            Ok(found.hits.iter().map(|h| h.row as i64).collect())
+        })
+    };
+    let finds = [find(0, false), find(150_000, true)];
+    all_wait_or_end(&t, &finds);
+    first.let_go().join().unwrap().unwrap();
+    // Row 5 is gone, so `n` stands one row higher.
+    assert_eq!(finds.map(|j| j.join().unwrap().unwrap()), [vec![9_998, 19_998], vec![149_998, 139_998]]);
+    assert_eq!(t.wb.shared().index_builds(), 1, "one build for the page and the finds");
     assert_eq!(t.wb.shared().index_waiters(), 0);
 }
 

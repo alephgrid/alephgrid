@@ -1315,8 +1315,10 @@ impl Db<'_> {
             }
             let base = self.view_base(m, false)?;
             let cols: Vec<String> = m.columns.iter().map(|c| format!("b.{}", ident(&c.name))).collect();
+            // `_p` is the place of a row in a sorted or filtered view, and its order key in the Table's
+            // own order: there the index turns places into keys and back.
             let src = match &m.perm {
-                None => format!("SELECT row_number() OVER (ORDER BY b.{ORD}) - 1 AS _p, {} FROM ({base}) b", cols.join(", ")),
+                None => format!("SELECT b.{ORD} AS _p, {} FROM ({base}) b", cols.join(", ")),
                 Some(p) => format!("SELECT p._rf_pos AS _p, {} FROM ({base}) b JOIN {} p USING ({ID})", cols.join(", "), p.qualified()),
             };
             let test = |c: &Column| format!("coalesce({}, false)", holds_text(&format!("CAST(s.{} AS VARCHAR)", ident(&c.name)), text, match_case));
@@ -1326,13 +1328,36 @@ impl Db<'_> {
             if tests.is_empty() {
                 return Ok(FindResult::default());
             }
-            let rows = match &within.rows {
-                Some(r) => format!("s._p >= {} AND s._p < {}", r.start, r.start.saturating_add(r.count)),
-                None => "true".into(),
+            let index = match &m.perm {
+                None => Some(self.index(&m.spec.table)?),
+                Some(_) => None,
+            };
+            // The rows at places `start..end`.
+            let between = |start: u64, end: u64| -> Result<String> {
+                if start >= end {
+                    return Ok("false".into());
+                }
+                let at = |place: u64| match &index {
+                    Some(i) => i.ord_at(self.conn, &m.spec.table, place),
+                    None => Ok(place as i64),
+                };
+                let mut bounds = Vec::new();
+                if start > 0 {
+                    bounds.push(format!("s._p >= {}", at(start)?));
+                }
+                if end < m.row_count {
+                    bounds.push(format!("s._p < {}", at(end)?));
+                }
+                Ok(if bounds.is_empty() { "true".into() } else { bounds.join(" AND ") })
+            };
+            let (first, end) = match &within.rows {
+                Some(r) => (r.start, r.start.saturating_add(r.count).min(m.row_count)),
+                None => (0, m.row_count),
             };
             let (matches, by_column) = if count {
                 // Of every column, so that a person sees where the text is when it is not in these.
                 let sums = m.columns.iter().map(|c| format!("coalesce(sum(({})::BIGINT), 0)::BIGINT", test(c))).collect::<Vec<_>>().join(", ");
+                let rows = between(first, end)?;
                 let counts: Vec<u64> = self.conn.query_row(&format!("SELECT {sums} FROM ({src}) s WHERE {rows}"), [], |r| {
                     (0..m.columns.len()).map(|i| Ok(r.get::<_, i64>(i)? as u64)).collect()
                 })?;
@@ -1342,26 +1367,31 @@ impl Db<'_> {
             } else {
                 (None, None)
             };
-            let (cmp, order) = if backwards { ("<=", "DESC") } else { (">=", "ASC") };
+            let (rows, order) = if backwards { (between(first, end.min(from.saturating_add(1)))?, "DESC") } else { (between(first.max(from), end)?, "ASC") };
             let sql = format!(
-                "SELECT s._p, {} FROM ({src}) s WHERE ({}) AND ({rows}) AND s._p {cmp} {from} ORDER BY s._p {order} LIMIT 2",
+                "SELECT s._p, {} FROM ({src}) s WHERE ({}) AND {rows} ORDER BY s._p {order} LIMIT 2",
                 tests.join(", "),
                 tests.join(" OR ")
             );
             let mut stmt = self.conn.prepare(&sql)?;
             let n = tests.len();
-            let hits = stmt
+            let found = stmt
                 .query_map([], |r| {
-                    let row: i64 = r.get(0)?;
+                    let at: i64 = r.get(0)?;
                     let mut columns = Vec::new();
                     for i in 0..n {
                         if r.get::<_, bool>(i + 1)? {
                             columns.push(i as u32);
                         }
                     }
-                    Ok(FindHit { row: row as u64, columns })
+                    Ok((at, columns))
                 })?
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<(i64, Vec<u32>)>, _>>()?;
+            let places = match &index {
+                Some(i) => i.positions(self.conn, &m.spec.table, &found.iter().map(|f| f.0).collect::<Vec<_>>())?,
+                None => found.iter().map(|f| f.0 as u64).collect(),
+            };
+            let hits = places.into_iter().zip(found).map(|(row, (_, columns))| FindHit { row, columns }).collect();
             Ok(FindResult { matches, by_column, hits })
         })
     }

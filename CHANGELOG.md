@@ -233,6 +233,24 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   large machine with 16 processors, with the database alone and not in Alephgrid. 100 million rows took 980 ms
   before and 230 ms now. 1 billion rows took 8.93 s and 26.7 GB before, and 2.20 s and 2.3 GB now.
   Later pages are not faster than before.
+- **Find, and the places of many records, are faster in large Tables.** To mark what an agent changed, to show the row
+  numbers of records in a sorted Table, and to show the rows that *Remove duplicates* would take away, Alephgrid asks
+  where up to 200 records stand. In a Table with deleted or inserted rows it asked the database once for each record.
+  Now it asks once for all of them. *Find* numbered all rows of a Table that is not sorted or filtered, and no longer
+  does. Measured on a laptop with 8 cores and 8 GB, in a development build, with one row deleted from the middle:
+
+  | What | Rows | Before | Now |
+  |---|---|---|---|
+  | Places of 200 records beside each other | 2 million | 131 ms | 7 ms |
+  | Places of 200 records all over the Table | 2 million | 138 ms | 21 ms |
+  | Places of 200 records beside each other | 50 million | 139 ms | 4 ms |
+  | Places of 200 records all over the Table | 50 million | 282 ms | 257 ms |
+  | Find, with the hit near the start | 20 million | 1,008 ms | 34 ms |
+  | Find, with the hit near the end | 20 million | 1,214 ms | 674 ms |
+  | Find, with the number of matches | 20 million | 1,919 ms | 740 ms |
+
+  So there is hardly a gain for records all over a very large Table. There is none for a single record, and none for
+  *Ctrl* and an arrow key, which also counts fewer rows now.
 
 ### Known issues
 

@@ -379,9 +379,11 @@ impl Reader {
                 let sql = format!("SELECT r._rf_id, r._rf_first, CAST(to_json([{shown}]) AS VARCHAR) FROM ({}) r JOIN main.{} t ON t._rf_id = r._rf_id
                     WHERE r._rf_n > 1 ORDER BY t._rf_ord, t._rf_id LIMIT {PAIRS}", ranked(table, columns), ident(table));
                 let found = self.conn.prepare(&sql)?.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
-                let row = |id: i64| -> Result<Option<u32>> { Ok(self.view_places(table, &[id])?.first().map(|r| *r as u32)) };
-                for (removed, kept, values) in found {
-                    count.pairs.push(RepeatPair { removed: row(removed)?, kept: row(kept)?, values: serde_json::from_str(&values)? });
+                let records: Vec<i64> = found.iter().flat_map(|(removed, kept, _)| [*removed, *kept]).collect();
+                let rows = self.view_places(table, &records)?;
+                let row = |i: usize| rows.get(i).copied().flatten().map(|r| r as u32);
+                for (i, (_, _, values)) in found.iter().enumerate() {
+                    count.pairs.push(RepeatPair { removed: row(2 * i), kept: row(2 * i + 1), values: serde_json::from_str(values)? });
                 }
                 Ok(count)
             }

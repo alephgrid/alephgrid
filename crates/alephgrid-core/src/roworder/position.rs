@@ -1,5 +1,7 @@
 //! The position index of one table: [`PosIndex`].
 
+use std::collections::HashMap;
+
 use anyhow::{bail, Result};
 use duckdb::Connection;
 
@@ -9,6 +11,13 @@ use crate::storage::{ORD, ORD_GAP};
 
 /// Target rows per chunk, outside tests of small tables.
 const CHUNK: u64 = 1 << 16;
+
+/// Most stretches of a table that one statement of [`PosIndex::positions`] reads.
+const MOST_STRETCHES: usize = 200;
+
+/// Chunks between two stretches that are read along. One more stretch costs the database about as
+/// much as the rows of this many chunks: some 0.8 ms, measured with 50 million rows.
+const CHUNKS_READ_ALONG: u64 = 8;
 
 /// Positions → `_rf_ord` for one table generation.
 #[derive(Debug, Clone)]
@@ -129,6 +138,71 @@ impl PosIndex {
                 Ok(start[i] + before as u64)
             }
         }
+    }
+
+    /// [`Self::position`] of many order keys, in the order asked, with one statement at most. A key
+    /// may be asked twice, and need not be that of a row.
+    pub fn positions(&self, conn: &Connection, table: &str, ords: &[i64]) -> Result<Vec<u64>> {
+        let IndexKind::Chunks { lo, start, .. } = &self.kind else {
+            return ords.iter().map(|&ord| self.position(conn, table, ord)).collect();
+        };
+        let mut keys = ords.to_vec();
+        keys.sort_unstable();
+        keys.dedup();
+        if let [key] = keys[..] {
+            return Ok(vec![self.position(conn, table, key)?; ords.len()]);
+        }
+        // Keys in the same chunk or in chunks near each other are counted in one stretch. Each
+        // stretch has its own range in the statement: of ranges joined by OR the database would read
+        // all that lies between them too.
+        let chunk_of = |key: i64| lo.partition_point(|&l| l <= key) - 1;
+        let rows_between = |a: &i64, b: &i64| match (chunk_of(*a), chunk_of(*b)) {
+            (a, b) if a == b => 0,
+            (a, b) => start[b] - start[a + 1],
+        };
+        let mut gaps: Vec<u64> = keys.windows(2).map(|k| rows_between(&k[0], &k[1])).filter(|rows| *rows > 0).collect();
+        gaps.sort_unstable_by(|a, b| b.cmp(a));
+        // With too many stretches the smallest gaps are read as well, and all that are as large.
+        let joined = gaps.get(MOST_STRETCHES - 1).copied().unwrap_or(0).max(CHUNKS_READ_ALONG * self.chunk);
+        let stretches: Vec<&[i64]> = keys.chunk_by(|a, b| rows_between(a, b) <= joined).collect();
+
+        // A bin holds the keys up to its bound, so `key - 1` is the bound for the rows before `key`.
+        // No row stands between the start of a chunk and a key that is that start.
+        let parts: Vec<String> = stretches
+            .iter()
+            .filter_map(|keys| {
+                let from = lo[chunk_of(keys[0])];
+                let bounds: Vec<i64> = keys.iter().filter(|k| **k > from).map(|k| k - 1).collect();
+                let condition = build::between(from, *bounds.last()?);
+                if let [bound] = bounds[..] {
+                    return Some(format!("SELECT CAST({bound} AS BIGINT), count(*) FROM main.{} WHERE {condition}", ident(table)));
+                }
+                let bounds = bounds.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+                Some(format!(
+                    "SELECT unnest(map_keys(h)), unnest(CAST(map_values(h) AS BIGINT[]))
+                     FROM (SELECT histogram({ORD}, CAST('[{bounds}]' AS BIGINT[])) AS h FROM main.{} WHERE {condition})",
+                    ident(table)
+                ))
+            })
+            .collect();
+        let mut counted: HashMap<i64, i64> = HashMap::new();
+        if !parts.is_empty() {
+            let mut stmt = conn.prepare(&parts.join(" UNION ALL "))?;
+            counted = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        }
+        let mut places: HashMap<i64, u64> = HashMap::with_capacity(keys.len());
+        for keys in stretches {
+            let first = chunk_of(keys[0]);
+            let mut before = start[first];
+            for &key in keys {
+                if key > lo[first] {
+                    // Without rows in the whole stretch there are no bins.
+                    before += counted.get(&(key - 1)).map_or(0, |n| *n as u64);
+                }
+                places.insert(key, before);
+            }
+        }
+        Ok(ords.iter().map(|ord| places[ord]).collect())
     }
 
     /// Inclusive `_rf_ord` bounds of positions `[start, end)`, or `None` if empty.
