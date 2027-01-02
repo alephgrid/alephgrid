@@ -66,6 +66,9 @@ these three itself, `Front!A1` is `=Other!A1*2` (1000), `=Sheet1!A1*2` (`#REF!`)
 | edge_first | the same; row 2 deleted |
 | edge_last | the same; row 3 deleted |
 | edge_gone | as edge_column, and then `Front` deleted |
+| edge_back_sheet | as edge_gone, and then the deletion of column B undone |
+| edge_back_row | as edge_first, then row 1 of `Front` deleted, and then the deletion of row 2 undone |
+| edge_back_whole | the same numbers, `A1 =SUM(goods[x],Plan!B3:B4)` (130), `A2 =SUM(goods[x],Plan!B1:B3)` (120) and `A3 =SUM(goods[x],Plan!C2:C3)` (560); row 2 deleted, text typed over `A3`, `Front` deleted, and the deletion of row 2 undone |
 | edge_beside | the same numbers, `A1 =SUM(goods[x],Plan!B2:B3)` (110), `A2 =SUM(goods[x],Plan!B3:B5)` (180), `A3 =SUM(goods[x],Plan!C1:C2)` (360) and `A4 =SUM(goods[x],Plan!A1:A3)` (66); row 2 deleted |
 | edge_columns | the same numbers, `A1 =SUM(goods[x],Plan!B:C)` (1710) and `A2 =SUM(goods[x],Plan!A:C)` (1725); column B deleted |
 | edge_lines | the same numbers, `A1 =SUM(goods[x],Plan!2:3)` (615) and `A2 =SUM(goods[x],Plan!1:3)` (726); row 2 deleted |

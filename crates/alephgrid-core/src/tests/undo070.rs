@@ -569,6 +569,61 @@ fn a_range_that_lost_its_edge_on_a_sheet_that_went_too() {
     }
 }
 
+/// The earlier version put the lost lines back itself while the formula was away, with its sheet or with its row. What
+/// waited went along to other cells there, and is stored like that.
+#[test]
+fn a_range_that_lost_its_edge_and_waited_while_an_earlier_version_put_it_back() {
+    let cases = [
+        (stored!("edge_back_sheet", tens, None), "“delete sheet”", "“delete columns”"),
+        (stored!("v060_edge_back_sheet", tens, None), "“delete sheet”", "“delete columns”"),
+        (stored!("edge_back_row", tens, None), "“delete rows”", "“delete rows”"),
+        (stored!("v060_edge_back_row", tens, None), "“delete rows”", "“delete rows”"),
+    ];
+    for (case, what, lost) in cases {
+        for opens in [false, true] {
+            let mut t = case.open();
+            let away = latest(&t.wb, "local");
+            let lines = t.wb.reader().unwrap().steps(Some("local"), 10).unwrap().redo.expect("the lines are back").step;
+            let mut turn = |step: u64, redo: bool| {
+                if opens {
+                    t.reopen();
+                }
+                let was = fingerprint(&t.wb);
+                let done = flip(&mut t.wb, "local", Some(step), redo).map_err(|why| format!("{why:#}"));
+                assert!(done.is_ok() || fingerprint(&t.wb) == was, "something changed: {done:?}");
+                done.map(|_| all(&mut t.wb))
+            };
+            let why = match turn(away, false) {
+                Ok(now) => panic!("{case:?}: it is done, and A1 is {:?}", now["Front!A1"]),
+                Err(why) => why,
+            };
+            assert!(why.contains(&format!("{what} cannot be undone: ")) && why.contains(&format!("Redo {lost} first")), "{case:?}: {why}");
+            // As the words say. Then it stands, and is seen to be damaged.
+            turn(lines, true).unwrap();
+            turn(away, false).unwrap();
+            let why = turn(lines, false).unwrap_err();
+            assert!(why.contains("the formula in Front!A1 may have read"), "{case:?}: {why}");
+        }
+    }
+}
+
+/// The same with two ranges that did not lose an edge, in a file where another one did: one moved and back, one shorter
+/// and back. They come back right.
+#[test]
+fn healthy_ranges_that_waited_while_an_earlier_version_put_lines_back() {
+    for opens in [false, true] {
+        let mut t = stored!("edge_back_whole", tens, None).open();
+        if opens {
+            t.reopen();
+        }
+        flip(&mut t.wb, "local", None, false).unwrap().unwrap();
+        let now = all(&mut t.wb);
+        for (cell, text, shows) in [("A1", "=SUM(goods[x],Plan!B3:B4)", "130"), ("A2", "=SUM(goods[x],Plan!B1:B3)", "120")] {
+            assert_eq!(now[&format!("Front!{cell}")], (text.to_string(), shows.to_string()));
+        }
+    }
+}
+
 /// A formula that was entered after that, over the cells at the same place, goes along with them.
 #[test]
 fn a_range_entered_after_an_earlier_version_deleted_a_row() {
