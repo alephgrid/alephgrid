@@ -6,6 +6,18 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Changed
+
+- **Exporting a big Table no longer sorts it when its rows lie in the right order already.** Such an export needs no
+  temporary disk space for a sort, so a very big one can finish where it ran out of room. The file holds the same
+  rows in the same order as before. This is for downloads of a Table without a sort or filter, and for publishing a
+  Table to a lake. Each export checks the order first. It still sorts if rows were inserted between others, if a
+  delete between others was undone, or if the Table has a lookup or a formula that reads other rows.
+  What is measured so far is the database alone, from its own command line, on a large machine (16 processors,
+  100 GB of memory for the database), and not Alephgrid. There, with 1 billion rows, Parquet took 100 s in place of 342 s.
+  CSV took 174 s, and with the sort it failed each time. The check took 4 s. With 100 million rows an export
+  took about 10 percent less time. No smaller machine is timed yet.
+
 ### Fixed
 
 - **What-if tools no longer show numbers that did not follow the value they stand for** (#443). Goal seek, data

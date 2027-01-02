@@ -994,9 +994,18 @@ and BigQuery) needs it too: it is the issuer the source trusts.
 - Memory and threads follow `--memory-limit` and `--threads`. Beyond memory, DuckDB spills to
   temporary files on disk.
 - `--temp-budget` (64 GiB by default) bounds those files. Half of it is for uploads; the open
-  workbooks share the other half. Exporting or sorting a very large table can need more: an export of
-  1 billion rows ran out of the default 32 GiB. The message then says so. Start the server with a
-  larger `--temp-budget`, if the disk has the room, or export fewer rows.
+  workbooks share the other half. Sorting a very large Table can need more, and so can an export that
+  has to sort: one of 1 billion rows ran out of the default 32 GiB. The message then says so. Start
+  the server with a larger `--temp-budget`, if the disk has the room, or export fewer rows.
+- An export without a sort or filter of its own does not sort a Table that lies in its order in the
+  file. Then it needs no temporary room for a sort, only memory for the rows being written. Each
+  export checks this by itself. These still sort:
+  - a Table with rows inserted between others, with a delete between others that was undone, or with
+    a changed list in a row: the database stores such rows at the end;
+  - a Table with a lookup, or with a formula that reads other rows. Formulas that read only their own
+    row do not cause a sort;
+  - a Table with a column named `rowid`;
+  - a Table of fewer than 122,880 rows, where the sort costs next to nothing.
 - Memory limits how many workbooks are open at once, not threads. See
   [How many workbooks can be open](#how-many-workbooks-can-be-open).
 - Sheet grids hold up to Excel's size (1,048,576 × 16,384). Tables are bounded by disk.
