@@ -3036,9 +3036,10 @@ export class WorkbookScreen {
       && document.activeElement === this.formulaInput && this.formulaInput.value.startsWith("=");
   }
 
-  /** What had the focus is gone (a tab that was drawn again, a menu): the cells have it now. */
+  /** What had the focus is gone (a tab that was drawn again, a menu, the button of a question): the cells have it now,
+   *  when no dialog is open over them. */
   private keepKeyboard(): void {
-    if (!document.activeElement || document.activeElement === document.body) this.grid.focus();
+    if ((!document.activeElement || document.activeElement === document.body) && !document.querySelector("[aria-modal=true]")) this.grid.focus();
   }
 
   /** U.04a: every sheet in a searchable list (the tab bar may not show them all). */
@@ -3857,12 +3858,17 @@ export class WorkbookScreen {
   private reportConflict(e: unknown, retry?: () => void, whole = ""): void {
     const err = e as RpcError;
     if (err.code === "conflict" && !err.moved && retry) {
-      toast(`${err.message}. Refreshed to show ${err.message.startsWith("someone else") ? "their change" : "what is there"}.`, "error", 4000, { label: "Overwrite", run: retry });
+      this.askOverwrite(`${err.message}. Refreshed to show ${err.message.startsWith("someone else") ? "their change" : "what is there"}.`, retry);
     } else if (whole) {
       this.refuse(`${whole} ${err.message}.`);
     } else {
       toast(err.message, "error");
     }
+  }
+
+  /** Ask whether to go over what is there; `again` does it. The button had the keyboard, and it is gone by then. */
+  private askOverwrite(text: string, again: () => void): void {
+    toast(text, "error", 4000, { label: "Overwrite", run: () => { this.keepKeyboard(); again(); } });
   }
 
   /** Save edits: of a Table's records, of a column's name (its header cell), and of ordinary
@@ -4098,7 +4104,7 @@ export class WorkbookScreen {
       const { asks } = await this.foreign(id, cells, { keep: true, made, name }), there = asks.filter((x) => x.has === undefined || String(x.has ?? "") !== "");
       if (!there.length) return false;
       this.turnedDown++;
-      toast(`Nothing was ${did}. ${unseen(there.map((x) => x.e), there.some((x) => x.has !== undefined))}.`, "error", 4000, { label: "Overwrite", run: again });
+      this.askOverwrite(`Nothing was ${did}. ${unseen(there.map((x) => x.e), there.some((x) => x.has !== undefined))}.`, again);
       return true;
     } finally { looked(); }
   }
