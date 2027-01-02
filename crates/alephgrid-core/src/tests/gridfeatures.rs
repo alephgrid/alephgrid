@@ -628,6 +628,32 @@ fn goal_seek_works_on_a_copy() {
     r.goal_seek(at(2), 150.0, at(1)).unwrap();
 }
 
+/// On a slow machine time can be up before the search ends. The nearest number is then not passed off as the best
+/// there is, and the same search with more time finds the answer.
+#[test]
+fn goal_seek_says_when_time_was_up() {
+    use crate::goalseek::TIME_FOR_TRIES;
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("Loan").map(|_| ())).unwrap();
+    // Flat up to 50, so that the search has to go far.
+    t.wb.with_sheets(|s| s.set(0, &[input(0, 0, "0"), input(1, 0, "=MAX(A1-50,0)"), input(2, 0, "=A1*0")])).unwrap();
+    let r = t.wb.reader().unwrap();
+    let at = |row| crate::CellPlace { sheet: 0, row, column: 0 };
+    let seek = |row, tries| {
+        TIME_FOR_TRIES.set(Some(tries));
+        r.goal_seek(at(row), 5.0, at(0))
+    };
+    let short = seek(1, 8).unwrap();
+    assert!(!short.found && short.late, "{short:?}");
+    let all = seek(1, u32::MAX).unwrap();
+    assert!(all.found && !all.late && (all.value - 55.0).abs() < 1e-6, "{all:?}");
+    // No answer at all, and the whole search was made.
+    let none = seek(2, u32::MAX).unwrap();
+    assert!(!none.found && !none.late, "{none:?}");
+    assert!(seek(1, 0).unwrap_err().to_string().contains("takes too long"));
+    TIME_FOR_TRIES.set(None);
+}
+
 /// Item 7: pictures are kept in the workbook, follow the cells, and make the Excel round trip.
 #[test]
 fn pictures_stand_on_the_sheet() {

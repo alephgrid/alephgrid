@@ -28,6 +28,7 @@ struct Book {
 fn book() -> Book {
     // What follows must not go by the speed of the machine, or by what else runs on it.
     crate::datatables::LONGEST_FOLLOW.set(std::time::Duration::from_secs(3600));
+    crate::goalseek::TIME_FOR_TRIES.set(Some(u32::MAX));
     let mut t = TempWb::new();
     t.wb.create_table_from_query("big", "SELECT i AS k, 1.0::DOUBLE AS amount FROM range(1, 1001) r(i)").unwrap();
     let calc = t.wb.with_sheets(|s| s.create("Calc")).unwrap().index;
