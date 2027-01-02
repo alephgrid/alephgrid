@@ -9,16 +9,16 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 ### Changed
 
 - **Exporting a big Table no longer sorts it when its rows lie in the right order already.** Such an export needs no
-  temporary disk space for a sort, so a very big one can finish where it ran out of room. The file holds the same
-  rows in the same order as before. This is for downloads of a Table without a sort or filter, and for publishing a
-  Table to a lake. Each export checks the order first. It still sorts if rows were inserted between others, if a
-  delete between others was undone, or if the Table has a lookup, a formula that reads other rows, or more than about 15
-  formula columns.
-  What is measured so far is the database alone, from its own command line, on a large machine (16 processors,
-  100 GB of memory for the database), and not Alephgrid. That was a slightly newer version of the database than the
-  one in Alephgrid, with its own default settings. There, with 1 billion rows, Parquet took 100 s in place of 342 s.
-  CSV took 174 s, and with the sort it failed each time. The check took 4 s. With 100 million rows an export
-  took about 10 percent less time. No smaller machine is timed yet.
+  temporary disk space for a sort. It can still use some when memory is short. The file holds the same rows in the
+  same order as before. This is for downloads of a Table without a sort or filter, and for publishing a Table to a
+  lake. Each export checks the order first. It still sorts if rows were inserted between others, if a delete between
+  others was undone, or if the Table has a lookup, a formula that reads other rows, or more than about 15
+  formula columns. Measured on a laptop with 2 million rows, the middle of three runs: Parquet 0.14 s in place of
+  0.21 s, CSV 0.32 s in place of 0.39 s. The check took 0.02 s. With little memory the gain is larger: a Table of
+  800,000 rows, with 192 MiB for the database and two threads, took 1.9 s in place of 7.9 s as Parquet.
+  With 1 billion rows only the database alone was timed, from its own command line, in a slightly newer version with its
+  own default settings, on a large machine (16 processors, 100 GB of memory for it): Parquet took 100 s in place of
+  342 s, and CSV took 174 s where it failed each time with the sort.
 
 ### Fixed
 

@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Result;
 use serde_json::Value;
 
-use crate::catalog::Shared;
 use crate::model::ExportFormat;
 use crate::reads::Db;
 use crate::sql::ident;
@@ -48,7 +47,7 @@ impl ExportWay {
 }
 
 #[cfg(test)]
-impl Shared {
+impl crate::catalog::Shared {
     /// Look at the order of Tables of at least `rows` rows (tests use small tables).
     pub fn set_export_min_rows(&self, rows: u64) {
         self.exports.min_rows.store(rows, Ordering::Relaxed);
