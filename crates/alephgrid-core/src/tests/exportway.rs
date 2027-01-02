@@ -69,7 +69,7 @@ fn an_export_of_a_table_in_its_order_runs_without_a_sort() {
     t.reopen();
     t.wb.shared().set_export_min_rows(0);
     expect(&mut t, false, "after the workbook was opened again");
-    // Waits for this: a Table made from `SELECT *` gets order keys of its own, not its source's.
+    // A Table made from `SELECT *` has order keys of its own, not its source's.
     t.wb.create_table_from_query("by_text", "SELECT * FROM t ORDER BY s, n").unwrap();
     assert!(!sorts(&table_statement(&t, "by_text")), "a Table made in another order has keys of its own");
 }
@@ -196,9 +196,8 @@ fn only_formulas_over_the_same_row_go_without_a_sort() {
     assert!(ran.contains("LEFT JOIN") && sorts(&ran), "{ran}");
 }
 
-/// Each formula column adds steps to the plan, and a plan with too many is not read: the export
-/// sorts then. The rows are right either way. Where that begins depends on how the engine plans, so
-/// it is printed and not checked (`--nocapture`).
+/// Each formula column adds steps to the plan, one inside the other. A plan is read to its end
+/// however many there are: formulas over the same row never cause a sort.
 #[test]
 fn many_formula_columns_give_the_right_rows() {
     for columns in [20, 40, 70] {
@@ -210,7 +209,7 @@ fn many_formula_columns_give_the_right_rows() {
         let view = t.wb.open_view(spec("t")).unwrap();
         assert_eq!(view.columns.len(), 5 + columns);
         let ran = view_statement(&t, view.view_id, &format!("{columns} formula columns"));
-        println!("{columns} formula columns over the same row: {}", if sorts(&ran) { "sorted" } else { "no sort" });
+        assert!(!sorts(&ran), "{columns} formula columns over the same row");
     }
 }
 

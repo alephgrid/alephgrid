@@ -478,3 +478,34 @@ fn export_timings() {
         time(&format!("{format:?}, export of the view"), &|| t.wb.export_view(view, &out, format).unwrap());
     }
 }
+
+/// Seconds of an export with and without the sort when the engine has little memory, and how often
+/// one fails: 800,000 rows of long text, two threads, files written as the server writes them.
+/// Opt-in: `cargo test -p alephgrid-core --lib export_timings_with_little_memory -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn export_timings_with_little_memory() {
+    let mut t = TempWb::new();
+    let text = (0..8).map(|k| format!("md5((i + {k}0000000)::VARCHAR)")).collect::<Vec<_>>().join(" || ");
+    t.wb.create_table_from_query("t", &format!("SELECT i AS n, {text} AS s FROM range(800000) r(i)")).unwrap();
+    t.wb.conn.execute_batch("CHECKPOINT; SET threads = 2; SET async_threads = 0; SET max_temp_directory_size = '10GiB';").unwrap();
+    let view = t.wb.open_view(spec("t")).unwrap().view_id;
+    for memory in [192, 256, 384] {
+        t.wb.conn.execute_batch(&format!("SET memory_limit = '{memory}MiB';")).unwrap();
+        for format in [ExportFormat::Parquet, ExportFormat::Csv] {
+            for sorted in [true, false] {
+                let took: Vec<String> = (0..5)
+                    .map(|_| {
+                        let out = file(t.dir.path(), format);
+                        let start = std::time::Instant::now();
+                        let done = if sorted { t.wb.db().copy_to("SELECT n, s FROM main.t ORDER BY _rf_ord", &out, format) } else { t.wb.export_view(view, &out, format) };
+                        let took = start.elapsed().as_secs_f64();
+                        let _ = std::fs::remove_file(&out);
+                        if done.is_ok() { format!("{took:.2}") } else { "failed".into() }
+                    })
+                    .collect();
+                println!("{memory} MiB, {format:?}, {}: {}", if sorted { "with the sort" } else { "export of the view" }, took.join(" "));
+            }
+        }
+    }
+}
