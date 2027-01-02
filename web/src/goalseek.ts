@@ -41,7 +41,7 @@ export function goalSeekDialog(rpc: Rpc, cell: string, { read, pick, now, like, 
       const from = now(change), name = by.value.trim().toUpperCase(), formula = set.value.trim().toUpperCase();
       const step = `${name} changes ${from === null ? "" : `from ${like(change, from)} `}to ${like(change, r.value)}.`;
       if (r.found) says.say(`${step} ${formula} becomes ${like(at, r.result)}.`, "good");
-      else says.say(`No answer was found. With ${name} = ${like(change, r.value)}, ${formula} is ${like(at, r.result)}, not ${like(at, wanted)}.`, "bad");
+      else says.say(`${r.late ? "Time was up before an answer was found, and there may be one. Start with a number nearer to it, and try again." : "No answer was found."} With ${name} = ${like(change, r.value)}, ${formula} is ${like(at, r.result)}, not ${like(at, wanted)}.`, "bad");
       use.textContent = r.found ? `Change ${name}` : `Change ${name} anyway`;
       // Short of the result, changing the cell is the lesser choice.
       use.classList.toggle("btn-primary", r.found);

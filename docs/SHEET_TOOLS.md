@@ -567,6 +567,8 @@ Find the number that makes a formula give the result you want.
 - **Where:** *Data → What-if analysis → Goal seek…*. Name the cell with the formula, the result, and the cell to change.
 - Nothing changes until you press *Use this value*. If no number gives the result, the dialog shows
   the nearest one.
+- If time is up before the search ends, the dialog says so. There may still be an answer: write a number
+  nearer to it in the cell, and try again.
 
 Limits: one cell changes, and it holds a number or is empty. The search takes at most ten seconds,
 and works in workbooks with at most 500,000 filled cells outside Tables. It refuses a result that

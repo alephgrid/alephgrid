@@ -222,6 +222,26 @@ test("the What-if tools say why they cannot work through a Table, and stay open"
   await expect(d).toBeVisible();
 });
 
+test("goal seek says when its time was up, and not that there is no answer", async ({ page }) => {
+  // The answer of a slow server: the search is not let run for ten seconds here.
+  const asked = new Set<number>();
+  await page.routeWebSocket(/\/ws\//, (client) => {
+    const srv = client.connectToServer();
+    client.onMessage((m) => { const r = JSON.parse(String(m)); if (r.op === "goal_seek") asked.add(r.id); srv.send(m); });
+    srv.onMessage((m) => client.send(asked.has(JSON.parse(String(m)).id) ? String(m).replace('"found":false', '"found":false,"late":true') : m));
+  });
+  await open(page, "Goal seek late", [["2", "=A1*0"]]);
+  await menuCommand(page, "Data", /^Goal seek/);
+  const d = page.getByRole("dialog", { name: "Goal seek" });
+  await d.getByRole("textbox", { name: /Set this formula/ }).fill("B1");
+  await d.getByLabel("To this result").fill("500");
+  await d.getByRole("textbox", { name: /By changing this cell/ }).fill("A1");
+  await d.getByRole("button", { name: "Find" }).click();
+  await expect(d).toContainText("Time was up before an answer was found");
+  await expect(d).not.toContainText("No answer was found");
+  await expect(d.getByRole("button", { name: "Change A1 anyway" })).toBeVisible();
+});
+
 test("a data table that can no longer follow says why beside Recalculate", async ({ page }) => {
   const { ws, sheet } = await overATable(page, "Data table over a Table", "=$A$1*2+SUM(big[amount])");
   await ws.call("sheet_data_table_set", { sheet, table: { area: { row: 0, column: 8, rows: 3, columns: 2 }, column_input: { row: 0, column: 0 } } });

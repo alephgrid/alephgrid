@@ -27,6 +27,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   The same goes for results of another data table and for the cells of a pivot table. A formula over a Table and a
   pivot table that go by a marked result of a data table are marked now too, and so is what reads them. The
   advanced filter refuses a criteria formula that reads a Table: it compared with an error or with empty cells.
+- **Goal seek says when its time was up.** After ten seconds it stops. It then said *No answer was found*, as if
+  there were none, which a slow computer or a large workbook could bring about. Now it says that there may be one.
 - **Data tables and pivot tables that read each other follow in one change, however many there are** (#446). A pivot
   table over the results of a data table showed the numbers from before the last change, with no mark, until
   something else changed. So did the later ones in a row of more than four pivot tables.

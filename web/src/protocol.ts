@@ -1656,7 +1656,11 @@ found: boolean,
 /**
  * What the changing cell holds now, if a number.
  */
-before?: number, };
+before?: number, 
+/**
+ * Time was up before the search came to its end: there may be an answer that was not reached.
+ */
+late?: boolean, };
 
 export type CellSpot = { row: number, column: number, };
 
