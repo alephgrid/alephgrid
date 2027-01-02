@@ -196,7 +196,7 @@ async fn slow_figures(server: &TestServer, wb: &str, ws: &mut Ws, each: Duration
     }
     let sql = |rows: u64| format!("SELECT CAST(sum(i % 7) AS BIGINT) AS s FROM range({rows}) r(i)");
     let mut rows = 7_000_000;
-    let took = loop {
+    let mut took = loop {
         let started = Instant::now();
         ws.ok("query", json!({ "sql": sql(rows) })).await;
         let took = started.elapsed();
@@ -205,6 +205,12 @@ async fn slow_figures(server: &TestServer, wb: &str, ws: &mut Ws, each: Duration
         }
         rows *= 2;
     };
+    // The quickest of three: one that was slow because other tests run would make the figures short.
+    for _ in 0..2 {
+        let started = Instant::now();
+        ws.ok("query", json!({ "sql": sql(rows) })).await;
+        took = took.min(started.elapsed());
+    }
     // In sevens, for the sum below.
     rows = rows * each.as_millis() as u64 / took.as_millis() as u64 / 7 * 7;
     ws.ok("save_query", json!({ "saved": query["id"], "name": "Slow", "sql": sql(rows) })).await;
@@ -704,13 +710,13 @@ async fn a_view_closes_and_a_stop_is_heard_while_a_long_change_is_open() {
 /// them runs at any time. The query must get a reader after the time in which waiting work ages
 /// plus one long read, and not only when nobody asks for figures any more.
 ///
-/// So: the first two reads are asked for before the query has aged. The third is asked for when the
-/// first ends, the fourth when the second ends, the fifth when the third ends. The query must be
-/// answered before the fourth read is.
+/// So: two reads are there all the time. When the older one ends, the next is asked for. That goes
+/// on until one was asked for after the query had aged, and then once more. The query must be
+/// answered before the first read that came after it had aged.
 ///
 /// This compares two ends and no times, so a slow machine does not change it. If the query had to
-/// wait until no figures are read, it would run after the fifth read too, and that one begins while
-/// the fourth runs: the two ends are then most of a read apart.
+/// wait until no figures are read, it would run after the last read too, and that one is asked for
+/// while the read before it still runs.
 ///
 /// Expected on the code before the fix: green. It takes about 11 seconds.
 #[tokio::test(flavor = "multi_thread")]
@@ -725,31 +731,35 @@ async fn overlapping_long_reads_do_not_starve_a_waiting_query() {
     let first = read_figures(&server, &wb);
     eventually("the first figures are being read", || h.active() > 0 || h.sched.load() > 0).await;
     let load = h.sched.load();
-    let asked = Instant::now();
+    let sent = Instant::now();
     let query = ws.send("query", json!({ "sql": "SELECT 42 AS n" })).await;
-    eventually("the query is in the queue, or was answered", || h.sched.load() > load || asked.elapsed() > Duration::from_millis(500)).await;
+    eventually("the query is in the queue, or was answered", || h.sched.load() > load || sent.elapsed() > Duration::from_millis(500)).await;
+    // It has waited since before this moment.
+    let asked = Instant::now();
     // Later than the first, so that they do not end together.
     tokio::time::sleep(Duration::from_millis(800)).await;
-    let second = read_figures(&server, &wb);
-    assert!(asked.elapsed() < AGING, "the second read began too late, so this run shows nothing");
     assert!(!first.is_finished(), "the reads do not overlap, so this run shows nothing");
-    let (status, answer, _) = first.await.unwrap();
-    expect_every_figure(status, &answer, value);
-    let third = read_figures(&server, &wb);
-    let (status, answer, _) = second.await.unwrap();
-    expect_every_figure(status, &answer, value);
-    let fourth = read_figures(&server, &wb);
-    // At the same time: the answer is noted when it comes, and the fifth read asked for at once.
-    let ((reply, answered), (fifth,)) = tokio::join!(async { (ws.reply(query).await.unwrap(), Instant::now()) }, async {
-        let (status, answer, _) = third.await.unwrap();
+    let (mut older, mut newer) = (first, read_figures(&server, &wb));
+    loop {
+        let (status, answer, _) = older.await.unwrap();
+        expect_every_figure(status, &answer, value);
+        let aged = asked.elapsed() >= AGING;
+        (older, newer) = (newer, read_figures(&server, &wb));
+        if aged {
+            break;
+        }
+    }
+    // At the same time: the answer is noted when it comes, and the last read asked for at once.
+    let ((reply, answered), (last,)) = tokio::join!(async { (ws.reply(query).await.unwrap(), Instant::now()) }, async {
+        let (status, answer, _) = older.await.unwrap();
         expect_every_figure(status, &answer, value);
         // In a tuple: it is not waited for here.
         (read_figures(&server, &wb),)
     });
     assert_eq!(reply["result"]["rows"], json!([[42]]), "{reply}");
-    let (status, answer, ended) = fourth.await.unwrap();
+    let (status, answer, ended) = newer.await.unwrap();
     expect_every_figure(status, &answer, value);
-    let (status, answer, _) = fifth.await.unwrap();
+    let (status, answer, _) = last.await.unwrap();
     expect_every_figure(status, &answer, value);
     assert!(answered < ended, "the query waited until nobody read figures any more: {:?}", answered - asked);
     ws.close().await;
