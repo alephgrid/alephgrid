@@ -369,8 +369,8 @@ a very hidden sheet, written outside the undo history. The sheet engine moves an
 moves any formula: inserted and deleted rows and columns, cut-and-paste moves, sheet renames,
 and undo or redo of those. After each change the table formulas are rewritten to match
 (`Settings!$B$1` becomes `Settings!$B$2` after a row is inserted above it, `'Plan 2026'!$B$1`
-after a rename), and a deleted cell becomes `#REF!`, as in sheets. So does a range whose first or
-last row or column is deleted; one that loses rows in the middle gets shorter. Undoing the deletion
+after a rename), and a deleted cell becomes `#REF!`, as in sheets. A range that loses rows or columns gets
+shorter, also at its edge, and becomes `#REF!` only when nothing of it is left. Undoing the deletion
 brings the formula back as it was: when moving the cells back does not give its text again, the undo
 step keeps it. That is so for a deleted cell, for a range that lost some, and for a cell that another
 one was pasted over. A formula on a deleted sheet waits as it was and does not follow the cells it
@@ -437,8 +437,10 @@ column's name or letter inserts `flights[fare]`.
 Values read from a Table are kept until its data or its view changes. A formula that crosses the
 edge is looked at after every change.
 
-**Limits.** References move with inserted sheet rows and columns, not with records added inside a
-Table. `OFFSET` from a Table and `INDIRECT("G3")` into one
+**Limits.** References move with inserted and deleted sheet columns, not with records added inside a
+Table. An address inside a Table, such as `G2:G500`, keeps its rows when rows beside the Table are
+inserted or deleted, because the Table keeps them too. One that crosses the edge (`A1:K10`) moves
+with the rows. `OFFSET` from a Table and `INDIRECT("G3")` into one
 are refused. An address put together from other cells that ends up inside a Table shows `#REF!`,
 and the cell says why: write the address itself, or use `INDEX` with a Table range.
 Dates arrive as serial numbers; give the cell a date format to see a date.

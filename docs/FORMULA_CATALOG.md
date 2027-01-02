@@ -95,7 +95,9 @@ editors; quoted strings, sheet names, function names and structured references a
 workbook-wide or belongs to one sheet, and on that sheet its own name wins. Names are
 case-insensitive, must refer to cells or ranges, and cannot reuse a built-in function name, a
 workbook function or a cell-like name (`A1`). Renaming a name rewrites the formulas that use it;
-deleting it leaves `#NAME?`. Each change is one undo step and survives reopening.
+deleting it leaves `#NAME?`. A name follows its cells when rows or columns are inserted or deleted.
+Its range gets shorter when rows at the edge are deleted, and it says `#REF!` when all its cells are
+gone. Each change is one undo step and survives reopening.
 
 **Go to** (toolbar, Mod+G or the command palette) accepts `A1`, `B2:C9`, `Sheet1!A1`,
 `'Q1 data'!A1:B4` or a name, and grows the visible grid if the target is beyond it.

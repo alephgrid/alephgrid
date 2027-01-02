@@ -25,7 +25,8 @@ whatever makes a formula true.
 
 - **Where:** *Data → Data validation…*. Select the cells first.
 - **Lists.** Write the values, or name the cells that hold them, on this sheet or another one. A
-  cell with a list shows an arrow. Alt+Down opens the list.
+  cell with a list shows an arrow. Alt+Down opens the list. When all the cells that hold the values are
+  deleted, the list offers nothing until you name others.
 - **Chips.** *Show values as chips* draws each value of a list as a chip. Choose a color for each
   value, or leave the ones it gets. *Allow several values in a cell* lets you tick more than one;
   the cell holds them as `red, green`.

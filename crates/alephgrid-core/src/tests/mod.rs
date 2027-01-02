@@ -11,6 +11,8 @@ mod capabilities;
 mod formula_route;
 mod charts;
 mod gridfeatures;
+mod refsfollow;
+mod holdersfollow;
 mod hiddensheets;
 mod pagesetup;
 mod pivots;

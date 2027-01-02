@@ -347,6 +347,7 @@ impl Sheets {
         self.table_names = names;
         let moved = self.table_areas != areas;
         self.table_areas = areas;
+        self.areas_known = true;
         self.guard_tables();
         moved && self.model.as_ref().is_some_and(|m| {
             m.get_model().workbook.worksheets.iter().flat_map(|w| &w.shared_formulas).any(|f| f.contains("INDIRECT") || f.contains("OFFSET"))

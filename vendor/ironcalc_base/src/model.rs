@@ -3031,7 +3031,7 @@ impl<'a> Model<'a> {
     /// it to them if it is new.
     ///
     /// It tries to use the 'cache' lookup first to avoid quadratic time complexity when adding new formulas.
-    fn shared_formula_index(
+    pub(crate) fn shared_formula_index(
         &mut self,
         sheet: u32,
         parsed_formula: Node,
@@ -4002,6 +4002,30 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
+    /// A deleted name comes back as it was, also one whose cells were deleted before it was: that
+    /// is no reference, which a new name has to be (Alephgrid patch).
+    pub(crate) fn restore_defined_name(
+        &mut self,
+        name: &str,
+        scope: Option<u32>,
+        formula: &str,
+    ) -> Result<(), String> {
+        if formula.trim().trim_start_matches('=') != "#REF!" {
+            return self.new_defined_name(name, scope, formula);
+        }
+        let sheet_id = match scope {
+            Some(index) => Some(self.workbook.worksheet(index)?.sheet_id),
+            None => None,
+        };
+        self.workbook.defined_names.push(DefinedName {
+            name: name.to_string(),
+            formula: formula.to_string(),
+            sheet_id,
+        });
+        self.reset_parsed_structures();
+        Ok(())
+    }
+
     /// The context used to parse/stringify defined-name formulas. Defined names
     /// have no natural anchor cell, so we use the first worksheet's A1.
     pub(crate) fn defined_name_context(&self) -> CellReferenceRC {
@@ -4181,10 +4205,17 @@ impl<'a> Model<'a> {
                     // Se the mode back to A1
                     self.parser.set_lexer_mode(LexerMode::A1);
                 }
+                // Alephgrid patch: a name that only refers to other cells leaves the other
+                // formulas as they are. The caller evaluates, once for all its names.
+                let same_name = df.name == new_name && df.sheet_id == new_sheet_id;
                 df.name = new_name.to_string();
                 df.sheet_id = new_sheet_id;
                 df.formula = internal_formula;
-                self.reset_parsed_structures();
+                if same_name {
+                    self.reset_names(&[new_name]);
+                } else {
+                    self.reset_parsed_structures();
+                }
             }
             Ok(())
         } else {

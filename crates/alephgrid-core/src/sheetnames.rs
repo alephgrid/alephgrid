@@ -546,7 +546,7 @@ impl<'l> Log<'l> {
 // ------------------------------------------------------------------ what goes along with a new name
 
 /// Whether a formula names a sheet, alone or at an end of several.
-fn names(formula: &str, sheet: &str) -> bool {
+pub(crate) fn names(formula: &str, sheet: &str) -> bool {
     formula.contains('!') && sheets_named(formula).iter().any(|(first, last)| same(first, sheet) || last.as_ref().is_some_and(|last| same(last, sheet)))
 }
 
@@ -574,7 +574,7 @@ impl<'a> Held<'a> {
     /// Whether `diffs`, those of a step that took effect or was taken back since, may have changed it.
     fn changed_by(&self, step: &SheetStep, diffs: Option<&[StepDiffs]>) -> bool {
         let meets = |sheets: &BTreeSet<u32>| !self.sheets.is_disjoint(sheets);
-        if (step.foot.names && !self.given.names.is_empty()) || meets(&step.foot.tabs) || meets(&step.foot.moved) {
+        if (step.foot.writes_names() && !self.given.names.is_empty()) || meets(&step.foot.tabs) || meets(&step.foot.moved) {
             return true;
         }
         if !meets(&step.foot.touched) {
@@ -775,7 +775,7 @@ impl Workbook {
             return Ok(Along::Nothing);
         }
         let here = |o: &SheetStep| o.step == flip.info.step || o.turned_since(flip.info.last);
-        let written = flip.since.iter().any(|o| here(o) && (o.foot.formulas || o.foot.names));
+        let written = flip.since.iter().any(|o| here(o) && o.foot.writes());
         if !written && gone.was(rename.loses, rename.sheet) == Was::No {
             return Ok(Along::References);
         }
@@ -812,7 +812,7 @@ impl Workbook {
 
     /// Whether the last turn of a step wrote a formula or a name that says the name of a sheet.
     fn wrote(&self, step: &SheetStep, name: &str) -> Result<bool> {
-        if !step.foot.formulas && !step.foot.names {
+        if !step.foot.writes() {
             return Ok(false);
         }
         let Some(diffs) = self.diffs_of(step.step)? else { return Ok(true) };

@@ -195,9 +195,8 @@ fn test_delete_columns() {
     // A long as the borders of the range are not included that's ok.
     assert_eq!(model._get_formula("A2"), *"=SUM(C4:K4)");
 
-    // FIXME: In Excel this would be (lower limit won't change)
-    // assert_eq!(model._get_formula("A3"), *"=SUM(E4:K4)");
-    assert_eq!(model._get_formula("A3"), *"=SUM(#REF!:K4)");
+    // The first column of this range was deleted: what is left of it starts where that was
+    assert_eq!(model._get_formula("A3"), *"=SUM(D4:K4)");
 }
 
 #[test]
@@ -797,3 +796,88 @@ fn test_column_move_right_two_updates_intermediate_refs_by_one() {
 
 // A  B  C  D  E  F  G   H  I  J   K   L   M   N   O   P   Q   R
 // 1  2  3  4  5  6  7   8  9  10  11  12  13  14  15  16  17  18
+
+#[test]
+fn a_range_that_loses_its_edge_gets_shorter() {
+    // What is deleted (first row, how many), and what is left of four references.
+    let cases = [
+        (
+            (2, 1),
+            ["=SUM(B2:B3)", "=SUM($B$2:$B$3)", "=SUM(2:3)", "=#REF!"],
+        ),
+        (
+            (4, 1),
+            ["=SUM(B2:B3)", "=SUM($B$2:$B$3)", "=SUM(2:3)", "=B2"],
+        ),
+        (
+            (3, 1),
+            ["=SUM(B2:B3)", "=SUM($B$2:$B$3)", "=SUM(2:3)", "=B2"],
+        ),
+        (
+            (1, 2),
+            ["=SUM(B1:B2)", "=SUM($B$1:$B$2)", "=SUM(1:2)", "=#REF!"],
+        ),
+        (
+            (4, 3),
+            ["=SUM(B2:B3)", "=SUM($B$2:$B$3)", "=SUM(2:3)", "=B2"],
+        ),
+        (
+            (2, 3),
+            ["=SUM(#REF!)", "=SUM(#REF!)", "=SUM(#REF!)", "=#REF!"],
+        ),
+    ];
+    for ((row, count), left) in cases {
+        let mut model = new_empty_model();
+        model._set("F20", "=SUM(B2:B4)");
+        model._set("G20", "=SUM($B$2:$B$4)");
+        model._set("H20", "=SUM(2:4)");
+        model._set("I20", "=B2");
+        model._set("J20", "=SUM(B:B)");
+        model.evaluate();
+        model.delete_rows(0, row, count).unwrap();
+        for (column, text) in ["F", "G", "H", "I"].iter().zip(left) {
+            let cell = format!("{column}{}", 20 - count);
+            assert_eq!(model._get_formula(&cell), text, "{row}, {count}, {cell}");
+        }
+        assert_eq!(model._get_formula(&format!("J{}", 20 - count)), "=SUM(B:B)");
+    }
+}
+
+#[test]
+fn a_formula_that_fills_fewer_cells_leaves_none_behind() {
+    let mut model = new_empty_model();
+    model._set("B2", "1");
+    model._set("B3", "2");
+    model._set("B4", "3");
+    model._set("D10", "=B2:B4");
+    model._set("D13", "below");
+    model.evaluate();
+    assert_eq!(model._get_text("D12"), "3");
+    model.delete_rows(0, 2, 1).unwrap();
+    model.evaluate();
+    let shown: Vec<String> = ["D9", "D10", "D11", "D12"]
+        .iter()
+        .map(|cell| model._get_text(cell))
+        .collect();
+    assert_eq!(shown, ["2", "3", "", "below"]);
+}
+
+#[test]
+fn the_rows_of_a_table_of_the_host_stay() {
+    let mut model = new_empty_model();
+    model._set("H20", "=SUM(B2:C3)");
+    model._set("I20", "=SUM(C2:D3)");
+    model._set("J20", "=B2+E2");
+    model.evaluate();
+    // Two tables next to each other: column B, and column C.
+    let id = model.workbook.worksheet(0).unwrap().sheet_id;
+    model.set_guarded_columns(vec![(id, 2, 2), (id, 3, 3)]);
+    model.insert_rows(0, 1, 1).unwrap();
+    assert_eq!(model._get_formula("H21"), "=SUM(B2:C3)");
+    assert_eq!(model._get_formula("I21"), "=SUM(C3:D4)");
+    assert_eq!(model._get_formula("J21"), "=B2+E3");
+    model.delete_rows(0, 1, 1).unwrap();
+    assert_eq!(model._get_formula("H20"), "=SUM(B2:C3)");
+    assert_eq!(model._get_formula("I20"), "=SUM(C2:D3)");
+    assert_eq!(model._get_formula("J20"), "=B2+E2");
+}

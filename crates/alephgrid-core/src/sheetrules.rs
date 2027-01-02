@@ -230,6 +230,18 @@ pub struct ListCells {
     pub area: CellArea,
 }
 
+impl ListCells {
+    /// Follow the cells to where they are now. Without any left the area has no rows, and the list
+    /// offers nothing. True when that changed something.
+    pub(crate) fn follow(&mut self, to: Option<CellArea>) -> bool {
+        if self.area.rows == 0 {
+            return false;
+        }
+        let to = to.unwrap_or(CellArea { rows: 0, ..self.area });
+        std::mem::replace(&mut self.area, to) != to
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 pub struct SheetRules {
     #[serde(default)]
@@ -277,15 +289,15 @@ impl SheetThing for SheetRules {
 }
 
 /// A list read from cells of the sheet `line` is about follows them, on whatever sheet the rule
-/// is. False when nothing of `rules` reads there.
-pub(crate) fn lists_follow(rules: &mut SheetRules, line: &StepLines) -> bool {
+/// is. False when nothing of `rules` changed. `tables` are the columns (first, end) of the Tables
+/// on that sheet: a list read from one stays when the ordinary rows beside it change.
+pub(crate) fn lists_follow(rules: &mut SheetRules, line: &StepLines, tables: &[(u32, u32)]) -> bool {
     let mut changed = false;
     for from in rules.validations.iter_mut().filter_map(|v| v.from.as_mut()).filter(|f| f.sheet_id == line.sheet) {
-        // Cells that are gone leave the rule with what follows them, as a reference would read.
-        if let Some(to) = area_after(&from.area, line) {
-            changed |= to != from.area;
-            from.area = to;
+        if line.rows && tables.iter().any(|(first, end)| (*first..*end).contains(&from.area.column)) {
+            continue;
         }
+        changed |= from.follow(area_after(&from.area, line));
     }
     changed
 }
@@ -532,7 +544,8 @@ impl SheetValidation {
                 bail!("a value of a list takes at most 256 characters");
             }
             if let Some(f) = &self.from {
-                f.area.check("list")?;
+                // Without rows its cells were deleted. The rule stays, to be given others.
+                CellArea { rows: f.area.rows.max(1), ..f.area }.check("list")?;
             }
         } else if self.kind.is_none() && self.min.is_none() && self.max.is_none() {
             bail!("a validation rule needs a list or a number range");
@@ -767,6 +780,8 @@ macro_rules! list_reads {
             /// finding a Table locks them itself.
             fn rule_values(&self, v: &SheetValidation) -> Result<Vec<String>> {
                 let Some(from) = v.from.as_ref().filter(|_| v.is() == RuleKind::List) else { return Ok(v.list.clone()) };
+                // Its cells were deleted. What stands there now is something else.
+                if from.area.rows == 0 { return Ok(vec![]); }
                 // The sheet with that id may be gone: nothing is allowed then, and the rule says so.
                 // One on a hidden sheet offers its values like any other.
                 let _hidden = crate::sheets::HiddenToo::new();
