@@ -139,7 +139,8 @@ impl Db<'_> {
 }
 
 /// Whether a plan, as the engine writes it in JSON, is one scan of a Table with nothing above it
-/// but projections. Only these are known to keep the rows in their order.
+/// but projections. Only these are known to keep the rows in their order. The JSON reader stops at
+/// 128 levels, two for each step, so a Table with dozens of formula columns counts as no and is sorted.
 fn is_plain_scan(plan: &str) -> bool {
     let Ok(Value::Array(mut steps)) = serde_json::from_str(plan) else { return false };
     loop {
