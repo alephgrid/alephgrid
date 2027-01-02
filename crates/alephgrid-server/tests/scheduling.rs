@@ -4,9 +4,12 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alephgrid_server::sched::{Class, Lane, Ticket};
+use alephgrid_server::sched::{Class, Lane, Ticket, AGING};
+use alephgrid_server::state::{Job, Work};
 use alephgrid_server::ws::Event;
 use common::*;
 use serde_json::{json, Value};
@@ -182,8 +185,8 @@ async fn a_flooding_session_does_not_hold_back_another() {
 /// read is made of several short ones.
 const FIGURES: usize = 6;
 
-/// Pin [`FIGURES`] key figures that take about 0.7 s each, and give the value every one of them has.
-async fn slow_figures(server: &TestServer, wb: &str, ws: &mut Ws) -> f64 {
+/// Pin [`FIGURES`] key figures that take about `each`, and give the value every one of them has.
+async fn slow_figures(server: &TestServer, wb: &str, ws: &mut Ws, each: Duration) -> f64 {
     // Pinned while their query is quick: pinning computes them.
     let query = ws.ok("save_query", json!({ "name": "Slow", "sql": "SELECT 1 AS s" })).await;
     for k in 0..FIGURES {
@@ -202,10 +205,22 @@ async fn slow_figures(server: &TestServer, wb: &str, ws: &mut Ws) -> f64 {
         }
         rows *= 2;
     };
-    rows *= (700 / took.as_millis() as u64).max(1);
+    // In sevens, for the sum below.
+    rows = rows * each.as_millis() as u64 / took.as_millis() as u64 / 7 * 7;
     ws.ok("save_query", json!({ "saved": query["id"], "name": "Slow", "sql": sql(rows) })).await;
     // Seven rows in a row add 0 + 1 + ... + 6.
     (rows / 7 * 21) as f64
+}
+
+/// Somebody reads the key figures: the status, the answer and when it ended.
+fn read_figures(server: &TestServer, wb: &str) -> tokio::task::JoinHandle<(u16, Value, Instant)> {
+    let request = server.request(reqwest::Method::GET, &format!("/api/workbooks/{wb}/figures"));
+    tokio::spawn(async move {
+        let res = request.send().await.unwrap();
+        let status = res.status().as_u16();
+        let text = res.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)), Instant::now())
+    })
 }
 
 /// Somebody reads the key figures, and while that read runs the owner of `a` sends a query that
@@ -214,13 +229,7 @@ async fn slow_figures(server: &TestServer, wb: &str, ws: &mut Ws) -> f64 {
 async fn read_beside_a_slow_query(server: &TestServer, wb: &str, a: &mut Ws, params: Value) -> (u64, tokio::task::JoinHandle<(u16, Value, Instant)>) {
     let h = server.state.controller.handle(wb).unwrap();
     eventually("nothing else runs", || h.is_quiet()).await;
-    let request = server.request(reqwest::Method::GET, &format!("/api/workbooks/{wb}/figures"));
-    let figures = tokio::spawn(async move {
-        let res = request.send().await.unwrap();
-        let status = res.status().as_u16();
-        let text = res.text().await.unwrap();
-        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)), Instant::now())
-    });
+    let figures = read_figures(server, wb);
     eventually("the figures are being read", || h.active() > 0 || h.sched.load() > 0).await;
     let (load, active) = (h.sched.load(), h.active());
     let mut params = params;
@@ -248,7 +257,7 @@ async fn a_cancelled_read_never_stops_another() {
     let server = TestServer::start_with(dir.path(), |c| c.features = vec!["governance".into()]).await;
     let wb = server.create_workbook("two reads").await;
     let mut a = server.ws(&wb).await;
-    let value = slow_figures(&server, &wb, &mut a).await;
+    let value = slow_figures(&server, &wb, &mut a, Duration::from_millis(700)).await;
     let (query, figures) = read_beside_a_slow_query(&server, &wb, &mut a, json!({})).await;
     let cancelled = Instant::now();
     assert_eq!(a.ok("cancel", json!({ "request": query })).await, json!(true));
@@ -268,7 +277,7 @@ async fn a_read_out_of_time_never_stops_another() {
     let server = TestServer::start_with(dir.path(), |c| c.features = vec!["governance".into()]).await;
     let wb = server.create_workbook("two reads").await;
     let mut a = server.ws(&wb).await;
-    let value = slow_figures(&server, &wb, &mut a).await;
+    let value = slow_figures(&server, &wb, &mut a, Duration::from_millis(700)).await;
     let limit = Duration::from_millis(500);
     let (query, figures) = read_beside_a_slow_query(&server, &wb, &mut a, json!({ "timeout_ms": limit.as_millis() as u64 })).await;
     // Its time began before this moment, so it is over by then at the latest.
@@ -350,6 +359,20 @@ async fn a_view_is_closed_while_its_connection_has_a_full_queue() {
     server.stop().await;
 }
 
+/// Wait until the server itself changed what a sheet shows: the event that says so.
+async fn told_by_the_server(ws: &mut Ws) -> Value {
+    let told = async {
+        loop {
+            let event = ws.event("sheet_changed").await.expect("the connection stays open");
+            // 0: the server did this, no connection.
+            if event["origin"] == 0 {
+                break event;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), told).await.expect("the result never came")
+}
+
 /// Guards the reads of the thread that works out SQL functions in sheet cells. It is a plain
 /// thread, started by the server and not by the async runtime, so a read there cannot ask for the
 /// current runtime. Its event must carry the real revision: an error there would say 0.
@@ -365,16 +388,7 @@ async fn a_sql_function_in_a_cell_is_worked_out_on_its_own_thread() {
     let id = ws.send("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 0, "value": "=TWICE(21)" }] })).await;
     let reply = ws.reply(id).await.unwrap();
     assert_eq!(reply["ok"], true, "{reply}");
-    let told = async {
-        loop {
-            let event = ws.event("sheet_changed").await.expect("the connection stays open");
-            // 0: the server did this, no connection.
-            if event["origin"] == 0 {
-                break event;
-            }
-        }
-    };
-    let event = tokio::time::timeout(Duration::from_secs(20), told).await.expect("the result never came");
+    let event = told_by_the_server(&mut ws).await;
     assert!(revision_of(&event) >= revision_of(&reply), "{event} after {reply}");
     let cell = ws.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 1, "column_count": 1 })).await;
     assert_eq!(cell["rows"][0][0][0], "42", "{cell}");
@@ -446,6 +460,368 @@ async fn pivots_renewed_after_opening_are_announced_with_the_revision() {
     let mut ws = server.ws(&wb).await;
     assert_eq!(ws.hello["revision"], json!(revision));
     assert_eq!(ws.ok("sheet_pivots", json!({ "sheet": sheet })).await[0]["stale"], false);
+    ws.close().await;
+    server.stop().await;
+}
+
+// ------------------------------------------------------- a stop, when a connection is used again
+
+/// Many short statements, one after the other. Gives how many were right; the first that fails,
+/// or that has another answer, is an error.
+fn short_reads(r: &alephgrid_core::Reader, mut more: impl FnMut(usize) -> bool) -> anyhow::Result<usize> {
+    let mut done = 0;
+    while more(done) {
+        let answer = r.run_query("SELECT CAST(sum(i) AS BIGINT) AS s FROM range(100000) r(i)", &[], 1)?;
+        anyhow::ensure!(answer.rows == [[json!(4_999_950_000_u64)]], "another answer: {:?}", answer.rows);
+        done += 1;
+    }
+    Ok(done)
+}
+
+/// Guards the moment when a reader goes from a read that is stopped to the next one. The stop is
+/// for the first read only, also when it arrives as that read ends by itself.
+///
+/// One reader is held all the time, so both reads get the other one. The next read waits in the
+/// queue before the first is stopped, so it has the reader at once. In every second round the
+/// first read ends by itself, the next one runs, and only then does the first read's task hear
+/// both that it ended and that it is stopped. Which it notices first is chance. The one thread of
+/// the runtime is kept busy until then, so nothing but that chance decides.
+///
+/// Both jobs have the same key. That happens: HTTP requests and recalculations are all jobs of
+/// session 0, and each of the two kinds has a counter of its own that begins at 1.
+///
+/// Expected on the code before the fix: red, in the rounds where the first read ends by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_reader_used_again_after_a_stop_serves_the_next_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("used again").await;
+    let mut ws = server.ws(&wb).await;
+    table(&mut ws, "t", "SELECT 1 AS n").await;
+    let h = server.state.controller.handle(&wb).unwrap();
+    eventually("nothing else runs", || h.is_quiet()).await;
+    let mut other = h.sched.submit((u64::MAX, 1), Lane::Read, Class::Interactive).unwrap();
+    other.granted().await;
+    let patience = Duration::from_secs(20);
+    let mut failed = Vec::new();
+    for round in 0..50_u64 {
+        let ends_by_itself = round % 2 == 1;
+        let job = Job { key: (0, 1_000_000 + round), class: Class::Interactive, deadline: Instant::now() + Duration::from_secs(60) };
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (runs, running) = tokio::sync::oneshot::channel();
+        let (end, may_end) = std::sync::mpsc::channel::<()>();
+        let own = h.clone();
+        let first = tokio::spawn(async move {
+            let read = Work::Read(Box::new(move |r: &alephgrid_core::Reader| {
+                let _ = runs.send(());
+                if ends_by_itself {
+                    let _ = may_end.recv_timeout(patience);
+                    return Ok(());
+                }
+                r.run_query(SLOW_SQL, &[], 1).map(|_| ())
+            }));
+            own.run(job, Some(stopped), None, read).await
+        });
+        running.await.expect("the first read has a reader");
+        // It waits behind the first read from here on.
+        let ticket = h.enqueue(&job, Lane::Read).unwrap();
+        if ends_by_itself {
+            let (busy, is_busy) = tokio::sync::oneshot::channel();
+            let (go_on, may) = std::sync::mpsc::channel::<()>();
+            tokio::spawn(async move {
+                let _ = busy.send(());
+                let _ = may.recv_timeout(patience);
+            });
+            is_busy.await.unwrap();
+            let (begins, began) = tokio::sync::oneshot::channel();
+            let heard = Arc::new(AtomicBool::new(false));
+            let first_heard = heard.clone();
+            let read = Work::Read(Box::new(move |r: &alephgrid_core::Reader| {
+                let _ = begins.send(());
+                let mut after = 0;
+                // Until the first read's task is done with the stop, and a little longer.
+                short_reads(r, |_| {
+                    after += usize::from(first_heard.load(Ordering::SeqCst));
+                    after <= 5
+                })
+            }));
+            let next = h.run_queued(ticket, job, None, None, read);
+            tokio::pin!(next);
+            end.send(()).unwrap();
+            tokio::select! {
+                early = &mut next => panic!("the next read ended before the first was stopped: {early:?}"),
+                began = began => began.expect("the next read has the reader"),
+            }
+            stop.send(true).unwrap();
+            go_on.send(()).expect("the thread was kept busy until now");
+            let first = first.await.unwrap();
+            assert!(first.is_ok(), "round {round}: a read that ended keeps its result: {first:?}");
+            heard.store(true, Ordering::SeqCst);
+            failed.extend(next.await.err().map(|e| format!("round {round}: {e:#}")));
+        } else {
+            // So that the stop mostly finds the long statement. One that comes earlier is sent
+            // again after half a second.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            stop.send(true).unwrap();
+            let read = Work::Read(Box::new(|r: &alephgrid_core::Reader| short_reads(r, |done| done < 20)));
+            let next = h.run_queued(ticket, job, None, None, read).await;
+            let first = first.await.unwrap();
+            assert_eq!(first.unwrap_err().to_string(), "cancelled", "round {round}");
+            failed.extend(next.err().map(|e| format!("round {round}: {e:#}")));
+        }
+    }
+    assert!(failed.is_empty(), "nobody stopped the next read, yet {} of 50 failed: {failed:#?}", failed.len());
+    drop(other);
+    ws.close().await;
+    server.stop().await;
+}
+
+/// Guards the writer's connection in the same way. The results of functions are stored under the
+/// engine lock, but not through the queue. A queued change can therefore have its slot and still
+/// wait for that lock. Cancelling it must not stop the storing, and the change must not run later.
+///
+/// The results are stored as the server's own thread does it, only many at a time, so that it
+/// takes some seconds. They are many short statements, and the stop is repeated twice a second.
+///
+/// Expected on the code before the fix: red.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_waiting_change_does_not_stop_a_change_outside_the_queue() {
+    use alephgrid_core::external::CallResult;
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("two changes").await;
+    let mut ws = server.ws(&wb).await;
+    let view = table(&mut ws, "t", "SELECT 0 AS n").await;
+    let definition = json!({ "name": "TWICE", "kind": "sql", "arguments": ["v"], "source": "v * 2", "documentation": "", "tests": [] });
+    ws.ok("publish_function", json!({ "definition": definition })).await;
+    let h = server.state.controller.handle(&wb).unwrap();
+    eventually("nothing else runs", || h.is_quiet()).await;
+    let version = h.with_engine(|wb| wb.functions()).unwrap().iter().find(|f| f.name == "TWICE").unwrap().pinned;
+    let results = |of: &str, n: usize| -> Vec<(String, CallResult)> { (0..n).map(|k| (format!("{of} {k}"), CallResult::Number(k as f64))).collect() };
+    // How many take about 4 seconds here.
+    let few = results("first", 10_000);
+    let started = Instant::now();
+    let stored = h.with_engine(|wb| wb.store_function_results("TWICE", version, &few)).unwrap();
+    assert!(stored.applied && stored.stored == few.len(), "{stored:?}");
+    let many = results("second", (few.len() * 4000 / (started.elapsed().as_millis() as usize).max(1)).clamp(10_000, 2_000_000));
+    let count = many.len();
+
+    let (begins, began) = tokio::sync::oneshot::channel();
+    let own = h.clone();
+    let outside = tokio::task::spawn_blocking(move || {
+        let stored = own.with_engine(|wb| {
+            let _ = begins.send(());
+            wb.store_function_results("TWICE", version, &many)
+        });
+        (stored, Instant::now())
+    });
+    began.await.unwrap();
+    let change = ws.send("edit", json!({ "view_id": view, "edits": [{ "row": 0, "column": "n", "value": "1" }] })).await;
+    eventually("the change has its slot and waits for the lock", || h.sched.load() == 1 && h.sched.waiting().1 == 0 && h.active() >= 2).await;
+    assert_eq!(ws.ok("cancel", json!({ "request": change })).await, json!(true));
+    let cancelled = Instant::now();
+    let (stored, ended) = outside.await.unwrap();
+    let stored = stored.expect("nobody stopped the storing, yet it failed");
+    assert!(stored.applied && stored.stored == count, "{stored:?} of {count}");
+    assert!(ended > cancelled + Duration::from_secs(1), "the results were stored too soon after the cancel, so this run shows nothing");
+    let reply = ws.reply(change).await.unwrap();
+    assert_eq!(reply["code"], "cancelled", "{reply}");
+    assert_eq!(ws.ok("fetch", json!({ "view_id": view, "row_start": 0, "row_count": 1 })).await["rows"], json!([[0]]), "the cancelled change was made");
+    ws.close().await;
+    server.stop().await;
+}
+
+// ------------------------------------------------------- long reads and changes beside short ones
+
+/// Guards the loop that reads a connection's messages. While a change of the sheets is open,
+/// whoever reads the sheets waits for its end, and the server's regular look at their size does so
+/// with the one connection that is kept for such work. Closing a view and cancelling a request
+/// must need neither: otherwise one long change stops a person from stopping anything.
+///
+/// The change is held just before its commit. Expected on the code before the fix: green.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_closes_and_a_stop_is_heard_while_a_long_change_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("long change").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("sheet_create", json!({ "name": "S" })).await;
+    let view = table(&mut ws, "t", "SELECT 0 AS n").await;
+    let other = ws.ok("open_view", json!({ "spec": { "table": "t" } })).await["view_id"].as_u64().unwrap();
+    let h = server.state.controller.handle(&wb).unwrap();
+    eventually("nothing else runs", || h.is_quiet()).await;
+    // As for any change: first the slot, then the lock.
+    let mut slot = h.sched.submit((u64::MAX, 1), Lane::Write, Class::Interactive).unwrap();
+    slot.granted().await;
+    let (there, came) = tokio::sync::oneshot::channel();
+    let (go_on, may) = std::sync::mpsc::channel::<()>();
+    let own = h.clone();
+    let change = tokio::task::spawn_blocking(move || {
+        let inputs: Vec<alephgrid_core::SheetInput> = serde_json::from_value(json!([{ "row": 0, "column": 0, "value": "7" }])).unwrap();
+        own.with_engine(move |wb| {
+            alephgrid_core::faults::run_at("commit", move || {
+                let _ = there.send(());
+                let _ = may.recv_timeout(Duration::from_secs(20));
+            });
+            wb.set_sheet_cells(0, &inputs)
+        })
+    });
+    came.await.expect("the change comes to its commit");
+    let waiting = ws.send("edit", json!({ "view_id": view, "edits": [{ "row": 0, "column": "n", "value": "1" }] })).await;
+    eventually("the next change waits for its slot", || h.sched.waiting().1 == 1).await;
+    let (begins, began) = tokio::sync::oneshot::channel();
+    let state = server.state.clone();
+    let look = tokio::task::spawn_blocking(move || {
+        let _ = begins.send(());
+        state.controller.refresh_sheet_estimates();
+    });
+    began.await.unwrap();
+    // Nothing tells that it has come to where it waits. Too short a time here could only hide a
+    // fault, never make one up.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!look.is_finished(), "the look at the size does not wait for the change, so this run shows nothing");
+    let at_once = async {
+        assert_eq!(ws.ok("close_view", json!({ "view_id": other })).await, Value::Null);
+        assert_eq!(ws.ok("cancel", json!({ "request": waiting })).await, json!(true));
+        let reply = ws.reply(waiting).await.unwrap();
+        assert_eq!(reply["code"], "cancelled", "{reply}");
+    };
+    tokio::time::timeout(Duration::from_secs(2), at_once).await.expect("closing a view or cancelling waited for the open change");
+    assert!(!change.is_finished() && !look.is_finished(), "the change was open all the time");
+    go_on.send(()).expect("the change was held until now");
+    change.await.unwrap().unwrap();
+    look.await.unwrap();
+    drop(slot);
+    assert!(ws.code("view_info", json!({ "view_id": other })).await.is_some(), "the view is closed");
+    let cell = ws.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 1, "column_count": 1 })).await;
+    assert_eq!(cell["rows"][0][0][0], "7", "{cell}");
+    ws.close().await;
+    server.stop().await;
+}
+
+/// Guards a query that waits beside long reads (here: key figures) which overlap, so that one of
+/// them runs at any time. The query must get a reader after the time in which waiting work ages
+/// plus one long read, and not only when nobody asks for figures any more.
+///
+/// So: the first two reads are asked for before the query has aged. The fourth is asked for when
+/// both have ended, while the third runs or waits. The query must be answered before the fourth
+/// read is. This compares two ends and no times, so a slow machine does not change it.
+///
+/// Expected on the code before the fix: green. It takes 10 to 15 seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_long_reads_do_not_starve_a_waiting_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_with(dir.path(), |c| c.features = vec!["governance".into()]).await;
+    let wb = server.create_workbook("overlapping").await;
+    let mut ws = server.ws(&wb).await;
+    let value = slow_figures(&server, &wb, &mut ws, Duration::from_millis(450)).await;
+    let h = server.state.controller.handle(&wb).unwrap();
+    eventually("nothing else runs", || h.is_quiet()).await;
+    let first = read_figures(&server, &wb);
+    eventually("the first figures are being read", || h.active() > 0 || h.sched.load() > 0).await;
+    let load = h.sched.load();
+    let asked = Instant::now();
+    let query = ws.send("query", json!({ "sql": "SELECT 42 AS n" })).await;
+    eventually("the query is in the queue, or was answered", || h.sched.load() > load || asked.elapsed() > Duration::from_millis(500)).await;
+    // Later than the first, so that they do not end together.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let second = read_figures(&server, &wb);
+    assert!(asked.elapsed() < AGING, "the second read began too late, so this run shows nothing");
+    assert!(!first.is_finished(), "the reads do not overlap, so this run shows nothing");
+    let (status, answer, _) = first.await.unwrap();
+    expect_every_figure(status, &answer, value);
+    let third = read_figures(&server, &wb);
+    let (status, answer, _) = second.await.unwrap();
+    expect_every_figure(status, &answer, value);
+    let fourth = read_figures(&server, &wb);
+    let reply = ws.reply(query).await.unwrap();
+    let answered = Instant::now();
+    assert_eq!(reply["result"]["rows"], json!([[42]]), "{reply}");
+    let (status, answer, _) = third.await.unwrap();
+    expect_every_figure(status, &answer, value);
+    let (status, answer, ended) = fourth.await.unwrap();
+    expect_every_figure(status, &answer, value);
+    assert!(answered < ended, "the query waited until nobody read figures any more: {:?}", answered - asked);
+    ws.close().await;
+    server.stop().await;
+}
+
+/// Guards opening a workbook's page while several people read slow key figures. The page asks
+/// once and shows an error when that fails, so the answer must be 200, however late.
+///
+/// How late it may be: at worst all six reads run before it, one after the other. That is about
+/// 12 seconds here, so it gets 20. It may well be later than the time limit of a request, which is
+/// 2 seconds in this test (and 30 by default): that limit must not count for this read.
+///
+/// Expected on the code before the fix: green.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workbook_page_opens_behind_slow_key_figures() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_with(dir.path(), |c| {
+        c.features = vec!["governance".into()];
+        c.request_timeout = Duration::from_secs(2);
+    })
+    .await;
+    let wb = server.create_workbook("slow figures").await;
+    let mut ws = server.ws(&wb).await;
+    table(&mut ws, "t", "SELECT 1 AS n").await;
+    let value = slow_figures(&server, &wb, &mut ws, Duration::from_millis(350)).await;
+    let h = server.state.controller.handle(&wb).unwrap();
+    eventually("nothing else runs", || h.is_quiet()).await;
+    let reads: Vec<_> = (0..6).map(|_| read_figures(&server, &wb)).collect();
+    eventually("all six reads run or wait", || h.active().max(h.sched.load()) >= 6).await;
+    let page = format!("/api/workbooks/{wb}");
+    let (status, about) = tokio::time::timeout(Duration::from_secs(20), server.get(&page)).await.expect("the page waited longer than all the reads before it take");
+    assert_eq!((status, &about["tables"][0]["name"]), (200, &json!("t")), "{about}");
+    for read in reads {
+        let (status, answer, _) = read.await.unwrap();
+        expect_every_figure(status, &answer, value);
+    }
+    ws.close().await;
+    server.stop().await;
+}
+
+/// Guards the result of a function in a cell while both readers are taken. The thread that works
+/// it out takes the calls off their list and then reads the functions. If that read fails, nobody
+/// has the calls any more, and the cell keeps saying that it is being worked out.
+///
+/// The readers are taken for about a second. What happens when they are taken for longer than that
+/// read may wait is not tested here.
+///
+/// Expected on the code before the fix: green.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_function_result_is_not_lost_when_the_readers_are_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("busy readers").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("sheet_create", json!({ "name": "S" })).await;
+    let definition = json!({ "name": "TWICE", "kind": "sql", "arguments": ["v"], "source": "v * 2", "documentation": "", "tests": [] });
+    ws.ok("publish_function", json!({ "definition": definition })).await;
+    let h = server.state.controller.handle(&wb).unwrap();
+    eventually("nothing else runs", || h.is_quiet()).await;
+    let mut readers = Vec::new();
+    for n in 0..2 {
+        let mut reader = h.sched.submit((u64::MAX, n), Lane::Read, Class::Interactive).unwrap();
+        reader.granted().await;
+        readers.push(reader);
+    }
+    let mut events = h.events.subscribe();
+    let mut stored = false;
+    ws.ok("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 0, "value": "=TWICE(21)" }] })).await;
+    eventually("the result waits for a reader, or needed none", || {
+        while let Ok(event) = events.try_recv() {
+            stored |= matches!(event, Event::SheetChanged { origin: 0, .. });
+        }
+        stored || h.sched.waiting().0 > 0
+    })
+    .await;
+    // Let it wait: a read that gives up early would have lost the calls by now.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(readers);
+    told_by_the_server(&mut ws).await;
+    let cell = ws.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 1, "column_count": 1 })).await;
+    assert_eq!(cell["rows"][0][0][0], "42", "{cell}");
     ws.close().await;
     server.stop().await;
 }
