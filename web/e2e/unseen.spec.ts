@@ -83,6 +83,28 @@ async function awayAndBack(page: Page, name = "Plan") {
   await tab(page, name).click();
   await expect(open(page)).toHaveText(name);
 }
+/** Undo, or Redo with its `key`, while the sheet Other is open. Then Plan is open again, and its cells do not come. */
+async function undoFromOther(page: Page, line: Line, key = "ControlOrMeta+z") {
+  await tab(page, "Other").click();
+  await expect(open(page)).toHaveText("Other");
+  // What was held of Plan comes too late now. The cells of Other come at once: after an Undo the page waits for them.
+  line.release();
+  await goToCell(page, "A1");
+  await expect(selected(page)).toHaveAttribute("aria-label", "A1: empty");
+  await page.keyboard.press(key);
+  // This key is for the cells as they are then, so it waits until the page is done with the Undo.
+  await page.keyboard.press("ArrowDown");
+  await expect(selected(page)).toHaveAttribute("aria-label", "A2: empty");
+  line.hold();
+  await tab(page, "Plan").click();
+  await expect(open(page)).toHaveText("Plan");
+}
+/** What the note keeps for a cell is taken up there again, and entered. */
+async function correct(page: Page, cell: string, text: string) {
+  await note(page).getByRole("button", { name: `Correct ${cell}` }).click();
+  await expect(editor(page)).toHaveValue(text);
+  await page.keyboard.press("Enter");
+}
 
 // ------------------------------------------------------------------ the first screen of a sheet
 
@@ -254,10 +276,198 @@ test("a value typed while the question about a paste waits for its answer: the q
   expect(await now()).toEqual(["theirs 901", "theirs 902", null, "theirs 904"]);
   await overwrite(page);
   await expect.poll(now).toEqual(["1", "2", null, "theirs 904"]);
-  await note(page).getByRole("button", { name: "Correct Plan!B904" }).click();
-  await expect(editor(page)).toHaveValue("mine");
-  await page.keyboard.press("Enter");
+  await correct(page, "Plan!B904", "mine");
   await expect.poll(now).toEqual(["1", "2", null, "mine"]);
+  await expect(note(page)).toBeHidden();
+});
+
+test("a value typed into a cell of a paste while the question about it waits: after Overwrite it goes over the pasted value, and asks nothing", async ({ page }) => {
+  const { ws, line } = await far(page, "theirs 901", "theirs 902"), now = () => cells(ws, 901, 2);
+  await goToCell(page, "B901");
+  await paste(page, "1\n2");
+  await expect(question(page, "Nothing was pasted. B901 and B902 are not empty")).toBeVisible();
+  await goToCell(page, "B902");
+  await type(page, "mine");
+  await expect(note(page)).toContainText("Plan!B902, “mine”. Not saved: B902 is not empty");
+  expect(await now()).toEqual(["theirs 901", "theirs 902"]);
+  await overwrite(page);
+  await expect.poll(now).toEqual(["1", "2"]);
+  await correct(page, "Plan!B902", "mine");
+  await expect.poll(now).toEqual(["1", "mine"]);
+  await expect(note(page)).toBeHidden();
+  await expect(question(page)).toHaveCount(0);
+  line.release();
+});
+
+test("the same cell typed twice while the question waits: Overwrite enters the first value, and the second is in the note", async ({ page }) => {
+  const { ws, line } = await far(page, "theirs 901"), now = () => cells(ws, 901, 1);
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "one");
+  await expect(question(page, why("B901"))).toBeVisible();
+  await goToCell(page, "B901");
+  await type(page, "two");
+  await expect(note(page)).toContainText("Plan!B901, “two”. Not saved: B901 is not empty");
+  await expect(question(page, why("B901"))).toBeVisible();
+  expect(await now()).toEqual(["theirs 901"]);
+  await overwrite(page);
+  await expect.poll(now).toEqual(["one"]);
+  // The person knows what they entered there, so this one asks nothing.
+  await correct(page, "Plan!B901", "two");
+  await expect.poll(now).toEqual(["two"]);
+  await expect(note(page)).toBeHidden();
+  await expect(question(page)).toHaveCount(0);
+  line.release();
+});
+
+test("the same record typed twice while the question waits, and somebody else changes it after Overwrite: the second value asks again", async ({ page }) => {
+  const { ws, line, view_id, records } = await big(page), city = () => records(901, 1, CITY);
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "one");
+  await expect(question(page, why("B901"))).toBeVisible();
+  await goToCell(page, "B901");
+  await type(page, "two");
+  await expect(note(page)).toContainText("big!B901, “two”. Not saved: B901 is not empty");
+  await overwrite(page);
+  await expect.poll(city).toEqual(["one"]);
+  await ws.call("edit", { view_id, edits: [{ row: 899, column: "city", value: "theirs again" }] });
+  await correct(page, "big!B901", "two");
+  await expect(question(page)).toContainText("omeone else changed");
+  expect(await city()).toEqual(["theirs again"]);
+  await overwrite(page);
+  await expect.poll(city).toEqual(["two"]);
+  line.release();
+});
+
+test("a formula beside a Table that is refused while the question about a value waits is in the note, and is entered from there", async ({ page }) => {
+  const { ws, line, records } = await big(page), { index } = await sheetOf(ws, "big");
+  const now = async () => [...await records(901, 1, CITY), ...await cells(ws, 901, 1, { sheet: index, column: D })];
+  await put(ws, 901, ["theirs D"], { sheet: index, column: D });
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "mine");
+  await expect(question(page, why("B901"))).toBeVisible();
+  await goToCell(page, "D901");
+  await unread(page, "D901");
+  await type(page, "=A901*2");
+  await expect(note(page)).toContainText("big!D901, “=A901*2”. Formula not saved: D901 is not empty");
+  await expect(question(page, why("B901"))).toBeVisible();
+  expect(await now()).toEqual(["theirs 901", "theirs D"]);
+  await overwrite(page);
+  await expect.poll(now).toEqual(["mine", "theirs D"]);
+  // Its column is not empty, so this is the formula of one cell and not of a new column. The id in A901 is 900.
+  await correct(page, "big!D901", "=A901*2");
+  await expect.poll(now).toEqual(["mine", "1800"]);
+  await expect(note(page)).toBeHidden();
+  await expect(question(page)).toHaveCount(0);
+  line.release();
+});
+
+// ------------------------------------------------------------------ the question goes, and its value stays
+
+// One message shows at a time, so the question goes when another one comes. The value that it is about does not.
+for (const [what, act, says] of [
+  ["a paste in empty cells right after it", async (page) => { await goToCell(page, "C901"); await paste(page, "p1\np2"); }, "Pasted 2 cells"],
+  ["Delete in the next cell, which asks too", (page) => page.keyboard.press("Delete"), "B902 is not empty"],
+] as [string, Act, string][]) test(`a typed value that is refused is not lost with its question: ${what}`, async ({ page }) => {
+  const { ws, line } = await far(page, "theirs 901", "theirs 902"), now = () => cells(ws, 901, 2);
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "mine");
+  await act(page);
+  await expect(page.locator(".toast", { hasText: says })).toBeVisible();
+  line.release();
+  await expect(note(page)).toContainText("Plan!B901, “mine”. Not saved: B901 is not empty");
+  expect(await now()).toEqual(["theirs 901", "theirs 902"]);
+  // The person was told what is there, so the same question does not come again.
+  await correct(page, "Plan!B901", "mine");
+  await expect.poll(now).toEqual(["mine", "theirs 902"]);
+  await expect(note(page)).toBeHidden();
+});
+
+for (const [what, cell, text, says, after] of [
+  ["a value typed into a record", "B901", "mine", "Not saved: B901 is not empty", ["mine", "theirs D"]],
+  // D is not empty, so this is the formula of one cell. The id in A901 is 900.
+  ["a formula typed beside a Table", "D901", "=A901*2", "Formula not saved: D901 is not empty", ["theirs 901", "1800"]],
+] as [string, string, string, string, string[]][]) test(`${what} that is refused is not lost with its question: another message takes its place`, async ({ page }) => {
+  const { ws, line, records } = await big(page), { index } = await sheetOf(ws, "big");
+  const now = async () => [...await records(901, 1, CITY), ...await cells(ws, 901, 1, { sheet: index, column: D })];
+  await put(ws, 901, ["theirs D"], { sheet: index, column: D });
+  await goToCell(page, cell);
+  await unread(page, cell);
+  await type(page, text);
+  await expect(question(page, why(cell))).toBeVisible();
+  await goToCell(page, "F901");
+  await paste(page, "p1\np2");
+  await expect(page.locator(".toast", { hasText: "Pasted 2 cells" })).toBeVisible();
+  line.release();
+  await expect(note(page)).toContainText(`big!${cell}, “${text}”. ${says}`);
+  expect(await now()).toEqual(["theirs 901", "theirs D"]);
+  await correct(page, `big!${cell}`, text);
+  await expect.poll(now).toEqual(after);
+  await expect(note(page)).toBeHidden();
+});
+
+test("a typed value that is refused is not lost with its question: nobody answers, and the question goes by itself", async ({ page }) => {
+  await page.clock.install();
+  const { ws, line } = await far(page, "theirs 901"), now = () => cells(ws, 901, 1);
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "mine");
+  await expect(question(page, why("B901"))).toBeVisible();
+  line.release();
+  // It stays for 16 seconds.
+  await page.clock.fastForward(60_000);
+  await expect(question(page)).toHaveCount(0);
+  await expect(note(page)).toContainText("Plan!B901, “mine”. Not saved: B901 is not empty");
+  expect(await now()).toEqual(["theirs 901"]);
+  await correct(page, "Plan!B901", "mine");
+  await expect.poll(now).toEqual(["mine"]);
+  await expect(note(page)).toBeHidden();
+});
+
+for (const [answer, does, holds] of [
+  ["Close", "gives the value up", "theirs 901"],
+  ["Overwrite", "enters the value", "mine"],
+]) test(`${answer} on the question about a typed value ${does}: it does not come back in the note`, async ({ page }) => {
+  await page.clock.install();
+  const { ws, line } = await far(page, "theirs 901"), now = () => cells(ws, 901, 1);
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "mine");
+  await expect(question(page, why("B901"))).toBeVisible();
+  line.release();
+  await question(page).getByRole("button", { name: answer }).click();
+  await expect.poll(now).toEqual([holds]);
+  // Not when the time of the question is over, and not with the next message.
+  await page.clock.fastForward(60_000);
+  await goToCell(page, "A1");
+  await page.keyboard.press("ControlOrMeta+c");
+  await expect(page.locator(".toast", { hasText: "Copied 1 cell" })).toBeVisible();
+  await type(page, "next");
+  await expect.poll(() => cells(ws, 1, 1, { column: A })).toEqual(["next"]);
+  await expect(note(page)).toBeHidden();
+  expect(await now()).toEqual([holds]);
+});
+
+test("the question about a typed value goes when a later one is saved in the same cell", async ({ page }) => {
+  const { ws, line } = await far(page, "theirs 901");
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "one");
+  await expect(question(page, why("B901"))).toBeVisible();
+  line.release();
+  await goToCell(page, "B901");
+  await expect(bar(page)).toHaveValue("theirs 901");
+  await type(page, "two");
+  await expect.poll(() => cells(ws, 901, 1)).toEqual(["two"]);
+  await expect(status(page)).toHaveText("Saved");
+  // Now, and not because its 16 seconds are over.
+  await expect(question(page)).toHaveCount(0, { timeout: 5_000 });
+  // The older value is not in the note either, also not a moment later.
+  await type(page, "next");
+  await expect.poll(() => cells(ws, 901, 2)).toEqual(["two", "next"]);
   await expect(note(page)).toBeHidden();
 });
 
@@ -297,6 +507,27 @@ test("after Overwrite the keyboard is back in the grid", async ({ page }) => {
   await expect(selected(page)).toHaveAttribute("aria-label", "B902: theirs 902");
   await type(page, "next");
   await expect.poll(() => cells(ws, 901, 2)).toEqual(["mine", "next"]);
+});
+
+test("after Overwrite of a paste and of a fill the keyboard is back in the grid, also when the button was pressed with a key", async ({ page }) => {
+  const { ws, line } = await far(page, "theirs 901", "theirs 902", "theirs 903"), now = () => cells(ws, 901, 3), grid = page.locator(".grid-host");
+  await goToCell(page, "B901");
+  await paste(page, "1\n2");
+  await expect(question(page)).toContainText("Nothing was pasted. B901 and B902 are not empty");
+  await overwrite(page);
+  await expect(page.locator(".toast", { hasText: "Pasted 2 cells" })).toBeVisible();
+  await expect(grid).toBeFocused();
+  await type(page, "mine");
+  await expect.poll(now).toEqual(["mine", "2", "theirs 903"]);
+  await goToCell(page, "B902:B903");
+  await page.keyboard.press("ControlOrMeta+d");
+  await expect(question(page)).toContainText("Nothing was filled. B903 is not empty");
+  await question(page).getByRole("button", { name: "Overwrite" }).press("Enter");
+  await expect.poll(now).toEqual(["mine", "2", "2"]);
+  await expect(grid).toBeFocused();
+  await type(page, "next");
+  await expect.poll(now).toContain("next");
+  line.release();
 });
 
 test("a paste over cells that were never read names those that are not empty, and Overwrite pastes", async ({ page }) => {
@@ -539,12 +770,8 @@ test("an own entry that was undone from another sheet is replaced without a ques
   await expect(bar(page)).toHaveValue("40");
   await type(page, "41");
   await expect.poll(() => cells(ws, 2, 1)).toEqual(["41"]);
-  await tab(page, "Other").click();
-  await expect(open(page)).toHaveText("Other");
-  await page.keyboard.press("ControlOrMeta+z");
-  await expect.poll(() => cells(ws, 2, 1)).toEqual(["40"]);
-  line.hold();
-  await tab(page, "Plan").click();
+  await undoFromOther(page, line);
+  expect(await cells(ws, 2, 1)).toEqual(["40"]);
   await goToCell(page, "B2");
   await unread(page, "B2");
   await type(page, "42");
@@ -647,6 +874,46 @@ test("own rows put in above are no reason to ask once the cells were read again;
   line.release();
 });
 
+test("typing into the empty row that this person just put in asks nothing, before it is read", async ({ page }) => {
+  const { ws, line } = await start(page, (ws) => put(ws, 1, Array.from({ length: 20 }, (_, i) => `v${i + 1}`))), now = () => cells(ws, 4, 3);
+  await goToCell(page, "B5");
+  await expect(bar(page)).toHaveValue("v5");
+  line.hold();
+  await page.keyboard.press("Shift+F10");
+  await (await menuItem(page, /^Insert .*row above/)).first().click();
+  await expect.poll(now).toEqual(["v4", null, "v5"]);
+  await expect(status(page)).toHaveText("Saved");
+  await awayAndBack(page);
+  await goToCell(page, "B5");
+  await unread(page, "B5");
+  await type(page, "mine");
+  await expect.poll(now).toEqual(["v4", "mine", "v5"]);
+  expect(await errors(page)).toEqual([]);
+  line.release();
+});
+
+test("typing where a cell was that this person cut and put elsewhere asks nothing, before it is read", async ({ page }) => {
+  const { ws, line } = await start(page, (ws) => put(ws, 2, ["moved", "stays"])), now = () => cells(ws, 2, 2);
+  await goToCell(page, "B2");
+  await expect(bar(page)).toHaveValue("moved");
+  await page.keyboard.press("ControlOrMeta+x");
+  await expect(page.locator(".toast", { hasText: "Cut." })).toBeVisible();
+  await goToCell(page, "D2");
+  await expect(selected(page)).toHaveAttribute("aria-label", "D2: empty");
+  line.hold();
+  await paste(page, "moved");
+  await expect.poll(() => cells(ws, 2, 1, { column: D })).toEqual(["moved"]);
+  expect(await now()).toEqual([null, "stays"]);
+  await expect(status(page)).toHaveText("Saved");
+  await awayAndBack(page);
+  await goToCell(page, "B2");
+  await unread(page, "B2");
+  await type(page, "mine");
+  await expect.poll(now).toEqual(["mine", "stays"]);
+  expect(await errors(page)).toEqual([]);
+  line.release();
+});
+
 for (const who of ["this person", "somebody else"]) test(`cells that were read, and were moved by ${who} since, are not replaced without a word`, async ({ page }) => {
   const moved = [null, "a", "b", "c", "d"];
   const { ws, line } = await start(page, async (ws) => { await put(ws, 500, ["mark"]); await put(ws, 901, ["a", "b", "c", "d"]); });
@@ -682,14 +949,20 @@ for (const who of ["this person", "somebody else"]) test(`cells that were read, 
   line.release();
 });
 
-test("a paste of formats alone does not make the values known that it goes over", async ({ page }) => {
-  const { ws, line } = await start(page, async (ws) => { await put(ws, 1, ["a"], { column: A }); await put(ws, 400, ["end"], { column: A }); await put(ws, 252, ["theirs"]); });
+/** A1:A300 is copied, and B1 is selected. B252 holds what somebody else entered, and was not on the screen. */
+async function copiedColumn(page: Page) {
+  const all = await start(page, async (ws) => { await put(ws, 1, ["a"], { column: A }); await put(ws, 400, ["end"], { column: A }); await put(ws, 252, ["theirs"]); });
   await goToCell(page, "A1:A300");
   await page.keyboard.press("ControlOrMeta+c");
   await expect(page.locator(".toast", { hasText: "Copied 300 cells" })).toBeVisible();
   await goToCell(page, "B1");
-  await page.keyboard.press("ControlOrMeta+Alt+v");
-  await (await menuItem(page, /^Formats only/)).first().click();
+  return all;
+}
+const formatsOnly = async (page: Page) => { await page.keyboard.press("ControlOrMeta+Alt+v"); await (await menuItem(page, /^Formats only/)).first().click(); };
+
+test("a paste of formats alone does not make the values known that it goes over", async ({ page }) => {
+  const { ws, line } = await copiedColumn(page);
+  await formatsOnly(page);
   await expect(page.locator(".toast", { hasText: "Pasted 300 cells" })).toBeVisible();
   line.hold();
   await goToCell(page, "B252");
@@ -697,6 +970,66 @@ test("a paste of formats alone does not make the values known that it goes over"
   await type(page, "mine");
   await expect(question(page)).toContainText("B252 is not empty");
   expect(await cells(ws, 252, 1)).toEqual(["theirs"]);
+  line.release();
+});
+
+test("a value typed over a cell that nobody saw, while formats alone are on their way to it, waits for them and asks", async ({ page }) => {
+  const { ws, line } = await copiedColumn(page);
+  line.hold();
+  line.intercept("sheet_paste");
+  await formatsOnly(page);
+  await expect.poll(() => line.caught?.op).toBe("sheet_paste");
+  await goToCell(page, "B252");
+  await unread(page, "B252");
+  await type(page, "mine");
+  await expect(selected(page)).toHaveAttribute("aria-label", /^B253\b/);
+  expect(line.sent).toEqual([]);
+  line.pass();
+  await expect(question(page)).toContainText("B252 is not empty");
+  expect(await cells(ws, 252, 1)).toEqual(["theirs"]);
+  line.release();
+});
+
+test("a value typed over a cell that was read, while formats alone are on their way to it, is saved, also when they write the cell in another way", async ({ page }) => {
+  // D2 tells what B2 holds, however that is written.
+  const { ws, line } = await start(page, async (ws) => { await put(ws, 1, ["2026-12-24"], { column: A }); await put(ws, 2, ["46000"]); await put(ws, 2, ["=B2=45"], { column: D }); });
+  await page.keyboard.press("ControlOrMeta+c");
+  await expect(page.locator(".toast", { hasText: "Copied 1 cell" })).toBeVisible();
+  await goToCell(page, "B2");
+  await expect(bar(page)).toHaveValue("46000");
+  line.intercept("sheet_paste");
+  await formatsOnly(page);
+  await expect.poll(() => line.caught?.op).toBe("sheet_paste");
+  await type(page, "45");
+  line.pass();
+  await expect.poll(() => cells(ws, 2, 1, { column: D })).toEqual(["TRUE"]);
+  await expect(status(page)).toHaveText("Saved");
+  expect(await errors(page)).toEqual([]);
+  await expect(note(page)).toBeHidden();
+});
+
+test("the Undo of a format makes no cell known, and is no reason to ask: a cell that nobody saw asks, one that was read does not", async ({ page }) => {
+  const { ws, line } = await start(page, async (ws) => { await put(ws, 1, ["1"]); await put(ws, 252, ["46000"]); await put(ws, 901, ["theirs 901"]); await put(ws, 3000, ["last"]); });
+  await goToCell(page, "B1:B1000");
+  await expect(bar(page)).toHaveValue("1");
+  await menuCommand(page, "Format", "Date: 2026-11-01");
+  await expect.poll(() => cells(ws, 252, 1)).toEqual(["2025-12-09"]);
+  await goToCell(page, "B252");
+  await expect(selected(page)).toHaveAttribute("aria-label", "B252: 2025-12-09");
+  await undoFromOther(page, line);
+  expect(await cells(ws, 252, 1)).toEqual(["46000"]);
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "mine");
+  await expect(question(page)).toContainText("B901 is not empty");
+  expect(await cells(ws, 901, 1)).toEqual(["theirs 901"]);
+  await question(page).getByRole("button", { name: "Close" }).click();
+  // The person saw this one. It holds the same number, though it is written in another way again.
+  await goToCell(page, "B252");
+  await unread(page, "B252");
+  await type(page, "45");
+  await expect.poll(() => cells(ws, 252, 1)).toEqual(["45"]);
+  await expect(question(page)).toHaveCount(0);
   line.release();
 });
 
@@ -718,6 +1051,64 @@ test("what the Undo of an own paste brought back is not replaced without a quest
   await expect(question(page)).toContainText("B252 is not empty");
   expect(await cells(ws, 252, 1)).toEqual(["theirs"]);
   line.release();
+});
+
+test("somebody else's value that was replaced with Overwrite, and is back after an Undo, is asked about again", async ({ page }) => {
+  const { ws, line } = await far(page, "theirs 901"), now = () => cells(ws, 901, 1);
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "mine");
+  await overwrite(page);
+  await expect.poll(now).toEqual(["mine"]);
+  await undoFromOther(page, line);
+  expect(await now()).toEqual(["theirs 901"]);
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "again");
+  await expect(question(page)).toContainText("B901 is not empty");
+  expect(await now()).toEqual(["theirs 901"]);
+  await overwrite(page);
+  await expect.poll(now).toEqual(["again"]);
+  line.release();
+});
+
+test("two own values in a cell that was never read, and the second is undone: the next one asks, as the page cannot tell whose value is back", async ({ page }) => {
+  const { ws, line } = await far(page), now = () => cells(ws, 901, 1);
+  for (const value of ["one", "two"]) {
+    await goToCell(page, "B901");
+    await type(page, value);
+    await expect.poll(now).toEqual([value]);
+  }
+  await undoFromOther(page, line);
+  expect(await now()).toEqual(["one"]);
+  await goToCell(page, "B901");
+  await unread(page, "B901");
+  await type(page, "three");
+  await expect(question(page)).toContainText("B901 is not empty");
+  expect(await now()).toEqual(["one"]);
+  await overwrite(page);
+  await expect.poll(now).toEqual(["three"]);
+  line.release();
+});
+
+test("a change that this person made in another window is undone here, and made again: what comes into the cell is asked about each time", async ({ page }) => {
+  const { ws, line } = await start(page, async (ws) => { await put(ws, 252, ["old"]); await put(ws, 252, ["new"]); }), now = () => cells(ws, 252, 1);
+  await goToCell(page, "B252");
+  await expect(bar(page)).toHaveValue("new");
+  for (const [key, back] of [["ControlOrMeta+z", "old"], ["ControlOrMeta+Shift+z", "new"]]) {
+    await undoFromOther(page, line, key);
+    expect(await now()).toEqual([back]);
+    await goToCell(page, "B252");
+    await unread(page, "B252");
+    await type(page, "mine");
+    await expect(question(page)).toContainText("B252 is not empty");
+    expect(await now()).toEqual([back]);
+    await question(page).getByRole("button", { name: "Close" }).click();
+    // Once it was on the screen the person knows it.
+    line.release();
+    await goToCell(page, "B252");
+    await expect(bar(page)).toHaveValue(back);
+  }
 });
 
 const UNSORTED = ["v1", "v2", "v3", "v4", "v5"], SORTED = ["v5", "v4", "v3", "v2", "v1"];
@@ -752,12 +1143,8 @@ test("what the Undo of an own sort brought back is not replaced without a questi
   await sort();
   await goToCell(page, "B2");
   await expect(bar(page)).toHaveValue("v4");
-  await tab(page, "Other").click();
-  await expect(open(page)).toHaveText("Other");
-  await page.keyboard.press("ControlOrMeta+z");
-  await expect.poll(now).toEqual(UNSORTED);
-  line.hold();
-  await tab(page, "Plan").click();
+  await undoFromOther(page, line);
+  expect(await now()).toEqual(UNSORTED);
   await goToCell(page, "B2");
   await unread(page, "B2");
   await type(page, "mine");
