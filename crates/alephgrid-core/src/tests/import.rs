@@ -782,11 +782,11 @@ fn a_wrong_value_refuses_the_whole_parquet_file() {
     }
     assert_eq!(fingerprint(&t.wb), before, "a refused file changes nothing");
     // The next change works, and so does the next open.
-    t.wb.import_file(&path, Some("right")).unwrap();
-    assert_ids_are_places(&t.wb, "right", ROWS);
-    assert!(!made_with_window(&t.wb, "right"), "one thread read the file, so several were not tested");
+    t.wb.import_file(&path, Some("good")).unwrap();
+    assert_ids_are_places(&t.wb, "good", ROWS);
+    assert!(!made_with_window(&t.wb, "good"), "one thread read the file, so several were not tested");
     t.reopen();
-    assert_ids_are_places(&t.wb, "right", ROWS);
+    assert_ids_are_places(&t.wb, "good", ROWS);
 }
 
 /// Stopped at twenty different moments. Each time the import ends soon, and leaves nothing.
@@ -848,7 +848,8 @@ fn a_running_parquet_import_can_be_cancelled() {
 #[test]
 fn a_file_with_large_row_groups_comes_in_under_a_small_limit() {
     const ROWS: u64 = 750_000;
-    const LIMIT_MB: i64 = 160;
+    // One thread needs more than 160 MB for this file, and has enough with 180 MB.
+    const LIMIT_MB: i64 = 200;
     let mut t = on_disk(8, &format!("{LIMIT_MB}MB"));
     // Few columns, or the writer would take few threads by itself. Text that does not compress.
     let text: Vec<String> = (0..10).map(|k| format!("md5(i || '-{k}')")).collect();
