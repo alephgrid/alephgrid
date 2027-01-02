@@ -933,14 +933,24 @@ fn the_first_row_put_in_after_a_file_of_0_6_0_was_opened() {
 }
 
 /// An earlier version does not know the text that a step keeps of a formula over a Table. It would put the row back and
-/// leave the range one cell short. So it finds something in the step that it cannot undo; this version leaves that out.
+/// leave the range one cell short, or a lost cell lost, which `IFERROR` hides there. So it finds something in the step
+/// that it cannot undo; this version leaves that out. What comes right by moving the cells back it can undo.
 #[test]
 fn an_earlier_version_cannot_undo_what_it_would_get_wrong() {
     let refuses = |t: &TempWb| {
         let cells = t.wb.conn.query_row("SELECT cells FROM _rf_steps ORDER BY step DESC LIMIT 1", [], |r| r.get::<_, Vec<u8>>(0)).unwrap();
         cells.ends_with(&crate::steps::not_for_earlier_versions())
     };
-    for (formula, guarded) in [("=SUM(goods[n],Down!B2:B3)", true), ("=SUM(goods[n],Down!B2:B2)", false), ("=SUM(goods[n],Down!B1:B5)", false), ("=SUM(Down!B2:B3)", false)] {
+    let formulas = [
+        ("=SUM(goods[n],Down!B2:B3)", true),
+        ("=SUM(goods[n],Down!B2:B3)+IFERROR(Down!B2,0)", true),
+        ("=SUM(goods[n])+IFERROR(Down!B2,0)", true),
+        ("=SUM(goods[n],Down!B2:B2)", true),
+        ("=SUM(goods[n],Down!B1:B5)", false),
+        ("=SUM(goods[n])+Down!B3", false),
+        ("=SUM(Down!B2:B3)", false),
+    ];
+    for (formula, guarded) in formulas {
         let mut t = numbers();
         t.wb.create_table_from_query("goods", "SELECT 1::INTEGER AS n").unwrap();
         put(&mut t.wb, FRONT, &[("A1", formula)]).unwrap();
@@ -962,22 +972,33 @@ fn an_earlier_version_cannot_undo_what_it_would_get_wrong() {
 /// changed a cell.
 #[test]
 fn undo_says_what_stands_in_the_way_of_a_formula_that_comes_back() {
-    let since: [(&str, Does, &str); 4] = [
-        ("Down gets another name", |wb| wb.with_sheets(|s| s.rename(DOWN, "P2")), "cells of the sheet were changed since (“"),
-        ("the other sheet that it reads gets another name", |wb| wb.with_sheets(|s| s.rename(2, "P2")), "got another name since (“"),
-        ("the sheet with the formula is deleted", |wb| wb.with_sheets(|s| s.delete(FRONT)), "added or removed"),
-        ("the formula is typed over", |wb| put(wb, FRONT, &[("A1", "7")]), "Front!A1 changed since"),
+    const TYPED: Does = |wb| put(wb, FRONT, &[("A1", "7")]);
+    // What Ben does, one after the other, and what the message says.
+    let since: [(&str, &[Does], &str); 8] = [
+        ("Down gets another name", &[|wb| wb.with_sheets(|s| s.rename(DOWN, "P2"))], "cells of the sheet were changed since (“"),
+        ("the other sheet that it reads gets another name", &[|wb| wb.with_sheets(|s| s.rename(2, "P2"))], "got another name since (“"),
+        ("a row put in on the other sheet that it reads", &[|wb| lines(wb, 2, true, 3, 1)], "were moved since (“"),
+        ("the sheet with the formula is deleted", &[|wb| wb.with_sheets(|s| s.delete(FRONT))], "added or removed"),
+        ("the formula is typed over", &[TYPED], "Front!A1 changed since"),
+        ("typed over, and a sheet that no formula reads gets another name", &[TYPED, |wb| wb.with_sheets(|s| s.rename(3, "P2"))], "Front!A1 changed since"),
+        ("typed over, and the other sheet gets another name", &[TYPED, |wb| wb.with_sheets(|s| s.rename(2, "P2"))], "Front!A1 changed since"),
+        ("the name points elsewhere, and a sheet that no formula reads gets another name", &[
+            |wb| wb.with_sheets(|s| s.update_name("part", None, "part", None, "=Down!$D$1")),
+            |wb| wb.with_sheets(|s| s.rename(3, "P2")),
+        ], "the name part changed since"),
     ];
     for (what, does, words) in since {
         let mut t = numbers();
+        t.wb.with_sheets(|s| s.create("Aside").map(|_| ())).unwrap();
+        t.wb.with_sheets(|s| s.define_name("part", None, "=Down!$B$2:$B$4")).unwrap();
         let other = t.wb.sheets().list()[2].name.clone();
         let formula = format!("=SUM(Down!B2:B4)+{}!B9", if other.contains(' ') { format!("'{other}'") } else { other });
         put(&mut t.wb, FRONT, &[("A1", formula.as_str())]).unwrap();
         t.wb.acting_as("ana", |wb| lines(wb, DOWN, true, 2, -1)).unwrap();
-        t.wb.acting_as("ben", does).unwrap();
+        does.iter().for_each(|does| t.wb.acting_as("ben", does).unwrap());
         let said = format!("{:#}", flip(&mut t.wb, "ana", None, false).unwrap_err());
         assert!(said.contains(words), "{what}: {said}");
-        flip(&mut t.wb, "ben", None, false).unwrap().unwrap();
+        does.iter().for_each(|_| assert!(flip(&mut t.wb, "ben", None, false).unwrap().is_some()));
         flip(&mut t.wb, "ana", None, false).unwrap().unwrap();
         assert_eq!(all(&mut t.wb)["Front!A1"].0, formula, "{what}");
     }
