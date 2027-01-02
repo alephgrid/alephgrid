@@ -7,6 +7,13 @@
 //! is a binary search over chunk counts plus one `LIMIT 1 OFFSET k` query inside one
 //! chunk. Inserts and deletes update chunk counts; nothing renumbers the table.
 
+mod build;
 mod position;
 
+#[cfg(test)]
+pub(crate) use build::{count_statement, statements_run};
 pub(crate) use position::PosIndex;
+
+fn out_of_date(table: &str) -> anyhow::Error {
+    anyhow::anyhow!("position index of {table:?} is out of date")
+}

@@ -1,19 +1,22 @@
 //! The position index of one table: [`PosIndex`].
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use duckdb::Connection;
 
+use super::build;
 use crate::sql::ident;
 use crate::storage::{ORD, ORD_GAP};
 
-/// Target rows per chunk.
-pub(super) const CHUNK: u64 = 1 << 16;
+/// Target rows per chunk, outside tests of small tables.
+const CHUNK: u64 = 1 << 16;
 
 /// Positions → `_rf_ord` for one table generation.
 #[derive(Debug, Clone)]
 pub(crate) struct PosIndex {
-    pub(super) gen: i64,
-    pub(super) rows: u64,
+    gen: i64,
+    rows: u64,
+    /// Target rows per chunk.
+    chunk: u64,
     kind: IndexKind,
 }
 
@@ -27,53 +30,40 @@ enum IndexKind {
 
 impl PosIndex {
     pub fn dense(gen: i64, rows: u64) -> PosIndex {
-        PosIndex { gen, rows, kind: IndexKind::Dense }
+        PosIndex { gen, rows, chunk: CHUNK, kind: IndexKind::Dense }
     }
 
     pub fn is_dense(&self) -> bool {
         matches!(self.kind, IndexKind::Dense)
     }
 
-    /// Read the chunk boundaries of `table` with one ordered scan of `_rf_ord`.
+    /// Count the rows of `table`, by their order keys unless it is `dense` (see `build.rs`).
     pub fn build(conn: &Connection, table: &str, gen: i64, dense: bool) -> Result<PosIndex> {
-        let rows: i64 = conn.query_row(&format!("SELECT count(*) FROM main.{}", ident(table)), [], |r| r.get(0))?;
-        let rows = rows as u64;
         if dense {
-            return Ok(PosIndex::dense(gen, rows));
+            let rows: i64 = conn.query_row(&format!("SELECT count(*) FROM main.{}", ident(table)), [], |r| r.get(0))?;
+            return Ok(PosIndex::dense(gen, rows as u64));
         }
-        let mut lo: Vec<i64> = conn
-            .prepare(&format!(
-                "SELECT {ORD} FROM (SELECT {ORD}, row_number() OVER (ORDER BY {ORD}) - 1 AS rn FROM main.{})
-                 WHERE rn % {CHUNK} = 0 ORDER BY {ORD}",
-                ident(table)
-            ))?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        if lo.is_empty() {
-            lo.push(i64::MIN);
-        }
-        lo[0] = i64::MIN;
-        let n = lo.len() as u64;
-        let mut count = vec![CHUNK; lo.len()];
-        if let Some(last) = count.last_mut() {
-            *last = rows - CHUNK * (n - 1);
-        }
-        let mut index = PosIndex { gen, rows, kind: IndexKind::Chunks { lo, count, start: vec![] } };
+        Self::build_in_chunks(conn, table, gen, CHUNK)
+    }
+
+    /// [`Self::build`] of a table that is not dense, in chunks of about `chunk` rows.
+    pub fn build_in_chunks(conn: &Connection, table: &str, gen: i64, chunk: u64) -> Result<PosIndex> {
+        let (lo, count) = build::count(conn, table, chunk, i64::MIN, i64::MAX)?.into_iter().unzip();
+        let mut index = PosIndex { gen, rows: 0, chunk, kind: IndexKind::Chunks { lo, count, start: vec![] } };
         index.recount();
         Ok(index)
     }
 
+    /// Work out where each chunk starts, after counts changed.
     fn recount(&mut self) {
         if let IndexKind::Chunks { count, start, lo } = &mut self.kind {
-            // Drop empty chunks, keeping the first boundary at i64::MIN.
-            let mut i = 0;
-            while i < count.len() {
-                if count[i] == 0 && count.len() > 1 {
-                    count.remove(i);
-                    lo.remove(i);
-                } else {
-                    i += 1;
-                }
+            // Drop empty chunks: their keys fall to the chunk before, or to the first one left.
+            let mut counts = count.iter();
+            lo.retain(|_| counts.next().is_some_and(|c| *c > 0));
+            count.retain(|c| *c > 0);
+            if count.is_empty() {
+                lo.push(i64::MIN);
+                count.push(0);
             }
             lo[0] = i64::MIN;
             start.clear();
@@ -91,10 +81,11 @@ impl PosIndex {
         match &self.kind {
             IndexKind::Chunks { .. } => self.clone(),
             IndexKind::Dense => {
-                let n = self.rows.div_ceil(CHUNK).max(1);
-                let lo: Vec<i64> = (0..n).map(|i| if i == 0 { i64::MIN } else { (i * CHUNK) as i64 * ORD_GAP }).collect();
-                let count: Vec<u64> = (0..n).map(|i| CHUNK.min(self.rows.saturating_sub(i * CHUNK))).collect();
-                let mut out = PosIndex { gen: self.gen, rows: self.rows, kind: IndexKind::Chunks { lo, count, start: vec![] } };
+                let chunk = self.chunk;
+                let n = self.rows.div_ceil(chunk).max(1);
+                let lo: Vec<i64> = (0..n).map(|i| if i == 0 { i64::MIN } else { (i * chunk) as i64 * ORD_GAP }).collect();
+                let count: Vec<u64> = (0..n).map(|i| chunk.min(self.rows.saturating_sub(i * chunk))).collect();
+                let mut out = PosIndex { gen: self.gen, rows: self.rows, chunk, kind: IndexKind::Chunks { lo, count, start: vec![] } };
                 out.recount();
                 out
             }
@@ -123,7 +114,7 @@ impl PosIndex {
                         |r| r.get(0),
                     )
                     .ok();
-                ord.ok_or_else(|| anyhow!("position index of {table:?} is out of date"))
+                ord.ok_or_else(|| super::out_of_date(table))
             }
         }
     }
@@ -155,6 +146,19 @@ impl PosIndex {
             Some((lo, hi)) => format!("{ORD} BETWEEN {lo} AND {hi}"),
             None => "FALSE".into(),
         })
+    }
+
+    /// The order key of the last row, from the last chunk alone; `None` without rows.
+    pub fn last_key(&self, conn: &Connection, table: &str) -> Result<Option<i64>> {
+        match &self.kind {
+            _ if self.rows == 0 => Ok(None),
+            IndexKind::Dense => Ok(Some((self.rows - 1) as i64 * ORD_GAP)),
+            IndexKind::Chunks { lo, .. } => {
+                let from = lo[lo.len() - 1];
+                let last: Option<i64> = conn.query_row(&format!("SELECT max({ORD}) FROM main.{} WHERE {ORD} >= {from}", ident(table)), [], |r| r.get(0))?;
+                last.map(Some).ok_or_else(|| super::out_of_date(table))
+            }
+        }
     }
 
     /// The index after appending `n` rows at the end.
@@ -204,24 +208,34 @@ impl PosIndex {
         out
     }
 
-    /// Split chunks that grew beyond `4 × CHUNK` rows, so `OFFSET` scans stay short.
+    /// Cut chunks that grew beyond `4 × chunk` rows, so `OFFSET` scans stay short. Each is counted
+    /// again in its own range.
     pub fn split_large(mut self, conn: &Connection, table: &str) -> Result<PosIndex> {
-        loop {
-            let IndexKind::Chunks { count, .. } = &self.kind else { return Ok(self) };
-            let Some(i) = count.iter().position(|&c| c > 4 * CHUNK) else { return Ok(self) };
-            let (pos, half) = match &self.kind {
-                IndexKind::Chunks { start, count, .. } => (start[i] + count[i] / 2, count[i] / 2),
-                _ => unreachable!(),
-            };
-            let ord = self.ord_at(conn, table, pos)?;
-            if let IndexKind::Chunks { lo, count, .. } = &mut self.kind {
-                let rest = count[i] - half;
-                count[i] = half;
-                lo.insert(i + 1, ord);
-                count.insert(i + 1, rest);
+        let (chunk, most) = (self.chunk, 4 * self.chunk);
+        if let IndexKind::Chunks { lo, count, .. } = &mut self.kind {
+            if count.iter().all(|c| *c <= most) {
+                return Ok(self);
             }
-            self.recount();
+            let (mut los, mut counts) = (Vec::with_capacity(lo.len()), Vec::with_capacity(lo.len()));
+            for (i, (&from, &rows)) in lo.iter().zip(count.iter()).enumerate() {
+                if rows <= most {
+                    los.push(from);
+                    counts.push(rows);
+                    continue;
+                }
+                let to = lo.get(i + 1).map_or(i64::MAX, |next| next - 1);
+                let parts = build::count(conn, table, chunk, from, to)?;
+                if parts.iter().map(|p| p.1).sum::<u64>() != rows {
+                    return Err(super::out_of_date(table));
+                }
+                // Keys from the start of the chunk to its first row stay with the first part.
+                los.extend(parts.iter().enumerate().map(|(k, p)| if k == 0 { from } else { p.0 }));
+                counts.extend(parts.iter().map(|p| p.1));
+            }
+            (*lo, *count) = (los, counts);
         }
+        self.recount();
+        Ok(self)
     }
 
     pub fn gen(&self) -> i64 {
@@ -238,8 +252,18 @@ impl PosIndex {
         self
     }
 
-    /// Check the index against the table (tests only): every chunk count, and that the
+    /// The lowest key and the rows of each chunk.
+    #[cfg(test)]
+    pub fn chunks(&self) -> Vec<(i64, u64)> {
+        match self.to_chunks().kind {
+            IndexKind::Chunks { lo, count, .. } => lo.into_iter().zip(count).collect(),
+            IndexKind::Dense => unreachable!("to_chunks gives chunks"),
+        }
+    }
+
+    /// Check the index against the table: every chunk count, and that the
     /// dense invariant holds.
+    #[cfg(test)]
     pub fn verify(&self, conn: &Connection, table: &str) -> Result<()> {
         let t = ident(table);
         match &self.kind {
