@@ -128,41 +128,51 @@ async fn uploads_are_private_to_their_workbook_and_can_be_cancelled() {
 async fn a_running_import_reports_progress_and_can_be_cancelled() {
     let dir = tempfile::tempdir().unwrap();
     let server = TestServer::start(dir.path()).await;
-    let wb = server.create_workbook("cancel").await;
     let mut csv = String::with_capacity(120_000_000);
     csv.push_str("a,b,c,d\n");
     for i in 0..6_000_000u64 {
         csv.push_str(&format!("{i},{},{},text {}\n", i * 7 % 1000, i % 13, i % 101));
     }
-    let (_, body) = stage(&server, &wb, "big.csv", csv.into_bytes()).await;
-    let upload = body["upload_id"].as_str().unwrap().to_string();
+    // On a busy machine the import can be over before anybody looked, or before the stop arrives. Then
+    // a new workbook takes the same file, until one import was seen running and was stopped.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut tries = 0;
+    let (wb, upload, import) = loop {
+        tries += 1;
+        let wb = server.create_workbook("cancel").await;
+        let (_, body) = stage(&server, &wb, "big.csv", csv.clone().into_bytes()).await;
+        let upload = body["upload_id"].as_str().unwrap().to_string();
 
-    let (status, _) = server.send(Method::DELETE, &format!("/api/workbooks/{wb}/jobs/j1"), None).await;
-    assert_eq!(status, 409, "nothing to cancel yet");
-    let req = server.request(Method::POST, &format!("/api/workbooks/{wb}/uploads/{upload}/import"));
-    let import = tokio::spawn(async move {
-        let res = req.json(&json!({ "job": "j1" })).send().await.unwrap();
-        (res.status().as_u16(), res.json::<Value>().await.unwrap())
-    });
-    // Wait until the job runs and reports progress.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut saw_progress = false;
-    loop {
-        let (_, st) = server.get(&format!("/api/workbooks/{wb}/jobs/j1")).await;
-        if st["running"] == true && st["percentage"].is_number() {
-            saw_progress = true;
-            let pct = st["percentage"].as_f64().unwrap();
-            assert!((0.0..=100.0).contains(&pct), "{st}");
-            break;
+        let (status, _) = server.send(Method::DELETE, &format!("/api/workbooks/{wb}/jobs/j1"), None).await;
+        assert_eq!(status, 409, "nothing to cancel yet");
+        let req = server.request(Method::POST, &format!("/api/workbooks/{wb}/uploads/{upload}/import"));
+        let import = tokio::spawn(async move {
+            let res = req.json(&json!({ "job": "j1" })).send().await.unwrap();
+            (res.status().as_u16(), res.json::<Value>().await.unwrap())
+        });
+        // Wait until the job runs and reports progress.
+        let mut saw_progress = false;
+        while !saw_progress && !import.is_finished() && Instant::now() < deadline {
+            let (_, st) = server.get(&format!("/api/workbooks/{wb}/jobs/j1")).await;
+            if st["running"] == true && st["percentage"].is_number() {
+                saw_progress = true;
+                let pct = st["percentage"].as_f64().unwrap();
+                assert!((0.0..=100.0).contains(&pct), "{st}");
+            } else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
-        if import.is_finished() || Instant::now() > deadline {
-            break;
+        if saw_progress {
+            let (status, _) = server.send(Method::DELETE, &format!("/api/workbooks/{wb}/jobs/j1"), None).await;
+            if status == 202 {
+                break (wb, upload, import);
+            }
+            assert_eq!(status, 409, "a stop is accepted, or comes too late");
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(saw_progress, "the import finished before progress could be observed; make the file larger");
-    let (status, _) = server.send(Method::DELETE, &format!("/api/workbooks/{wb}/jobs/j1"), None).await;
-    assert_eq!(status, 202);
+        assert!(Instant::now() < deadline, "no import was seen running with a percentage and then stopped, in {tries} tries");
+        let (status, body) = import.await.unwrap();
+        assert_eq!(status, 200, "an import that was not stopped comes in: {body}");
+    };
     let (status, body) = import.await.unwrap();
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"], "Cancelled.");

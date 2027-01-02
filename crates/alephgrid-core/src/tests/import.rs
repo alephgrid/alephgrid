@@ -129,8 +129,13 @@ fn xlsx_preview_lists_sheets_without_importing() {
     assert!(wb.sheets().list().is_empty(), "previewing adds no sheets");
 }
 
+/// The engine says how far a running import is, and the number moves: one between 0 and 100 was seen.
+/// The thread that looks can get no turn on a busy machine until an import is over. So the same file
+/// is imported again until that thread has seen such a number. Without one it fails in the end.
 #[test]
 fn long_imports_report_progress() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();
     let mut csv = String::with_capacity(40_000_000);
     csv.push_str("a,b,c\n");
@@ -140,23 +145,38 @@ fn long_imports_report_progress() {
     let path = write(&dir, "big.csv", &csv);
     let mut wb = Workbook::open_in_memory().unwrap();
     let handle = wb.progress_handle();
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let poller = std::thread::spawn(move || {
-        let mut seen = Vec::new();
-        while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+        let (mut seen, mut looks) = (Vec::new(), 0);
+        while !stop2.load(Ordering::SeqCst) {
+            looks += 1;
             if let Some(pct) = handle.query_progress().percentage() {
                 seen.push(pct);
+                if pct > 0.0 && pct < 100.0 {
+                    break;
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(5));
         }
-        seen
+        (seen, looks)
     });
-    wb.import_file_with(&path, None, &[]).unwrap();
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    let seen = poller.join().unwrap();
-    assert!(!seen.is_empty(), "progress was reported during the import");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut imports = 0;
+    loop {
+        let info = wb.import_file_with(&path, None, &[]).unwrap();
+        assert_eq!(info.row_count, 2_000_000);
+        imports += 1;
+        if poller.is_finished() || Instant::now() > deadline {
+            break;
+        }
+        wb.drop_table(&info.name).unwrap();
+    }
+    stop.store(true, Ordering::SeqCst);
+    let (seen, looks) = poller.join().unwrap();
     assert!(seen.iter().all(|p| (0.0..=100.0).contains(p)), "{seen:?}");
+    let last = seen.last().copied();
+    assert!(last.is_some_and(|p| p > 0.0 && p < 100.0), "no progress between 0 and 100 in {imports} imports: {looks} looks, {} with a number, the last {last:?}", seen.len());
 }
 
 fn options(delimiter: Option<&str>, header: Option<bool>, encoding: Option<&str>) -> crate::ImportOptions {
