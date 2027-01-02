@@ -200,6 +200,12 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   large machine with 16 processors, with the database alone and not in Alephgrid. 100 million rows took 980 ms
   before and 230 ms now. 1 billion rows took 8.93 s and 26.7 GB before, and 2.20 s and 2.3 GB now.
   Later pages are not faster than before.
+- **Questions about the place of rows take less work in a large Table with deleted or inserted rows.** To mark
+  what an agent changed, to show the row numbers of records in a sorted Table, and to show the rows that *Remove
+  duplicates* would take away, Alephgrid asks where up to 200 records stand. It asked the database once for each
+  record. Now it asks once for all of them. *Ctrl* and an arrow key no longer counts all rows above the cell where it
+  lands. *Find* no longer numbers all rows of a Table that is not sorted or filtered. The times have not been
+  measured yet.
 
 ### Known issues
 
