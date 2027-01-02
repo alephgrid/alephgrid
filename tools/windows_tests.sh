@@ -38,9 +38,10 @@ suite() {
 #
 # All of them took 1,610 to more than 1,800 seconds on one machine (30 December 2026), and nearly
 # all of that is the engine's. So two machines share them: one runs the test modules named here,
-# which hold the tests that take more than a minute, the other everything else. The same words choose for one and skip for the other, so
+# which hold the tests that take more than a minute, the other everything else. The What-if tests
+# came to the first on 2 January 2027, when the second was stopped after 1,800 seconds. The same words choose for one and skip for the other, so
 # each test runs on exactly one. If one half gets much longer than the other, move a module.
-long=(tests::kepttotals tests::props tests::steps tests::table_formulas tests::fuzz)
+long=(tests::kepttotals tests::props tests::steps tests::table_formulas tests::fuzz tests::whatiftables)
 rest=(); for m in "${long[@]}"; do rest+=(--skip "$m"); done
 libraries() { # name, then what chooses the tests
   local name=$1; shift
