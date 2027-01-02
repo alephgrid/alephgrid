@@ -570,8 +570,8 @@ Find the number that makes a formula give the result you want.
 - If time is up before the search ends, the dialog says so. There may still be an answer: write a number
   nearer to it in the cell, and try again.
 
-Limits: one cell changes, and it holds a number or is empty. The search takes at most ten seconds,
-and works in workbooks with at most 500,000 filled cells outside Tables. It refuses a result that
+Limits: one cell changes, and it holds a number or is empty. After ten seconds the search tries no
+further number. It works in workbooks with at most 500,000 filled cells outside Tables. It refuses a result that
 depends on the cell [through a Table](#what-if-tools-and-tables).
 
 ### What-if tools and Tables

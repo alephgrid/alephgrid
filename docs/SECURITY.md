@@ -78,7 +78,7 @@ Releases after 0.7.0 have signatures that show who built them, on every system:
 | LAMBDA calls | at most 1,000 inside one another and within the evaluation's stack limit (a lambda that calls itself is `#CALC!`, not a crash); each call counts against the evaluation's budget |
 | An .xlsx import | parts may expand to at most 256 MiB and 100× the file's size (at least 16 MiB is always allowed); at most 2 M cells; the preview is parsed off the workbook's writer, two at a time per server, once per upload |
 | Text in the cells of an .xlsx or .ods | at most 256 MiB, with a text counted once for each cell that shows it; an .ods is counted before repeated cells and rows are copied |
-| Goal seek | one at a time in a workbook, at most 200 tries and 10 seconds, sheets of at most 500,000 cells |
+| Goal seek | one at a time in a workbook, at most 200 tries, no new try after 10 seconds, sheets of at most 500,000 cells |
 | Solver | one at a time in a workbook, at most 60 seconds, 200 changing cells (50 for the search) and 500 limits |
 | Data tables | at most 2,500 tried values and 1.5 seconds with a change, 10 seconds when asked for |
 | Undo | the newest 200 steps of people, with 500,000 cell changes, and beside them the newest 1,000 steps of agents, with 1,000,000 cell changes. An agent's steps never push out a person's; the engine keeps no queue of changes for remote copies |

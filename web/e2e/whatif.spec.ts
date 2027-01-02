@@ -237,7 +237,7 @@ test("goal seek says when its time was up, and not that there is no answer", asy
   await d.getByLabel("To this result").fill("500");
   await d.getByRole("textbox", { name: /By changing this cell/ }).fill("A1");
   await d.getByRole("button", { name: "Find" }).click();
-  await expect(d).toContainText("Time was up before an answer was found");
+  await expect(d).toContainText("Time was up before an answer was found, and there may be one. To search on from another number, write it in A1 first, and try again.");
   await expect(d).not.toContainText("No answer was found");
   await expect(d.getByRole("button", { name: "Change A1 anyway" })).toBeVisible();
 });
