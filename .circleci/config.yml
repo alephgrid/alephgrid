@@ -246,8 +246,8 @@ commands:
             rustc -vV; node --version; python --version; nproc
 
 jobs:
-  # The native Windows build (tools/ci.sh windows). Three machines, so that all of it fits in an
-  # hour: two share the library tests, the third runs the smoke test and the server's suites.
+  # The native Windows build (tools/ci.sh windows). Four machines, so that all of it fits in an
+  # hour: three share the library tests, the fourth runs the smoke test and the server's suites.
   # Stages run in order and the first that fails ends the job. Each long command stops at a
   # deadline counted from the start, which caps what one run can cost and leaves time to keep
   # the cache.
@@ -265,10 +265,10 @@ jobs:
         type: enum
         enum: [build, compile, tests]
         default: tests
-      # The parts of tools/windows_tests.sh; only a job that stops earlier may have another number.
+      # One for each part of tools/windows_tests.sh; only a job that stops earlier has one machine.
       machines:
         type: integer
-        default: 3
+        default: 4
       # shared: between runs, by Cargo.lock. pipeline: nothing from other runs.
       cache:
         type: enum
@@ -294,6 +294,18 @@ jobs:
       - checkout
       - windows-setup:
           minutes: << parameters.minutes >>
+      # The stages below go by this name and not by the number of the machine.
+      - run:
+          name: Which part of the tests this machine runs
+          command: |
+            parts=(libraries-1 libraries-2 libraries-3 server)   # one for each machine
+            case "$CIRCLE_NODE_TOTAL" in
+              1) part=none ;;   # a job that stops before the tests
+              ${#parts[@]}) part=${parts[$CIRCLE_NODE_INDEX]} ;;
+              *) echo "$CIRCLE_NODE_TOTAL machines for ${#parts[@]} parts" >&2; exit 1 ;;
+            esac
+            echo "export WINDOWS_PART=$part" >> ~/ci-env
+            echo "$part"
       - run:
           name: "Stage 1: client (npm ci, tsc, build)"
           command: |
@@ -356,14 +368,14 @@ jobs:
                   - target
       - run:
           name: "Stage 3: smoke test"
-          command: source ~/ci-env; [ << parameters.stop_after >> != build ] && [ "$CIRCLE_NODE_INDEX" -lt 2 ] || python tools/windows_smoke.py target/debug/alephgrid.exe
+          command: source ~/ci-env; [ << parameters.stop_after >> != build ] && [ "$WINDOWS_PART" != server ] || python tools/windows_smoke.py target/debug/alephgrid.exe
       - unless:
           condition:
             equal: [build, << parameters.stop_after >>]
           steps:
             - run:
                 name: "Stage 4: compile the tests"
-                command: source ~/ci-env; timeout "$(left)" cargo test --workspace --locked --no-run --no-fail-fast $([ "$CIRCLE_NODE_INDEX" -ge 2 ] || [ << parameters.stop_after >> = compile ] || echo --lib --bins)
+                command: source ~/ci-env; timeout "$(left)" cargo test --workspace --locked --no-run --no-fail-fast $([ "$WINDOWS_PART" = server ] || [ << parameters.stop_after >> = compile ] || echo --lib --bins)
                 no_output_timeout: 55m
       - unless:
           condition:
@@ -400,9 +412,7 @@ jobs:
                 name: "Stage 5: tests, suite by suite (tools/windows_tests.sh)"
                 command: |
                   source ~/ci-env; export ALEPHGRID_SMALL_FS='S:\'
-                  parts=(libraries-1 libraries-2 server)   # one for each machine
-                  [ "$CIRCLE_NODE_TOTAL" = ${#parts[@]} ] || { echo "$CIRCLE_NODE_TOTAL machines for ${#parts[@]} parts" >&2; exit 1; }
-                  bash tools/windows_tests.sh "$deadline" "${parts[$CIRCLE_NODE_INDEX]}"
+                  bash tools/windows_tests.sh "$deadline" "$WINDOWS_PART"
                 no_output_timeout: 32m
             - store_artifacts:
                 path: windows-test-logs
