@@ -142,6 +142,35 @@ async fn a_small_temp_budget_is_explained() {
     server.stop().await;
 }
 
+/// A Table that lies in its order in the file is exported without a sort, so its export needs no
+/// temporary room for one. The same Table sorted by a column does not fit.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordered_export_needs_no_room_for_a_sort() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_with(dir.path(), |c| {
+        c.memory_budget = Some(128 << 20);
+        c.min_workbook_memory = 64 << 20;
+        c.temp_budget = Some(8 << 20); // half of it for the engine
+    })
+    .await;
+    let wb = server.create_workbook("wide").await;
+    let mut ws = server.ws(&wb).await;
+    let text = (0..8).map(|k| format!("md5((i + {k}0000000)::VARCHAR)")).collect::<Vec<_>>().join(" || ");
+    ws.ok("create_table_from_query", json!({ "name": "t", "sql": format!("SELECT i AS n, {text} AS s FROM range(800000) r(i)") })).await;
+    let sorted = json!({ "table": "t", "sort": [{ "column": "s", "desc": true }] });
+    let plain = json!({ "table": "t" });
+    for format in ["parquet", "csv"] {
+        let path = |spec: &serde_json::Value| format!("/api/workbooks/{wb}/export?spec={}&format={format}&prepare=1", urlencode(&spec.to_string()));
+        let (status, v) = server.get(&path(&sorted)).await;
+        assert_eq!(status, 507, "{format}, sorted by a column: {v}");
+        let (status, v) = server.get(&path(&plain)).await;
+        assert_eq!(status, 200, "{format}, in the Table's order: {v}");
+        assert!(v["bytes"].as_u64().unwrap() > 100 << 20, "{format}: {v}");
+    }
+    ws.close().await;
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_only_workbook_directory_fails_to_open_cleanly_and_recovers() {
     if is_root() {
