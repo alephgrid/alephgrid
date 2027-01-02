@@ -14,14 +14,12 @@ use anyhow::{anyhow, bail, Result};
 use duckdb::OptionalExt;
 use serde_json::Value;
 
-use crate::catalog::PosIndex;
 use crate::model::*;
 use crate::reads::{is_internal, user_error};
 use crate::sql::ident;
 use crate::sqllex::{self, Tok, Token};
 use crate::sqlpolicy::{self, NotAllowed, QueryParam};
 use crate::storage::{self, ID, ORD, ORD_GAP};
-use crate::workbook::AfterCommit;
 use crate::Workbook;
 
 const STAGE: &str = "_rf_change_stage";
@@ -470,34 +468,27 @@ impl Workbook {
     /// Append the staged rows after the last row, with new record ids and order keys.
     fn append_staged(&mut self, table: &str, pairs: &[(&Column, String)]) -> Result<u64> {
         let meta = storage::table_meta(&self.conn, table)?;
-        let index: std::sync::Arc<PosIndex> = self.db().index(table)?;
-        let rows = index.rows;
-        let base = if index.is_dense() {
-            rows as i64 * ORD_GAP
-        } else if rows == 0 {
-            0
-        } else {
-            index.ord_at(&self.conn, table, rows - 1)? + ORD_GAP
-        };
+        let end = self.db().end_of(table, &meta, self.db().count_rows(table)?)?;
         let targets: Vec<String> = pairs.iter().map(|(c, _)| ident(&c.name)).collect();
         let values: Vec<String> = pairs.iter().map(|(c, s)| format!("CAST({s} AS {})", c.sql_type)).collect();
         let n = self.conn.execute(
             &format!(
                 "INSERT INTO main.{t} ({ID}, {ORD}{sep}{targets})
-                 SELECT {next} + _rf_n, {base} + _rf_n * {ORD_GAP}{sep}{values}
+                 SELECT {next} + _rf_n, {first} + _rf_n * {ORD_GAP}{sep}{values}
                  FROM (SELECT (row_number() OVER () - 1)::BIGINT AS _rf_n, * FROM temp.{STAGE})",
                 t = ident(table),
                 sep = if targets.is_empty() { "" } else { ", " },
                 targets = targets.join(", "),
                 values = values.join(", "),
                 next = meta.next_id,
+                first = end.first_key,
             ),
             [],
         )? as u64;
         crate::faults::check("sql_change")?;
         self.conn.execute_batch(&format!("DROP TABLE temp.{STAGE};"))?;
         storage::update_table(&self.conn, table, Some(meta.next_id + n as i64), None)?;
-        self.after_commit.push(AfterCommit::Index(table.to_string(), index.appended(n)));
+        self.db().appended(table, end, n)?;
         Ok(n)
     }
 }

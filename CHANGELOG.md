@@ -24,9 +24,26 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   129 s before, 38 s with 4 threads and 22 s with 8. A file with very many columns gains less, or nothing when the
   memory limit is small. With very small row groups as well, it can take a little longer than before: about 2 s more
   in an import of 17 to 18 s, for 1,000 columns in 200 row groups of 2,048 rows.
+- **Exporting a big Table no longer sorts it when its rows lie in the right order already.** Such an export needs no
+  temporary disk space for a sort. It can still use some when memory is short. The file holds the same rows in the
+  same order as before. This is for downloads of a Table without a sort or filter, and for publishing a Table to a
+  lake. Each export checks the order first. It still sorts if rows were inserted between others, if a delete between
+  others was undone, or if the Table has a lookup or a formula that reads other rows.
+  Measured on a laptop with 8 cores and 8 GB, in a development build. With 2 million rows, the middle of six runs,
+  Parquet took 0.10 s both ways, and CSV 0.26 s in place of 0.41 s. The check took 0.02 s. With little memory the gain
+  is larger. A Table of 800,000 rows of long text, with 256 MiB for the database and two threads, took about two
+  thirds of the time, as Parquet and as CSV. With 192 MiB the export with the sort failed in 7 of 20 runs, and the one
+  without it in none of 20.
+  With 1 billion rows only the database alone was timed, not Alephgrid: from its own command line, in a slightly newer
+  version with its own default settings, on a large machine (16 processors, 100 GB of memory for it). Parquet took
+  100 s and about 53 GB of memory, in place of 342 s and more than 90 GB. CSV took 174 s, and failed each time with the
+  sort. A simpler form of the check took 4 s and 2 GB there. The one in this version was not timed at that size.
 
 ### Fixed
 
+- **A CSV file for spreadsheet applications holds the rows in the right order** (#490). In an export of more than
+  122,880 rows with a text column (`csv_excel`), blocks of rows could change places, with or without a sort. The
+  rows themselves were right. Other formats were not affected.
 - **A file or query with a column named `_rf_id` keeps its row order.** The Table was ordered by the values of that
   column, or the import was refused when they were text. A Table that was made this way before keeps its order;
   import the file again to get the right one.
@@ -49,6 +66,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   The same goes for results of another data table and for the cells of a pivot table. A formula over a Table and a
   pivot table that go by a marked result of a data table are marked now too, and so is what reads them. The
   advanced filter refuses a criteria formula that reads a Table: it compared with an error or with empty cells.
+- **Goal seek says when its time was up.** After ten seconds it stops. It then said *No answer was found*, as if
+  there were none, which a slow computer or a large workbook could bring about. Now it says that there may be one.
 - **Data tables and pivot tables that read each other follow in one change, however many there are** (#446). A pivot
   table over the results of a data table showed the numbers from before the last change, with no mark, until
   something else changed. So did the later ones in a row of more than four pivot tables.
@@ -164,6 +183,27 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - *Undo* and *Redo* that you press while a typed value, *Delete*, a paste or a fill is still being saved are for
     that change. When it is refused, they do nothing and say so. They do not take back something older.
   - After *Overwrite* the keyboard is in the cells again. Before, what you typed next went nowhere.
+
+### Faster
+
+- **The first page of a large Table with deleted or inserted rows comes sooner.** To find a row by its place,
+  Alephgrid needs to know how many rows stand before each part of the Table. It sorted the whole Table for that. Now
+  it counts. Windows that ask for the same Table at once share one count. Adding rows at the end, and
+  editing a cell or deleting rows that are named by their record, no longer need it. An edit that names rows by
+  their place, as an agent's does, still does.
+  Measured on a laptop with 8 cores and 8 GB, in a development build, with one row deleted from the middle of the
+  Table and no place known yet. The middle of five runs, before and now:
+
+  | Rows | First page | Edit of a cell | One row added at the end |
+  |---|---|---|---|
+  | 2 million | 21 ms, 8 ms | 36 ms, 20 ms | 38 ms, 23 ms |
+  | 20 million | 132 ms, 32 ms | 147 ms, 22 ms | 150 ms, 32 ms |
+  | 50 million | 322 ms, 65 ms | 400 ms, 25 ms | 373 ms, 41 ms |
+
+  The memory it takes was not measured there. An early form of the database statement behind it was also timed on a
+  large machine with 16 processors, with the database alone and not in Alephgrid. 100 million rows took 980 ms
+  before and 230 ms now. 1 billion rows took 8.93 s and 26.7 GB before, and 2.20 s and 2.3 GB now.
+  Later pages are not faster than before.
 
 ### Known issues
 

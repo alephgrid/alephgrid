@@ -128,7 +128,7 @@ impl Workbook {
         // Another Table may take the name: the earlier steps wait under the hidden one.
         self.conn.execute("UPDATE _rf_undo SET table_name = ? WHERE table_name = ?", params![away, table])?;
         crate::steps::table_waits(&self.conn, table, &away, step, Some(&waits(table, step)))?;
-        self.after_commit.push(AfterCommit::ForgetTable(table.to_string()));
+        self.once_committed(AfterCommit::ForgetTable(table.to_string()));
         self.derived_sheets = true;
         crate::labelpast::renamed(&self.conn, &[table])?;
         crate::labelpast::arrived(&self.conn, home.sheet_id)?;
@@ -162,7 +162,7 @@ impl Workbook {
         storage::update_table(&self.conn, table, None, None)?;
         self.check_table_room(table)?;
         crate::labelpast::renamed(&self.conn, &[table])?;
-        self.after_commit.push(AfterCommit::ForgetTable(table.to_string()));
+        self.once_committed(AfterCommit::ForgetTable(table.to_string()));
         self.derived_sheets = true;
         Ok(())
     }

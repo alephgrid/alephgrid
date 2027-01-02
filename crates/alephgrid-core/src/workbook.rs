@@ -19,7 +19,7 @@ use anyhow::{anyhow, bail, Result};
 use duckdb::Connection;
 use serde_json::Value;
 
-use crate::catalog::{PosIndex, Shared, SCRATCH};
+use crate::catalog::{Shared, SCRATCH};
 use crate::comesback::Renamed;
 use crate::faults;
 use crate::formula;
@@ -27,6 +27,7 @@ use crate::import::{self, ColumnType, FilePreview, PreviewColumn};
 use crate::limits;
 use crate::model::*;
 use crate::reads::{is_internal, Db};
+use crate::roworder::{Asks, Forgetting, OwnOrders, PosIndex};
 use crate::sheets::{times, SheetInfo, SheetInput, Sheets};
 use crate::sheettables::TableSource;
 use crate::sql::{formula_to_sql, id_list, ident, lit, sanitize_table_name};
@@ -64,6 +65,8 @@ pub struct Workbook {
     /// The pivots the sheet engine knows (see `sheetpivots.rs`).
     pub(crate) pivots: Arc<crate::sheetpivots::Shown>,
     pub(crate) after_commit: Vec<AfterCommit>,
+    /// What the change in progress knows of the order of rows (see [`crate::roworder`]).
+    pub(crate) own_orders: std::cell::RefCell<OwnOrders>,
     /// Tables changed during the last mutation because of sheet cells they read (see
     /// `links.rs`), and whether their columns changed (type or formula text) too.
     pub(crate) linked: std::collections::BTreeMap<String, bool>,
@@ -181,8 +184,6 @@ pub struct Workbook {
 
 /// In-memory updates that may only happen once the transaction has committed.
 pub(crate) enum AfterCommit {
-    /// Store this position index for `table`, stamped with the committed generation.
-    Index(String, PosIndex),
     RenameTable { from: String, to: String },
     RenameColumn { table: String, from: String, to: String },
     /// Drop references to columns that no longer exist from open views of `table`.
@@ -293,7 +294,7 @@ impl Workbook {
         conn.set_query_progress_tracking(true)?;
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
         let sheets = stored_sheets(&conn)?;
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), link_rounds: 0, linked_at: Default::default(), pivots_read_at: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, standing: None, searched: None, from_rows: None, slots_written: false, synced: None, typing: false, columns_judged: None, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, storing: false, asked: Default::default(), passes: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), unmended: None, report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None, file_name: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], own_orders: Default::default(), linked: Default::default(), link_rounds: 0, linked_at: Default::default(), pivots_read_at: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, standing: None, searched: None, from_rows: None, slots_written: false, synced: None, typing: false, columns_judged: None, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, storing: false, asked: Default::default(), passes: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), unmended: None, report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None, file_name: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -318,7 +319,8 @@ impl Workbook {
         &self.report
     }
 
-    /// A new reader connection sharing this workbook's views.
+    /// A new reader connection sharing this workbook's views. Like any reader, it may wait for a
+    /// position index that another one is building, also when the writer uses it.
     pub fn reader(&self) -> Result<Reader> {
         let conn = self.conn.try_clone()?;
         #[cfg(feature = "sql-profile")]
@@ -374,7 +376,7 @@ impl Workbook {
         if !in_txn {
             self.shared.sweep(&self.conn);
         }
-        Db { conn: &self.conn, shared: &self.shared, in_txn, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: None }
+        Db { conn: &self.conn, shared: &self.shared, in_txn, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: None, asks: Asks::Writer { own: &self.own_orders, in_change: in_txn } }
     }
 
     /// Apply DuckDB settings such as `memory_limit` or `threads`.
@@ -527,6 +529,7 @@ impl Workbook {
         let _parsed = self.remembers.then(crate::table_formula::Remember::formulas);
         let epoch = self.sheet_epoch;
         self.after_commit.clear();
+        *self.own_orders.get_mut() = Default::default();
         self.linked.clear();
         self.link_rounds = 0;
         self.linked_at.clear();
@@ -610,13 +613,18 @@ impl Workbook {
             Ok((rev, out))
         });
         self.txn_depth = 0;
+        // From here on a reader's snapshot can show a name for another Table than before.
+        let forgetting = (result.is_ok() && !self.after_commit.is_empty()).then(|| self.shared.forgetting());
         let result = result.and_then(|out| match self.conn.execute_batch("COMMIT;") {
             Ok(()) => Ok(out),
             Err(e) => Err(anyhow!(e).context("commit failed")),
         });
         match result {
             Ok(out) => {
-                self.apply_after_commit();
+                // For tests, to run something here. The change is committed: no fault can fail it.
+                let _ = faults::check("committed");
+                self.apply_after_commit(forgetting);
+                self.share_own_orders();
                 // Marking follows no formula: what waits in memory only is for the next change.
                 if !marking {
                     self.doubts_settled();
@@ -634,6 +642,8 @@ impl Workbook {
                 (self.unmended, self.unsaved) = unmended;
                 self.shown_rows = crate::recalc::shown_rows(&self.conn);
                 self.after_commit.clear();
+                // The next change reaches the same generations.
+                *self.own_orders.get_mut() = Default::default();
                 self.routed = None;
                 self.standing = None;
                 self.searched = None;
@@ -661,17 +671,26 @@ impl Workbook {
         }
     }
 
-    fn apply_after_commit(&mut self) {
+    /// Do `action` once the change in progress has committed. When it takes or moves the name of a
+    /// Table, what others know of the order of rows under that name is of no use to the rest of
+    /// this change.
+    pub(crate) fn once_committed(&mut self, action: AfterCommit) {
+        let own = self.own_orders.get_mut();
+        match &action {
+            AfterCommit::ForgetTable(table) => own.forget(table),
+            AfterCommit::RenameTable { from, to } => {
+                own.forget(from);
+                own.forget(to);
+            }
+            AfterCommit::RenameColumn { .. } | AfterCommit::PruneSpecs(_) => {}
+        }
+        self.after_commit.push(action);
+    }
+
+    /// What waited for the commit. Until all of it is done, readers see that it is not.
+    fn apply_after_commit(&mut self, _forgetting: Option<Forgetting>) {
         for action in std::mem::take(&mut self.after_commit) {
             match action {
-                AfterCommit::Index(table, mut index) => {
-                    if let Ok(meta) = storage::table_meta(&self.conn, &table) {
-                        index.gen = meta.gen;
-                        if let Ok(index) = index.split_large(&self.conn, &table) {
-                            self.shared.store_index(&table, index);
-                        }
-                    }
-                }
                 AfterCommit::RenameTable { from, to } => self.shared.rewrite_specs(&from, |s| s.table = to.clone()),
                 AfterCommit::RenameColumn { table, from, to } => self.shared.rewrite_specs(&table, |spec| spec.rename_column(&from, &to)),
                 AfterCommit::PruneSpecs(table) => {
@@ -1037,7 +1056,7 @@ impl Workbook {
             crate::sources::forget_table(&wb.conn, table)?;
             crate::tablelook::forget_table(&wb.conn, table)?;
             wb.remove_table_home(table)?;
-            wb.after_commit.push(AfterCommit::ForgetTable(table.to_string()));
+            wb.once_committed(AfterCommit::ForgetTable(table.to_string()));
             Ok(())
         })
     }
@@ -1086,7 +1105,7 @@ impl Workbook {
                 spec.table = new_name.clone();
                 Ok(())
             })?;
-            wb.after_commit.push(AfterCommit::RenameTable { from: table.to_string(), to: new_name.clone() });
+            wb.once_committed(AfterCommit::RenameTable { from: table.to_string(), to: new_name.clone() });
             Ok(new_name)
         })
     }
@@ -1300,7 +1319,7 @@ impl Workbook {
             faults::check("drop_column")?;
             wb.db().describe(&wb.base_select(table)?)?;
             storage::update_table(&wb.conn, table, None, None)?;
-            wb.after_commit.push(AfterCommit::PruneSpecs(table.to_string()));
+            wb.once_committed(AfterCommit::PruneSpecs(table.to_string()));
             Ok(())
         })
     }
@@ -1413,7 +1432,7 @@ impl Workbook {
             faults::check("rename_column")?;
             wb.db().describe(&wb.base_select(table)?).map_err(|e| anyhow!("rename would break a formula: {e}"))?;
             storage::update_table(&wb.conn, table, None, None)?;
-            wb.after_commit.push(AfterCommit::RenameColumn { table: table.to_string(), from: name.to_string(), to: new_name.to_string() });
+            wb.once_committed(AfterCommit::RenameColumn { table: table.to_string(), from: name.to_string(), to: new_name.to_string() });
             Ok(())
         })
     }
@@ -1810,22 +1829,9 @@ impl Workbook {
         }
         // Appended rows get new ids and order keys after the last row.
         let meta = storage::table_meta(&self.conn, &table)?;
-        let index = self.db().index(&table)?;
-        // The order key of the first appended row; the rest follow ORD_GAP apart.
-        let mut first_ord = 0;
-        if appended > 0 {
-            let first = m.row_count;
-            let base_ord = if index.is_dense() {
-                first as i64 * ORD_GAP
-            } else if first == 0 {
-                0
-            } else {
-                index.ord_at(&self.conn, &table, first - 1)? + ORD_GAP
-            };
-            for k in 0..appended {
-                pos_to_id.insert(first + k, meta.next_id + k as i64);
-            }
-            first_ord = base_ord;
+        let end = if appended > 0 { Some(self.db().end_of(&table, &meta, m.row_count)?) } else { None };
+        for k in 0..appended {
+            pos_to_id.insert(m.row_count + k, meta.next_id + k as i64);
         }
         let rid_of = |t: Target| -> Result<i64> {
             match t {
@@ -1873,15 +1879,15 @@ impl Workbook {
         let in_ids = |ids: &BTreeSet<i64>| if ids.is_empty() { "false".to_string() } else { format!("{ID} IN ({})", id_list(ids)) };
         let capture = self.undo_begin(&table, &in_ids(&touched))?;
         storage::touch_table(&self.conn, &table)?;
-        if appended > 0 {
+        if let Some(end) = end {
             self.conn.execute_batch(&format!(
                 "INSERT INTO {} ({ID}, {ORD}) SELECT {} + i, {} + i * {ORD_GAP} FROM range({appended}) t(i);",
                 ident(&table),
                 meta.next_id,
-                first_ord
+                end.first_key
             ))?;
             storage::update_table(&self.conn, &table, Some(meta.next_id + appended as i64), None)?;
-            self.after_commit.push(AfterCommit::Index(table.clone(), index.appended(appended)));
+            self.db().appended(&table, end, appended)?;
         }
         for sql in &updates {
             faults::check("edit")?;
@@ -1973,26 +1979,21 @@ impl Workbook {
         }
         let t = ident(&table);
         let meta = storage::table_meta(&self.conn, &table)?;
-        let index = self.db().index(&table)?;
-        let rows = index.rows;
+        let rows = m.row_count;
         let at = at.min(rows);
         let k = count as i64;
         let next_id = meta.next_id;
         if at == rows {
-            let base = if index.is_dense() {
-                rows as i64 * ORD_GAP
-            } else if rows == 0 {
-                0
-            } else {
-                index.ord_at(&self.conn, &table, rows - 1)? + ORD_GAP
-            };
+            let end = self.db().end_of(&table, &meta, rows)?;
             self.conn.execute_batch(&format!(
-                "INSERT INTO {t} ({ID}, {ORD}) SELECT {next_id} + i, {base} + i * {ORD_GAP} FROM range({count}) r(i);"
+                "INSERT INTO {t} ({ID}, {ORD}) SELECT {next_id} + i, {} + i * {ORD_GAP} FROM range({count}) r(i);",
+                end.first_key
             ))?;
             storage::update_table(&self.conn, &table, Some(next_id + k), None)?;
-            self.after_commit.push(AfterCommit::Index(table.clone(), index.appended(count)));
+            self.db().appended(&table, end, count)?;
             return Ok(table);
         }
+        let index = self.db().index(&table)?;
         let next = index.ord_at(&self.conn, &table, at)?;
         let lo = if at > 0 { index.ord_at(&self.conn, &table, at - 1)? } else { next.saturating_sub((k + 1).saturating_mul(ORD_GAP)) };
         if (next as i128 - lo as i128) > k as i128 {
@@ -2004,7 +2005,7 @@ impl Workbook {
                 k + 1
             ))?;
             storage::update_table(&self.conn, &table, Some(next_id + k), Some(false))?;
-            self.after_commit.push(AfterCommit::Index(table.clone(), index.inserted(&ords)));
+            self.db().keep_index(&table, index.inserted(&ords))?;
         } else {
             self.rebalance_insert(&table, &index, at, count, next_id)?;
             storage::update_table(&self.conn, &table, Some(next_id + k), Some(false))?;
@@ -2018,7 +2019,7 @@ impl Workbook {
     /// window's order keys change.
     fn rebalance_insert(&mut self, table: &str, index: &PosIndex, at: u64, count: u64, next_id: i64) -> Result<()> {
         let t = ident(table);
-        let rows = index.rows;
+        let rows = index.rows();
         let mut w = count.max(16);
         loop {
             let a = at.saturating_sub(w);
@@ -2080,7 +2081,7 @@ impl Workbook {
             if let Some(index) = index {
                 let after = index.deleted(start, end);
                 storage::update_table(&wb.conn, &table, None, Some(after.is_dense()))?;
-                wb.after_commit.push(AfterCommit::Index(table.clone(), after));
+                wb.db().keep_index(&table, after)?;
             } else {
                 storage::update_table(&wb.conn, &table, None, Some(false))?;
             }
@@ -2090,7 +2091,8 @@ impl Workbook {
 
     /// Delete the records `ids` of view `id`'s table, wherever they are now; all of them or
     /// none. `start` is the view position the first was read at: when the records still are
-    /// one run from there, the positions of the rest need no new index.
+    /// one run from there, the positions of the rest need no new index. Without an index at hand
+    /// none is built to find that out.
     pub fn delete_records(&mut self, id: u64, start: u64, ids: &[i64]) -> Result<String> {
         if ids.len() as u64 > crate::area::MAX_AREA_CELLS {
             bail!(limits::TooLarge(format!("at most {} records can be deleted by name at once", crate::area::MAX_AREA_CELLS)));
@@ -2108,7 +2110,7 @@ impl Workbook {
                 return Ok(table);
             }
             let end = start.saturating_add(ids.len() as u64);
-            if m.perm.is_none() && end <= m.row_count && wb.db().ids_for_range(&m, start, end)? == ids {
+            if m.perm.is_none() && end <= m.row_count && wb.db().has_index(&table)? && wb.db().ids_for_range(&m, start, end)? == ids {
                 return wb.delete_rows(id, start, ids.len() as u64);
             }
             let cond = format!("{ID} IN ({})", id_list(&wanted));
@@ -2617,7 +2619,7 @@ impl Reader {
 
     pub(crate) fn db(&self) -> Db<'_> {
         self.shared.sweep(&self.conn);
-        Db { conn: &self.conn, shared: &self.shared, in_txn: false, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: None }
+        Db { conn: &self.conn, shared: &self.shared, in_txn: false, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: None, asks: Asks::Reader { seen: Default::default() } }
     }
 
     pub fn list_tables(&self) -> Result<Vec<TableInfo>> {

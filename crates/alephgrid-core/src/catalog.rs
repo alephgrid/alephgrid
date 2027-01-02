@@ -1,5 +1,5 @@
 //! In-memory state shared by a workbook's writer and its readers: open views, their
-//! materialized permutations, and per-table position indexes.
+//! materialized permutations, and what is known of the order of each table's rows ([`crate::roworder`]).
 //!
 //! Every cached structure records the table *generation* (`_rf_tables.gen`) it was built
 //! from. The generation is read in the same DuckDB snapshot that a reader or writer
@@ -7,15 +7,6 @@
 //! cache is used only by snapshots it matches. Caches are therefore never "invalidated";
 //! they become stale and are rebuilt on next use. Nothing here holds a lock while a query
 //! runs, except the per-view lock that stops two readers from sorting the same view twice.
-//!
-//! ## Positions
-//!
-//! Display order is the order of `_rf_ord`. A table whose rows were only ever appended is
-//! *dense*: row `p` has `_rf_ord = p × ORD_GAP`, so a position is arithmetic and a window
-//! is a zone-map-pruned range scan. Otherwise a [`PosIndex`] splits the order into chunks
-//! of about [`CHUNK`] rows, each identified by its lowest `_rf_ord`; finding position `p`
-//! is a binary search over chunk counts plus one `LIMIT 1 OFFSET k` query inside one
-//! chunk. Inserts and deletes update chunk counts; nothing renumbers the table.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,12 +16,11 @@ use anyhow::{anyhow, bail, Result};
 use duckdb::Connection;
 
 use crate::model::{Column, ViewSpec};
+use crate::roworder::RowOrders;
 use crate::sheets::Sheets;
 use crate::sql::ident;
-use crate::storage::{self, ORD, ORD_GAP};
+use crate::storage;
 
-/// Target rows per position-index chunk.
-pub const CHUNK: u64 = 1 << 16;
 /// Most open views per workbook (each may hold a permutation).
 pub const MAX_VIEWS: usize = 256;
 /// Ids of tables' shared views start here, away from the views clients open; exact in a
@@ -53,6 +43,8 @@ pub struct Shared {
     scratch_seq: AtomicU64,
     pub(crate) lookups: Mutex<LookupCache>,
     pub(crate) results: crate::results::ResultsStore,
+    /// When an export looks whether it needs a sort.
+    pub(crate) exports: crate::exportorder::ExportWay,
     /// Values formulas in ordinary cells read from Tables.
     pub(crate) routed: Mutex<crate::formula_route::RouteCache>,
     /// Results of worker (Python) functions (phase 8).
@@ -80,6 +72,8 @@ pub struct Shared {
     /// Cells are marked as waiting on the sheets only, because the marks could not be written to
     /// the file (see [`crate::Workbook::doubt_shown_rows`]).
     pub(crate) marks_unsaved: std::sync::atomic::AtomicBool,
+    /// Position indexes, and the builds of them that readers share.
+    pub(crate) orders: RowOrders,
 }
 
 const NO_TRANSACTION: u64 = u64::MAX;
@@ -170,7 +164,6 @@ pub struct Catalog {
     views: HashMap<u64, Arc<ViewEntry>>,
     next_view: u64,
     next_table_view: u64,
-    indexes: HashMap<String, Arc<PosIndex>>,
 }
 
 pub struct ViewEntry {
@@ -305,6 +298,7 @@ impl Shared {
             scratch_seq: AtomicU64::new(0),
             lookups: Mutex::new(LookupCache::default()),
             results: crate::results::ResultsStore::new(),
+            exports: crate::exportorder::ExportWay::new(),
             routed: Mutex::default(),
             checked_formulas: Mutex::new(Default::default()),
             sheets_base: AtomicU64::new(NO_TRANSACTION),
@@ -313,6 +307,7 @@ impl Shared {
             rows_read: Mutex::new(Some(Default::default())),
             outdated: Mutex::default(),
             marks_unsaved: Default::default(),
+            orders: Default::default(),
         }
     }
 
@@ -508,19 +503,10 @@ impl Shared {
             .sum()
     }
 
-    pub(crate) fn cached_index(&self, table: &str, gen: i64) -> Option<Arc<PosIndex>> {
-        self.catalog().indexes.get(table).filter(|i| i.gen == gen).cloned()
-    }
-
-    pub(crate) fn store_index(&self, table: &str, index: PosIndex) {
-        self.catalog().indexes.insert(table.to_string(), Arc::new(index));
-    }
-
     pub(crate) fn forget_table(&self, table: &str) {
         self.forget_results(table);
-        let mut c = self.catalog();
-        c.indexes.remove(table);
-        c.views.retain(|_, v| v.spec.lock().unwrap_or_else(|e| e.into_inner()).table != table);
+        self.orders.forget(table);
+        self.catalog().views.retain(|_, v| v.spec.lock().unwrap_or_else(|e| e.into_inner()).table != table);
     }
 
     /// Apply `f` to the spec of every open view of `table` (after a rename).
@@ -531,9 +517,7 @@ impl Shared {
                 f(&mut spec);
             }
         }
-        if let Some(i) = self.catalog().indexes.remove(table) {
-            drop(i);
-        }
+        self.orders.forget(table);
     }
 }
 
@@ -593,251 +577,5 @@ impl Slot<'_> {
     /// alone says nothing about them.
     pub(crate) fn reads_anew(&mut self) {
         self.entry.known().still = None;
-    }
-}
-
-// ---------------------------------------------------------------- PosIndex
-
-/// Positions → `_rf_ord` for one table generation.
-#[derive(Debug, Clone)]
-pub struct PosIndex {
-    pub gen: i64,
-    pub rows: u64,
-    kind: IndexKind,
-}
-
-#[derive(Debug, Clone)]
-enum IndexKind {
-    Dense,
-    /// `lo` ascending; chunk `i` holds the rows with `lo[i] <= _rf_ord < lo[i + 1]`.
-    /// The first `lo` is `i64::MIN`, so every possible order key falls in some chunk.
-    Chunks { lo: Vec<i64>, count: Vec<u64>, start: Vec<u64> },
-}
-
-impl PosIndex {
-    pub fn dense(gen: i64, rows: u64) -> PosIndex {
-        PosIndex { gen, rows, kind: IndexKind::Dense }
-    }
-
-    pub fn is_dense(&self) -> bool {
-        matches!(self.kind, IndexKind::Dense)
-    }
-
-    /// Read the chunk boundaries of `table` with one ordered scan of `_rf_ord`.
-    pub fn build(conn: &Connection, table: &str, gen: i64, dense: bool) -> Result<PosIndex> {
-        let rows: i64 = conn.query_row(&format!("SELECT count(*) FROM main.{}", ident(table)), [], |r| r.get(0))?;
-        let rows = rows as u64;
-        if dense {
-            return Ok(PosIndex::dense(gen, rows));
-        }
-        let mut lo: Vec<i64> = conn
-            .prepare(&format!(
-                "SELECT {ORD} FROM (SELECT {ORD}, row_number() OVER (ORDER BY {ORD}) - 1 AS rn FROM main.{})
-                 WHERE rn % {CHUNK} = 0 ORDER BY {ORD}",
-                ident(table)
-            ))?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        if lo.is_empty() {
-            lo.push(i64::MIN);
-        }
-        lo[0] = i64::MIN;
-        let n = lo.len() as u64;
-        let mut count = vec![CHUNK; lo.len()];
-        if let Some(last) = count.last_mut() {
-            *last = rows - CHUNK * (n - 1);
-        }
-        let mut index = PosIndex { gen, rows, kind: IndexKind::Chunks { lo, count, start: vec![] } };
-        index.recount();
-        Ok(index)
-    }
-
-    fn recount(&mut self) {
-        if let IndexKind::Chunks { count, start, lo } = &mut self.kind {
-            // Drop empty chunks, keeping the first boundary at i64::MIN.
-            let mut i = 0;
-            while i < count.len() {
-                if count[i] == 0 && count.len() > 1 {
-                    count.remove(i);
-                    lo.remove(i);
-                } else {
-                    i += 1;
-                }
-            }
-            lo[0] = i64::MIN;
-            start.clear();
-            let mut s = 0;
-            for c in count.iter() {
-                start.push(s);
-                s += c;
-            }
-            self.rows = s;
-        }
-    }
-
-    /// Chunk boundaries for a dense table, computed without reading it.
-    fn to_chunks(&self) -> PosIndex {
-        match &self.kind {
-            IndexKind::Chunks { .. } => self.clone(),
-            IndexKind::Dense => {
-                let n = self.rows.div_ceil(CHUNK).max(1);
-                let lo: Vec<i64> = (0..n).map(|i| if i == 0 { i64::MIN } else { (i * CHUNK) as i64 * ORD_GAP }).collect();
-                let count: Vec<u64> = (0..n).map(|i| CHUNK.min(self.rows.saturating_sub(i * CHUNK))).collect();
-                let mut out = PosIndex { gen: self.gen, rows: self.rows, kind: IndexKind::Chunks { lo, count, start: vec![] } };
-                out.recount();
-                out
-            }
-        }
-    }
-
-    /// `_rf_ord` of the row at `pos` (< rows).
-    pub fn ord_at(&self, conn: &Connection, table: &str, pos: u64) -> Result<i64> {
-        if pos >= self.rows {
-            bail!("row {pos} is outside the table ({} rows)", self.rows);
-        }
-        match &self.kind {
-            IndexKind::Dense => Ok(pos as i64 * ORD_GAP),
-            IndexKind::Chunks { lo, start, .. } => {
-                let i = start.partition_point(|&s| s <= pos) - 1;
-                let offset = pos - start[i];
-                let upper = lo.get(i + 1).map(|hi| format!(" AND {ORD} < {hi}")).unwrap_or_default();
-                let ord: Option<i64> = conn
-                    .query_row(
-                        &format!(
-                            "SELECT {ORD} FROM main.{} WHERE {ORD} >= {}{upper} ORDER BY {ORD} LIMIT 1 OFFSET {offset}",
-                            ident(table),
-                            lo[i]
-                        ),
-                        [],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                ord.ok_or_else(|| anyhow!("position index of {table:?} is out of date"))
-            }
-        }
-    }
-
-    /// The position of the row whose order key is `ord`: how many rows stand before it.
-    pub fn position(&self, conn: &Connection, table: &str, ord: i64) -> Result<u64> {
-        match &self.kind {
-            IndexKind::Dense => Ok((ord / ORD_GAP).max(0) as u64),
-            IndexKind::Chunks { lo, start, .. } => {
-                let i = lo.partition_point(|&l| l <= ord) - 1;
-                let before: i64 = conn.query_row(&format!("SELECT count(*) FROM main.{} WHERE {ORD} >= {} AND {ORD} < {ord}", ident(table), lo[i]), [], |r| r.get(0))?;
-                Ok(start[i] + before as u64)
-            }
-        }
-    }
-
-    /// Inclusive `_rf_ord` bounds of positions `[start, end)`, or `None` if empty.
-    pub fn ord_bounds(&self, conn: &Connection, table: &str, start: u64, end: u64) -> Result<Option<(i64, i64)>> {
-        let end = end.min(self.rows);
-        if start >= end {
-            return Ok(None);
-        }
-        Ok(Some((self.ord_at(conn, table, start)?, self.ord_at(conn, table, end - 1)?)))
-    }
-
-    /// SQL condition selecting positions `[start, end)`.
-    pub fn range_condition(&self, conn: &Connection, table: &str, start: u64, end: u64) -> Result<String> {
-        Ok(match self.ord_bounds(conn, table, start, end)? {
-            Some((lo, hi)) => format!("{ORD} BETWEEN {lo} AND {hi}"),
-            None => "FALSE".into(),
-        })
-    }
-
-    /// The index after appending `n` rows at the end.
-    pub fn appended(&self, n: u64) -> PosIndex {
-        let mut out = self.clone();
-        match &mut out.kind {
-            IndexKind::Dense => out.rows += n,
-            IndexKind::Chunks { count, .. } => {
-                *count.last_mut().unwrap() += n;
-                out.recount();
-            }
-        }
-        out
-    }
-
-    /// The index after inserting rows with order keys `ords` (no other row's key changed).
-    /// Each key is counted in the chunk whose range holds it: a boundary can lie between
-    /// two neighbours when the row that defined it was deleted.
-    pub fn inserted(&self, ords: &[i64]) -> PosIndex {
-        let mut out = self.to_chunks();
-        if let IndexKind::Chunks { lo, count, .. } = &mut out.kind {
-            for &o in ords {
-                let i = lo.partition_point(|&l| l <= o) - 1;
-                count[i] += 1;
-            }
-        }
-        out.recount();
-        out
-    }
-
-    /// The index after deleting positions `[start, end)`. A dense table stays dense when
-    /// the deleted rows were its last ones.
-    pub fn deleted(&self, start: u64, end: u64) -> PosIndex {
-        let end = end.min(self.rows);
-        if self.is_dense() && end == self.rows {
-            return PosIndex::dense(self.gen, start);
-        }
-        let mut out = self.to_chunks();
-        if let IndexKind::Chunks { count, start: starts, .. } = &mut out.kind {
-            for i in 0..count.len() {
-                let (s, e) = (starts[i], starts[i] + count[i]);
-                let overlap = e.min(end).saturating_sub(s.max(start));
-                count[i] -= overlap;
-            }
-        }
-        out.recount();
-        out
-    }
-
-    /// Split chunks that grew beyond `4 × CHUNK` rows, so `OFFSET` scans stay short.
-    pub fn split_large(mut self, conn: &Connection, table: &str) -> Result<PosIndex> {
-        loop {
-            let IndexKind::Chunks { count, .. } = &self.kind else { return Ok(self) };
-            let Some(i) = count.iter().position(|&c| c > 4 * CHUNK) else { return Ok(self) };
-            let (pos, half) = match &self.kind {
-                IndexKind::Chunks { start, count, .. } => (start[i] + count[i] / 2, count[i] / 2),
-                _ => unreachable!(),
-            };
-            let ord = self.ord_at(conn, table, pos)?;
-            if let IndexKind::Chunks { lo, count, .. } = &mut self.kind {
-                let rest = count[i] - half;
-                count[i] = half;
-                lo.insert(i + 1, ord);
-                count.insert(i + 1, rest);
-            }
-            self.recount();
-        }
-    }
-
-    /// Check the index against the table (tests only): every chunk count, and that the
-    /// dense invariant holds.
-    pub fn verify(&self, conn: &Connection, table: &str) -> Result<()> {
-        let t = ident(table);
-        match &self.kind {
-            IndexKind::Dense => {
-                let bad: i64 = conn.query_row(
-                    &format!("SELECT count(*) FROM (SELECT {ORD}, row_number() OVER (ORDER BY {ORD}) - 1 AS rn FROM main.{t}) WHERE {ORD} <> rn * {ORD_GAP}"),
-                    [],
-                    |r| r.get(0),
-                )?;
-                if bad != 0 {
-                    bail!("{bad} rows break the dense order of {table}");
-                }
-            }
-            IndexKind::Chunks { lo, count, .. } => {
-                for i in 0..lo.len() {
-                    let upper = lo.get(i + 1).map(|hi| format!(" AND {ORD} < {hi}")).unwrap_or_default();
-                    let n: i64 = conn.query_row(&format!("SELECT count(*) FROM main.{t} WHERE {ORD} >= {}{upper}", lo[i]), [], |r| r.get(0))?;
-                    if n as u64 != count[i] {
-                        bail!("chunk {i} of {table} holds {n} rows, index says {}", count[i]);
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 }

@@ -352,6 +352,22 @@ fn csv_for_spreadsheets_neutralizes_formula_text_and_sheets_keep_it_text() {
     assert!(!col.contains(&Some("ab".to_string())), "not evaluated: {col:?}");
 }
 
+/// The rest of what the check looks at: a carriage return comes first too, and only the first letter
+/// of the text counts, not the first of a later line.
+#[test]
+fn csv_for_spreadsheets_looks_at_the_first_letter_only() {
+    let mut t = TempWb::new();
+    let sql = "SELECT * FROM (VALUES (chr(13) || 'w', 1), ('', 2), (NULL, 3), ('a=', 4), ('a' || chr(10) || '=1', 5)) v(s, n)";
+    t.wb.create_table_from_query("t", sql).unwrap();
+    let v = t.wb.open_view(spec("t")).unwrap().view_id;
+    let out = t.dir.path().join("out.csv");
+    let firsts = |p: &std::path::Path| -> Vec<String> { parse_rows(&std::fs::read_to_string(p).unwrap())[1..].iter().map(|r| r[0].clone()).collect() };
+    t.wb.export_view(v, &out, ExportFormat::CsvExcel).unwrap();
+    assert_eq!(firsts(&out), ["'\rw", "", "", "a=", "a\n=1"]);
+    t.wb.export_query("SELECT s FROM t ORDER BY n", &[], &out, ExportFormat::CsvExcel).unwrap();
+    assert_eq!(firsts(&out), ["'\rw", "", "", "a=", "a\n=1"]);
+}
+
 fn parse_rows(text: &str) -> Vec<Vec<String>> {
     let mut r = csv_reader(text);
     std::mem::take(&mut r)

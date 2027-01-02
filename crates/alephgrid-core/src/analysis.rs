@@ -370,7 +370,7 @@ fn compile(db: &Db, spec: &AnalysisSpec) -> Result<(String, Option<String>)> {
 }
 pub(crate) fn analyze(db: &Db, spec: &AnalysisSpec) -> Result<AnalysisResult> {
     db.snapshot(|| {
-        let snap = Db { conn: db.conn, shared: db.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: db.agent };
+        let snap = db.inside();
         let (sql, diagnostics) = compile(&snap, spec)?;
         let diagnostics = diagnostics.map(|q| snap.run_query(&q, &[], 1)).transpose()?;
         Ok(AnalysisResult { result: snap.run_query(&sql, &[], OUTPUT_ROWS)?, diagnostics })
@@ -506,10 +506,9 @@ pub(crate) fn replace_preview(db: &Db, spec: &ReplaceSpec) -> Result<ReplacePrev
             skipped: r.skipped,
         })
     };
-    let inside = || Db { conn: db.conn, shared: db.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: db.agent };
     match &spec.rows {
-        Some(rows) => db.with_view(rows.view_id, |m| read(&inside(), Some(m))),
-        None => db.snapshot(|| read(&inside(), None)),
+        Some(rows) => db.with_view(rows.view_id, |m| read(&db.inside(), Some(m))),
+        None => db.snapshot(|| read(&db.inside(), None)),
     }
 }
 impl Workbook {
