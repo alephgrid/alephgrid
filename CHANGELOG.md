@@ -135,7 +135,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   The memory it takes was not measured there. An early form of the database statement behind it was also timed on a
   large machine with 16 processors, with the database alone and not in Alephgrid. 100 million rows took 980 ms
   before and 230 ms now. 1 billion rows took 8.93 s and 26.7 GB before, and 2.20 s and 2.3 GB now.
-  Once the places are known, a page takes as long as before.
+  Later pages are not faster than before.
 
 ### Known issues
 
