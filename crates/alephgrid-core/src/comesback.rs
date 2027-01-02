@@ -1151,7 +1151,12 @@ impl Workbook {
             (all(undo), if undo { Vec::new() } else { all(true) })
         };
         let taken = taken.into_iter().filter(|f| f.taken).map(|f| (f, (info.step, false)));
-        for (f, when) in formulas.into_iter().map(|f| (f, made)).chain(taken) {
+        // What a formula or a name lost with rows or columns is kept anew each time that they go.
+        let formulas = formulas.into_iter().map(|f| {
+            let when = if f.kept { last } else { made };
+            (f, when)
+        });
+        for (f, when) in formulas.chain(taken) {
             if slot_in(&f.text).is_none() {
                 let follows = f.sheet.filter(|_| f.follows).map_or(Follows::No, Follows::With);
                 out.add(&f.text, when, false, follows, &Whose::of_step(f.sheet, f.name));

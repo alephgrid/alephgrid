@@ -91,6 +91,6 @@ pub use model::Model;
 pub use user_model::{AreaLines, BorderArea, FontMore, Script, STACKED};
 pub use user_model::ClipboardData;
 pub use user_model::UserModel;
-pub use user_model::{LineChange, StepCell, StepDiffs, StepFootprint, StepFormula, StepLines, StepSheet};
+pub use user_model::{cells_kept, names_kept, LineChange, StepCell, StepDiffs, StepFootprint, StepFormula, StepKept, StepLines, StepReplayed, StepSheet};
 pub use utils::get_all_timezones;
 pub use waiting::{Along, NameGiven, WaitingFormula, WaitingName};

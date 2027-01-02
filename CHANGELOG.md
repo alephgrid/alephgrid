@@ -382,6 +382,13 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **A range gets shorter when you delete the row or column at its edge** (#454). `=SUM(B2:B4)` becomes
   `=SUM(B2:B3)`. It became `=SUM(#REF!:B3)`. This is so in formulas, in names, in rules by formula and in
   formulas over Tables. A range becomes `#REF!` only when all its cells are gone.
+- **Undo of a deleted row or column brings back the formulas that read it** (#455). They kept `#REF!`, or a range
+  that was too short. Names, and formulas that fill several cells, come back too. This is so after Redo and
+  another Undo, and when the workbook was closed in between. Redo of inserted rows does the same for formulas
+  that were written in them since.
+  - Undo is refused when somebody changed one of these formulas or names since, or moved cells that they read.
+    The message says which. What was typed is never replaced. Other changes do not stand in the way.
+  - What an earlier version deleted comes back with the `#REF!` that the formulas have by then.
 - **A formula that reads records of a Table by address keeps reading them** when you insert or delete ordinary
   rows beside the Table. `=SUM(goods!A2:A3)` became `=SUM(goods!A3:A4)`, though the records had not moved.
   The same holds for a name, and for a list of allowed values that is read from a Table.

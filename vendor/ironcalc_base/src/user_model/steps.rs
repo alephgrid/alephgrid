@@ -10,6 +10,8 @@ use std::hash::{Hash, Hasher};
 
 use bitcode::{Decode, Encode};
 
+use crate::actions::CutFormula;
+use crate::expressions::parser::stringify::DisplaceData;
 use crate::expressions::token::Error;
 use crate::formatter::{format::format_number_for_mark, lexer::is_likely_date_number_format};
 use crate::spans::HOST_SHEETS;
@@ -47,6 +49,30 @@ pub struct StepFootprint {
     pub formulas: bool,
     /// It changed defined names.
     pub names: bool,
+    /// Sheets with formulas that it keeps, as they lost something with deleted rows or columns. These
+    /// count neither as `touched` nor as `formulas`.
+    pub kept: BTreeSet<u32>,
+    /// Defined names followed its rows or columns. That does not count as `names`.
+    pub followed: bool,
+}
+
+/// Rows or columns that a step put in, deleted or moved, with the cells whose formulas it keeps with them:
+/// where they are as long as these rows or columns are there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepKept {
+    /// The rows or columns.
+    pub lines: StepLines,
+    /// The cells.
+    pub cells: Vec<StepCell>,
+}
+
+/// What came of undoing or redoing a step.
+#[derive(Clone, Default)]
+pub struct StepReplayed {
+    /// What said the name before that a sheet got, for each time that one got another.
+    pub given: Vec<NameGiven>,
+    /// The step as it has to be kept from now on, when that is not what it was.
+    pub step: Option<StepDiffs>,
 }
 
 /// What became of whole rows or columns.
@@ -136,6 +162,120 @@ pub struct StepFormula {
     /// It is kept with the formulas of a sheet that is there, and says the new name of a sheet that was
     /// renamed since.
     pub follows: bool,
+    /// It lost something with rows or columns, and comes back with them. Its text is from the last time that
+    /// they went.
+    pub kept: bool,
+}
+
+/// Where a list has the rows or columns that it puts in or deletes, and whether it puts them in. The list
+/// says nothing else, but what goes with them: merged cells, links, and what formulas and names lost.
+///
+/// A formula that lost something is there as a cell value, on the side of the list on which the rows or
+/// columns are there: in front of a deletion, and behind what was put in. Both its texts are the whole one. So
+/// undoing or redoing the list one by one, as earlier versions do, is right as well.
+fn lines_of(list: &[Diff]) -> Option<(usize, bool)> {
+    list.iter().enumerate().find_map(|(place, diff)| match diff {
+        Diff::InsertRows { .. } | Diff::InsertColumns { .. } => Some((place, true)),
+        Diff::DeleteRows { .. } | Diff::DeleteColumns { .. } => Some((place, false)),
+        _ => None,
+    })
+}
+
+/// Whether a diff of such a list says what a formula or a name was with the rows or columns.
+fn goes_with_lines(diff: &Diff) -> bool {
+    matches!(diff, Diff::SetCellValue { .. } | Diff::UpdateDefinedName { .. })
+}
+
+/// What a step keeps of a formula that lost something.
+pub(super) fn with_lines(cut: CutFormula) -> Diff {
+    Diff::SetCellValue { sheet: cut.sheet, row: cut.row, column: cut.column, new_value: cut.text, old_value: Box::new(Some(cut.cell)) }
+}
+
+/// Where a cell is after rows or columns came, went or moved, or (`forward` false) before that.
+fn cell_after(cell: StepCell, lines: &StepLines, forward: bool) -> Option<StepCell> {
+    if cell.sheet != lines.sheet {
+        return Some(cell);
+    }
+    let line = if lines.rows { cell.row } else { cell.column };
+    let (at, count) = (lines.at, lines.count);
+    let gone = |line: i32| match line {
+        line if line < at => Some(line),
+        line if line < at + count => None,
+        line => Some(line - count),
+    };
+    let there = |line: i32| if line < at { line } else { line + count };
+    let moved = |line: i32, at: i32, by: i32| match line {
+        line if (at..at + count).contains(&line) => line + by,
+        line if by > 0 && (at + count..at + count + by).contains(&line) => line - count,
+        line if by < 0 && (at + by..at).contains(&line) => line + count,
+        line => line,
+    };
+    let line = match (lines.change, forward) {
+        (LineChange::Inserted, true) | (LineChange::Deleted, false) => there(line),
+        (LineChange::Inserted, false) | (LineChange::Deleted, true) => gone(line)?,
+        (LineChange::Moved(by), true) => moved(line, at, by),
+        (LineChange::Moved(by), false) => moved(line, at + by, -by),
+    };
+    Some(if lines.rows { StepCell { row: line, ..cell } } else { StepCell { column: line, ..cell } })
+}
+
+/// The cells whose formulas come back the next time that a step is undone (`done`) or redone: where they are
+/// now, if nothing but the step moved them. `None`: the step took the cell away later. `steps` are its diffs.
+pub fn cells_kept(steps: &[StepDiffs], done: bool) -> Vec<Option<StepCell>> {
+    let all: Vec<StepKept> = steps.iter().flat_map(StepDiffs::kept).collect();
+    let comes = if done { LineChange::Deleted } else { LineChange::Inserted };
+    let mut out = Vec::new();
+    for (place, unit) in all.iter().enumerate().filter(|(_, unit)| unit.lines.change == comes) {
+        for cell in &unit.cells {
+            let mut at = cell_after(*cell, &unit.lines, done);
+            if done {
+                for next in &all[place + 1..] {
+                    at = at.and_then(|at| cell_after(at, &next.lines, true));
+                }
+            } else {
+                for before in all[..place].iter().rev() {
+                    at = at.and_then(|at| cell_after(at, &before.lines, false));
+                }
+            }
+            out.push(at);
+        }
+    }
+    out
+}
+
+/// The defined names that get their earlier text the next time that a step is undone (`done`) or redone, with
+/// what the step left them as.
+pub fn names_kept(steps: &[StepDiffs], done: bool) -> Vec<StepFormula> {
+    // By the sheet that a name belongs to, and the name.
+    let mut now: BTreeMap<(Option<u32>, String), (bool, StepFormula)> = BTreeMap::new();
+    let mut all = Vec::new();
+    for step in steps {
+        step.walk_all(|diff, ids, with| {
+            let scope = |index: &Option<u32>| index.as_ref().and_then(|i| ids.get(*i as usize)).copied();
+            match diff {
+                Diff::UpdateDefinedName { name, scope: of, old_formula, new_name, new_scope, new_formula } => {
+                    all.push((Some((scope(of), name.clone(), old_formula.clone())), Some((scope(new_scope), new_name.clone(), new_formula.clone())), with));
+                }
+                Diff::CreateDefinedName { name, scope: of, value } => all.push((None, Some((scope(of), name.clone(), value.clone())), None)),
+                Diff::DeleteDefinedName { name, scope: of, old_value } => all.push((Some((scope(of), name.clone(), old_value.clone())), None, None)),
+                _ => {}
+            }
+        });
+    }
+    if !done {
+        all.reverse();
+    }
+    for (before, after, with) in all {
+        let (from, to) = if done { (before, after) } else { (after, before) };
+        let was = from.and_then(|(sheet, name, _)| now.remove(&(sheet, name.to_uppercase())));
+        if let Some((sheet, name, text)) = to {
+            // Deleted lines come back with undo, those that were put in with redo.
+            let comes = was.is_some_and(|(comes, _)| comes) || with == Some(!done);
+            let key = (sheet, name.to_uppercase());
+            now.insert(key, (comes, StepFormula { sheet, name: Some(name), text, taken: false, follows: false, kept: true }));
+        }
+    }
+    now.into_values().filter(|(comes, _)| *comes).map(|(_, name)| name).collect()
 }
 
 /// The sheet a diff is about, by index, for diffs about one sheet that exists before and
@@ -268,6 +408,25 @@ impl Sheets<'_> {
         Ok((self.remove(from)?, self.insert(to, id)?))
     }
 
+    /// A diff with the positions of now gets those of the step. Sheets that the step does not know go to the end
+    /// of its list, and into `new`.
+    fn stored(&mut self, diff: &mut Diff, new: &mut Vec<u32>) -> Result<(), String> {
+        let place = |index: &mut u32| -> Result<(), String> {
+            let id = self.now.get(*index as usize).copied().ok_or(MOVED)?;
+            let place = self.then.iter().position(|i| *i == id).unwrap_or_else(|| {
+                self.then.push(id);
+                new.push(id);
+                self.then.len() - 1
+            });
+            *index = place as u32;
+            Ok(())
+        };
+        match diff {
+            Diff::UpdateDefinedName { scope, new_scope, .. } => scope.iter_mut().chain(new_scope).try_for_each(place),
+            _ => sheet_of_mut(diff).map_or(Ok(()), place),
+        }
+    }
+
     /// `diff` with the positions sheets have now.
     fn translate(&mut self, diff: &Diff, undo: bool) -> Result<Diff, String> {
         let mut out = diff.clone();
@@ -335,26 +494,69 @@ impl StepDiffs {
         bitcode::decode(bytes).map_err(|e| format!("the step cannot be read: {e}"))
     }
 
-    /// The step's diffs, each with the sheets as they were when it was made.
+    /// The step's diffs, each with the sheets as they were when it was made, but without what it keeps of
+    /// formulas and names that go with rows or columns.
     fn walk(&self, mut f: impl FnMut(&Diff, &[u32])) {
+        self.walk_all(|diff, ids, with| {
+            if with.is_none() {
+                f(diff, ids);
+            }
+        });
+    }
+
+    /// All of the step's diffs. The last argument is for those that say what a formula or a name was with rows or
+    /// columns: whether the step put these in (`false`: it deleted them).
+    fn walk_all(&self, mut f: impl FnMut(&Diff, &[u32], Option<bool>)) {
         let mut ids = self.before.clone();
         let mut created = self.created.iter();
-        for diff in self.lists.iter().flatten() {
-            f(diff, &ids);
-            match diff {
-                Diff::NewSheet { index: at, .. } | Diff::DuplicateSheet { new_index: at, .. } => {
-                    ids.insert((*at as usize).min(ids.len()), created.next().copied().unwrap_or(0));
+        for list in &self.lists {
+            let lines = lines_of(list).map(|(_, inserted)| inserted);
+            for diff in list {
+                f(diff, &ids, lines.filter(|_| goes_with_lines(diff)));
+                match diff {
+                    Diff::NewSheet { index: at, .. } | Diff::DuplicateSheet { new_index: at, .. } => {
+                        ids.insert((*at as usize).min(ids.len()), created.next().copied().unwrap_or(0));
+                    }
+                    Diff::DeleteSheet { sheet, .. } if (*sheet as usize) < ids.len() => {
+                        ids.remove(*sheet as usize);
+                    }
+                    Diff::MoveSheet { sheet_index, new_index } if (*sheet_index as usize) < ids.len() => {
+                        let id = ids.remove(*sheet_index as usize);
+                        ids.insert((*new_index as usize).min(ids.len()), id);
+                    }
+                    _ => {}
                 }
-                Diff::DeleteSheet { sheet, .. } if (*sheet as usize) < ids.len() => {
-                    ids.remove(*sheet as usize);
-                }
-                Diff::MoveSheet { sheet_index, new_index } if (*sheet_index as usize) < ids.len() => {
-                    let id = ids.remove(*sheet_index as usize);
-                    ids.insert((*new_index as usize).min(ids.len()), id);
-                }
-                _ => {}
             }
         }
+    }
+
+    /// The rows and columns that the step put in, deleted and moved, in order, with the cells whose formulas it
+    /// keeps with them.
+    pub fn kept(&self) -> Vec<StepKept> {
+        let mut out: Vec<StepKept> = Vec::new();
+        // In front of a deletion, its rows or columns are not known yet.
+        let mut front = Vec::new();
+        let mut lines = self.lines().into_iter();
+        self.walk_all(|diff, ids, with| match diff {
+            Diff::SetCellValue { sheet, row, column, .. } if with.is_some() => {
+                let Some(sheet) = ids.get(*sheet as usize) else { return };
+                let cell = StepCell { sheet: *sheet, row: *row, column: *column };
+                match out.last_mut().filter(|_| with == Some(true)) {
+                    Some(unit) => unit.cells.push(cell),
+                    None => front.push(cell),
+                }
+            }
+            Diff::InsertRows { .. }
+            | Diff::DeleteRows { .. }
+            | Diff::InsertColumns { .. }
+            | Diff::DeleteColumns { .. }
+            | Diff::MoveRows { .. }
+            | Diff::MoveColumns { .. } => {
+                out.extend(lines.next().map(|lines| StepKept { lines, cells: std::mem::take(&mut front) }));
+            }
+            _ => {}
+        });
+        out
     }
 
     /// See [`StepFootprint`].
@@ -387,6 +589,11 @@ impl StepDiffs {
                 Diff::CreateDefinedName { .. } | Diff::DeleteDefinedName { .. } | Diff::UpdateDefinedName { .. } => out.names = true,
                 _ => out.settings.extend(sheet),
             }
+        });
+        self.walk_all(|diff, ids, with| match diff {
+            Diff::SetCellValue { sheet, .. } if with.is_some() => out.kept.extend(ids.get(*sheet as usize)),
+            Diff::UpdateDefinedName { .. } if with.is_some() => out.followed = true,
+            _ => {}
         });
         out
     }
@@ -439,7 +646,11 @@ impl StepDiffs {
     /// stable id, and the number among the formulas of the sheet.
     pub fn puts_back(&self) -> BTreeSet<(u32, u32)> {
         let mut out = BTreeSet::new();
-        self.walk(|diff, ids| {
+        self.walk_all(|diff, ids, with| {
+            // What goes with rows that the step put in comes back with redo.
+            if with == Some(true) {
+                return;
+            }
             let Some(sheet) = sheet_of(diff).and_then(|i| ids.get(i as usize)) else { return };
             let numbers = cells_back(diff).into_iter().filter_map(|(cell, _)| u32::try_from(cell.get_formula()?).ok());
             out.extend(numbers.map(|number| (*sheet, number)));
@@ -577,11 +788,11 @@ impl<'a> UserModel<'a> {
             let there = self.model.workbook.worksheets.iter().find(|w| w.sheet_id == sheet);
             let of = there.or_else(|| removed.get(&sheet).copied())?;
             let text = of.shared_formulas.get(number)?.clone();
-            Some(StepFormula { sheet: Some(sheet), name: None, text, taken, follows: there.is_some() })
+            Some(StepFormula { sheet: Some(sheet), name: None, text, taken, follows: there.is_some(), kept: false })
         };
         let typed = |sheet: u32, text: &str| {
             let is_formula = text.starts_with(['=', '+', '-']);
-            is_formula.then(|| StepFormula { sheet: Some(sheet), name: None, text: text.to_string(), taken: false, follows: false })
+            is_formula.then(|| StepFormula { sheet: Some(sheet), name: None, text: text.to_string(), taken: false, follows: false, kept: false })
         };
         let named = |sheet: Option<u32>, name: &str, text: &str| StepFormula {
             sheet,
@@ -589,11 +800,24 @@ impl<'a> UserModel<'a> {
             text: text.to_string(),
             taken: false,
             follows: false,
+            kept: false,
         };
         let mut out = Vec::new();
-        step.walk(|diff, ids| {
+        step.walk_all(|diff, ids, with| {
             let id = |index: &u32| ids.get(*index as usize).copied();
             let scope = |index: &Option<u32>| index.as_ref().and_then(id);
+            if let Some(inserted) = with {
+                // Only when the rows or columns come back.
+                let formula = match diff {
+                    _ if inserted == undo => None,
+                    Diff::SetCellValue { sheet, old_value, .. } => id(sheet).zip(old_value.as_ref().as_ref()).and_then(|(sheet, cell)| held(sheet, cell, false)),
+                    Diff::UpdateDefinedName { name, scope: of, old_formula, .. } if undo => Some(named(scope(of), name, old_formula)),
+                    Diff::UpdateDefinedName { new_name, new_scope, new_formula, .. } => Some(named(scope(new_scope), new_name, new_formula)),
+                    _ => None,
+                };
+                out.extend(formula.map(|f| StepFormula { kept: true, ..f }));
+                return;
+            }
             if let Some(sheet) = sheet_of(diff).as_ref().and_then(id).filter(|_| undo) {
                 out.extend(cells_back(diff).into_iter().filter_map(|(cell, taken)| held(sheet, cell, taken)));
             }
@@ -605,7 +829,7 @@ impl<'a> UserModel<'a> {
                     // Only what a cell still uses: the list keeps formulas that were typed over.
                     let used: BTreeSet<i32> = old_data.sheet_data.cells().filter_map(|(_, _, cell)| cell.get_formula()).collect();
                     let texts = used.into_iter().filter_map(|f| old_data.shared_formulas.get(usize::try_from(f).ok()?));
-                    out.extend(texts.map(|text| StepFormula { sheet: Some(old_data.sheet_id), name: None, text: text.clone(), taken: true, follows: false }));
+                    out.extend(texts.map(|text| StepFormula { sheet: Some(old_data.sheet_id), name: None, text: text.clone(), taken: true, follows: false, kept: false }));
                 }
                 Diff::CreateDefinedName { name, scope: of, value } if !undo => out.push(named(scope(of), name, value)),
                 Diff::DeleteDefinedName { name, scope: of, old_value } if undo => out.push(named(scope(of), name, old_value)),
@@ -640,6 +864,13 @@ impl<'a> UserModel<'a> {
     /// along this time ([`Along::References`] where it says nothing), and the result what said the name
     /// before that the sheet gets now.
     pub fn replay_step(&mut self, step: &StepDiffs, undo: bool, along: &[Along]) -> Result<Vec<NameGiven>, String> {
+        self.replay_lines(step, undo, along, true).map(|replayed| replayed.given)
+    }
+
+    /// Like [`UserModel::replay_step`]. What formulas and names lose with rows or columns that go this time is
+    /// kept: the result has the step as it is to be stored from then on. `follow` is false to undo what a version
+    /// did in which defined names, and addresses in the host's tables, did not follow rows as they do now.
+    pub fn replay_lines(&mut self, step: &StepDiffs, undo: bool, along: &[Along], follow: bool) -> Result<StepReplayed, String> {
         let then = if undo { step.after.clone() } else { step.before.clone() };
         let worksheets = &self.model.workbook.worksheets;
         let hosts = worksheets.iter().filter(|w| w.name.starts_with(HOST_SHEETS)).map(|w| w.sheet_id).collect();
@@ -648,10 +879,19 @@ impl<'a> UserModel<'a> {
         let along = |rename: usize| along.get(rename).copied().unwrap_or(Along::References);
         self.pause_evaluation();
         let mut emptied = Vec::new();
+        // The lists that are others from now on, and sheets in them that the step did not know.
+        let (mut lists, mut unknown) = (BTreeMap::new(), Vec::new());
         let result: Result<(), String> = (|| {
             if undo {
                 let mut renames = given.iter_mut().enumerate().rev();
-                for list in step.lists.iter().rev() {
+                for (place, list) in step.lists.iter().enumerate().rev() {
+                    if let Some((_, inserted)) = lines_of(list) {
+                        if let Some(mut new) = self.replay_list(list, &mut sheets, inserted, true, follow)? {
+                            new.iter_mut().try_for_each(|diff| sheets.stored(diff, &mut unknown))?;
+                            lists.insert(place, new);
+                        }
+                        continue;
+                    }
                     for diff in list.iter().rev() {
                         let diff = sheets.translate(diff, true)?;
                         if let Diff::RenameSheet { index, old_value, .. } = &diff {
@@ -665,25 +905,34 @@ impl<'a> UserModel<'a> {
                 }
             } else {
                 let mut renames = given.iter_mut().enumerate();
-                for diff in step.lists.iter().flatten() {
-                    let diff = sheets.translate(diff, false)?;
-                    if let Diff::RenameSheet { index, new_value, .. } = &diff {
-                        let (rename, given) = renames.next().ok_or(MOVED)?;
-                        *given = self.model.rename_sheet_with(*index, new_value, along(rename))?;
+                for (place, list) in step.lists.iter().enumerate() {
+                    if let Some((_, inserted)) = lines_of(list) {
+                        if let Some(mut new) = self.replay_list(list, &mut sheets, inserted, false, follow)? {
+                            new.iter_mut().try_for_each(|diff| sheets.stored(diff, &mut unknown))?;
+                            lists.insert(place, new);
+                        }
                         continue;
                     }
-                    let made = match &diff {
-                        Diff::NewSheet { index, .. } | Diff::DuplicateSheet { new_index: index, .. } => Some(*index),
-                        _ => None,
-                    };
-                    self.apply_diff_list(&vec![diff])?;
-                    // The sheet comes back under the id it had: comments, charts and later
-                    // steps know it by that.
-                    if let Some(index) = made {
-                        let id = sheets.now[index as usize];
-                        let new = std::mem::replace(&mut self.model.workbook.worksheet_mut(index)?.sheet_id, id);
-                        for name in self.model.workbook.defined_names.iter_mut().filter(|n| n.sheet_id == Some(new)) {
-                            name.sheet_id = Some(id);
+                    for diff in list {
+                        let diff = sheets.translate(diff, false)?;
+                        if let Diff::RenameSheet { index, new_value, .. } = &diff {
+                            let (rename, given) = renames.next().ok_or(MOVED)?;
+                            *given = self.model.rename_sheet_with(*index, new_value, along(rename))?;
+                            continue;
+                        }
+                        let made = match &diff {
+                            Diff::NewSheet { index, .. } | Diff::DuplicateSheet { new_index: index, .. } => Some(*index),
+                            _ => None,
+                        };
+                        self.apply_diff_list(&vec![diff])?;
+                        // The sheet comes back under the id it had: comments, charts and later
+                        // steps know it by that.
+                        if let Some(index) = made {
+                            let id = sheets.now[index as usize];
+                            let new = std::mem::replace(&mut self.model.workbook.worksheet_mut(index)?.sheet_id, id);
+                            for name in self.model.workbook.defined_names.iter_mut().filter(|n| n.sheet_id == Some(new)) {
+                                name.sheet_id = Some(id);
+                            }
                         }
                     }
                 }
@@ -694,7 +943,130 @@ impl<'a> UserModel<'a> {
         emptied.retain(|c| self.held_cell(c.0).is_none());
         self.evaluate();
         self.give_filled_cells_their_style(emptied);
-        result.map(|()| given)
+        result?;
+        let step = (!lists.is_empty()).then(|| {
+            let with = |ids: &[u32]| [ids, &unknown].concat();
+            let kept = step.lists.iter().enumerate().map(|(place, list)| lists.remove(&place).unwrap_or_else(|| list.clone())).collect();
+            StepDiffs { lists: kept, before: with(&step.before), after: with(&step.after), created: step.created.clone() }
+        });
+        Ok(StepReplayed { given, step })
+    }
+
+    /// Undo or redo a list that puts rows or columns in or deletes them (see [`lines_of`]). When they come, what
+    /// formulas and names said with them is put back after that. When they go, the list is made anew, as others
+    /// may read them by now.
+    fn replay_list(&mut self, list: &[Diff], sheets: &mut Sheets, inserted: bool, undo: bool, follow: bool) -> Result<Option<DiffList>, String> {
+        let comes = inserted != undo;
+        // What is not put back can be about sheets that are gone.
+        let needed = |diff: &&Diff| match diff {
+            Diff::SetCellValue { .. } => comes,
+            Diff::UpdateDefinedName { .. } => comes || !follow,
+            _ => true,
+        };
+        let list = list.iter().filter(needed).map(|diff| sheets.translate(diff, undo)).collect::<Result<DiffList, String>>()?;
+        let (place, _) = lines_of(&list).ok_or(MOVED)?;
+        // Without the tables of the host all rows move alike. Nothing is evaluated before they are back.
+        let tables = (!follow).then(|| std::mem::take(&mut self.model.guarded_columns));
+        let new = self.replay_lines_at(&list, place, comes, undo, follow);
+        if let Some(tables) = tables {
+            self.model.guarded_columns = tables;
+        }
+        new
+    }
+
+    fn replay_lines_at(&mut self, list: &[Diff], place: usize, comes: bool, undo: bool, follow: bool) -> Result<Option<DiffList>, String> {
+        let (front, line, behind) = (&list[..place], &list[place], &list[place + 1..]);
+        let (sheet, rows, at, count) = match line {
+            Diff::InsertRows { sheet, row, count } | Diff::DeleteRows { sheet, row, count, .. } => (*sheet, true, *row, *count),
+            Diff::InsertColumns { sheet, column, count } | Diff::DeleteColumns { sheet, column, count, .. } => (*sheet, false, *column, *count),
+            _ => return Err(MOVED.to_string()),
+        };
+        let delta = if comes { count } else { -count };
+        let data = if rows { self.model.rows_displaced(sheet, at, delta) } else { DisplaceData::Column { sheet, column: at, delta } };
+        if !comes && !undo {
+            return if rows { self.delete_rows_diffs(sheet, at, count) } else { self.delete_columns_diffs(sheet, at, count) }.map(Some);
+        }
+        if !comes {
+            let cut = if rows { self.model.delete_rows_telling(sheet, at, count) } else { self.model.delete_columns_telling(sheet, at, count) }?;
+            let names: Vec<Diff> = if follow {
+                let changed = self.model.displace_names(&data).into_iter();
+                changed
+                    .map(|(name, scope, old, new)| Diff::UpdateDefinedName { name: name.clone(), scope, old_formula: new, new_name: name, new_scope: scope, new_formula: old })
+                    .collect()
+            } else {
+                for name in behind {
+                    self.apply_undo_diff_list(&vec![name.clone()])?;
+                }
+                behind.to_vec()
+            };
+            for diff in front.iter().rev() {
+                self.apply_undo_diff_list(&vec![diff.clone()])?;
+            }
+            let lines = front.iter().chain([line]).cloned();
+            return Ok(Some(lines.chain(cut.into_iter().map(with_lines)).chain(names).collect()));
+        }
+        if undo {
+            self.apply_undo_diff_list(&vec![line.clone()])?;
+        } else {
+            for diff in front.iter().chain([line]) {
+                self.apply_diff_list(&vec![diff.clone()])?;
+            }
+        }
+        if follow {
+            self.model.displace_names(&data);
+        }
+        for name in behind.iter().filter(|diff| matches!(diff, Diff::UpdateDefinedName { .. }) && !self.says_already(diff, undo)).collect::<Vec<_>>() {
+            if undo {
+                self.apply_undo_diff_list(&vec![name.clone()])?;
+            } else {
+                self.apply_diff_list(&vec![name.clone()])?;
+            }
+        }
+        let others = if undo { front } else { behind };
+        for diff in others.iter().rev() {
+            match diff {
+                Diff::SetCellValue { .. } => self.put_back(diff.clone())?,
+                _ if undo => self.apply_undo_diff_list(&vec![diff.clone()])?,
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a defined name says already what undoing or redoing `diff` gives it.
+    fn says_already(&self, diff: &Diff, undo: bool) -> bool {
+        let Diff::UpdateDefinedName { scope, old_formula, new_name, new_scope, new_formula, .. } = diff else { return false };
+        let (text, scope) = if undo { (old_formula, scope) } else { (new_formula, new_scope) };
+        let sheet = scope.and_then(|index| self.model.workbook.worksheet(index).ok()).map(|w| w.sheet_id);
+        scope.is_some() == sheet.is_some() && self.name_says(sheet, new_name).as_ref() == Some(text)
+    }
+
+    /// What a defined name says. `sheet`: the stable id of the sheet that it belongs to.
+    pub fn name_says(&self, sheet: Option<u32>, name: &str) -> Option<String> {
+        let upper = name.to_uppercase();
+        let mut names = self.model.workbook.defined_names.iter();
+        names.find(|n| n.sheet_id == sheet && n.name.to_uppercase() == upper).map(|n| n.formula.clone())
+    }
+
+    /// A cell gets the formula again that it had. Its format stays as it is now.
+    fn put_back(&mut self, mut diff: Diff) -> Result<(), String> {
+        if let Diff::SetCellValue { sheet, row, column, old_value, .. } = &mut diff {
+            let style = self.model.workbook.worksheet(*sheet)?.cell(*row, *column).map(|cell| cell.get_style());
+            if let (Some(cell), Some(style)) = (&mut **old_value, style) {
+                cell.set_style(style);
+            }
+        }
+        self.apply_undo_diff_list(&vec![diff])
+    }
+
+    /// One mark for what each cell says, whatever its format and its result. A cell that is not there has mark 0.
+    pub fn text_marks(&self, cells: &[Option<StepCell>]) -> Vec<u64> {
+        let index: HashMap<u32, u32> = self.sheet_ids().into_iter().enumerate().map(|(i, id)| (id, i as u32)).collect();
+        let mark = |cell: &StepCell| {
+            let text = self.model.cell_content(*index.get(&cell.sheet)?, cell.row, cell.column, crate::model::DateText::Shown).ok()?;
+            Some(fnv(&[text.as_bytes()]))
+        };
+        cells.iter().map(|cell| cell.as_ref().and_then(mark).unwrap_or(0)).collect()
     }
 
     fn held_cell(&self, at: StepCell) -> Option<Cell> {

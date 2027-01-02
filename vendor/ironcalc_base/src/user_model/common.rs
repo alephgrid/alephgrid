@@ -27,6 +27,7 @@ use crate::user_model::history::{
 };
 
 use super::border_utils::is_max_border;
+use super::steps::with_lines;
 use super::ui::WorkbookView;
 
 #[derive(Serialize, Deserialize)]
@@ -1313,6 +1314,19 @@ impl<'a> UserModel<'a> {
     ///
     /// See also [`Model::delete_rows`].
     pub fn delete_rows(&mut self, sheet: u32, row: i32, row_count: i32) -> Result<(), String> {
+        let diff_list = self.delete_rows_diffs(sheet, row, row_count)?;
+        self.push_diff_list(diff_list);
+        self.evaluate_if_not_paused();
+        Ok(())
+    }
+
+    /// Deletes rows, and gives the diffs of that. Nothing enters the history (Alephgrid patch).
+    pub(super) fn delete_rows_diffs(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        row_count: i32,
+    ) -> Result<DiffList, String> {
         let worksheet = self.model.workbook.worksheet(sheet)?;
         let mut old_data = Vec::new();
         // Collect data for all rows to be deleted
@@ -1357,10 +1371,11 @@ impl<'a> UserModel<'a> {
         })?;
 
         let old_merged_cells = self.model.get_merged_cells(sheet)?.to_vec();
-        self.model.delete_rows(sheet, row, row_count)?;
+        let cut = self.model.delete_rows_telling(sheet, row, row_count)?;
 
         let mut diff_list = self.merged_cells_snapshot_diffs(sheet, old_merged_cells)?;
         diff_list.extend(link_diffs);
+        diff_list.extend(cut.into_iter().map(with_lines));
         diff_list.push(Diff::DeleteRows {
             sheet,
             row,
@@ -1369,9 +1384,7 @@ impl<'a> UserModel<'a> {
         });
         let data = self.model.rows_displaced(sheet, row, -row_count);
         self.names_follow(&data, &mut diff_list);
-        self.push_diff_list(diff_list);
-        self.evaluate_if_not_paused();
-        Ok(())
+        Ok(diff_list)
     }
 
     /// Deletes `column_count` columns starting at `column`.
@@ -1387,6 +1400,19 @@ impl<'a> UserModel<'a> {
         column: i32,
         column_count: i32,
     ) -> Result<(), String> {
+        let diff_list = self.delete_columns_diffs(sheet, column, column_count)?;
+        self.push_diff_list(diff_list);
+        self.evaluate_if_not_paused();
+        Ok(())
+    }
+
+    /// Deletes columns, and gives the diffs of that. Nothing enters the history (Alephgrid patch).
+    pub(super) fn delete_columns_diffs(
+        &mut self,
+        sheet: u32,
+        column: i32,
+        column_count: i32,
+    ) -> Result<DiffList, String> {
         let worksheet = self.model.workbook.worksheet(sheet)?;
         let mut old_data = Vec::new();
         // Collect data for all columns to be deleted
@@ -1439,10 +1465,11 @@ impl<'a> UserModel<'a> {
         })?;
 
         let old_merged_cells = self.model.get_merged_cells(sheet)?.to_vec();
-        self.model.delete_columns(sheet, column, column_count)?;
+        let cut = self.model.delete_columns_telling(sheet, column, column_count)?;
 
         let mut diff_list = self.merged_cells_snapshot_diffs(sheet, old_merged_cells)?;
         diff_list.extend(link_diffs);
+        diff_list.extend(cut.into_iter().map(with_lines));
         diff_list.push(Diff::DeleteColumns {
             sheet,
             column,
@@ -1455,9 +1482,7 @@ impl<'a> UserModel<'a> {
             delta: -column_count,
         };
         self.names_follow(&data, &mut diff_list);
-        self.push_diff_list(diff_list);
-        self.evaluate_if_not_paused();
-        Ok(())
+        Ok(diff_list)
     }
 
     /// Moves a column horizontally and adjusts formulas

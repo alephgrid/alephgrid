@@ -1,6 +1,7 @@
 use crate::cf_types::{CfRule, Cfvo};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::cut_paste::cf_sqref_anchor;
+use crate::expressions::parser::static_analysis::run_static_analysis_on_node;
 use crate::expressions::parser::stringify::{
     to_english_string, to_localized_string, to_string_displaced, DisplaceData,
 };
@@ -10,6 +11,7 @@ use crate::expressions::utils;
 use crate::language::get_default_language;
 use crate::locale::get_default_locale;
 use crate::model::{CellStructure, Model};
+use crate::spans::{visit, HOST_SHEETS};
 use crate::types::{ArrayKind, Cell, Link, MergedCell, Worksheet};
 
 /// Applies `map` to the (row, column) key of every link in the worksheet, so
@@ -374,6 +376,16 @@ fn is_plain(cell: &Cell) -> bool {
 /// referred to before and refers to now, both in English.
 pub(crate) type DisplacedName = (String, Option<u32>, String, String);
 
+/// A formula that lost a cell, or the edge of a range, with deleted rows or columns (Alephgrid
+/// patch): the cell where it was with these lines, and what it was then.
+pub(crate) struct CutFormula {
+    pub(crate) sheet: u32,
+    pub(crate) row: i32,
+    pub(crate) column: i32,
+    pub(crate) text: String,
+    pub(crate) cell: Cell,
+}
+
 impl<'a> Model<'a> {
     /// What rows put in (`delta` above 0) or deleted do to references. On a sheet with tables of
     /// the host (see `guarded_columns`) the rows of those stay (Alephgrid patch).
@@ -470,7 +482,8 @@ impl<'a> Model<'a> {
         row: i32,
         column: i32,
         displace_data: &DisplaceData,
-    ) -> Result<(), String> {
+    ) -> Result<Option<CutFormula>, String> {
+        let mut cut = None;
         if let Some(f) = self
             .workbook
             .worksheet(sheet)?
@@ -496,11 +509,74 @@ impl<'a> Model<'a> {
                 self.language,
             );
             if formula != formula_displaced {
+                if self.is_cut(node, &cell_reference, displace_data) {
+                    cut = Some(self.formula_before(sheet, row, column, &formula, displace_data)?);
+                }
                 self.clear_spill_of(sheet, row, column)?;
                 self.update_cell_with_formula(sheet, row, column, format!("={formula_displaced}"))?;
             };
         }
-        Ok(())
+        Ok(cut)
+    }
+
+    /// Whether deleted lines take something from a formula for good (Alephgrid patch). The host
+    /// writes its own sheets anew.
+    fn is_cut(&self, node: &Node, context: &CellReferenceRC, data: &DisplaceData) -> bool {
+        if context.sheet.starts_with(HOST_SHEETS) {
+            return false;
+        }
+        let mut cut = false;
+        let cuts = |node: &Node| data.cuts(node, context);
+        visit(&mut node.clone(), &cuts, &mut |_| cut = true);
+        cut
+    }
+
+    /// The cell with a formula as it was before lines were deleted (Alephgrid patch). `formula` is
+    /// its text from then. When the cell moved since, its formula has another number: the one that
+    /// gives this text at the old place is looked up.
+    fn formula_before(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        formula: &str,
+        data: &DisplaceData,
+    ) -> Result<CutFormula, String> {
+        let (old_row, old_column) = data.before_deletion(sheet, row, column);
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let Some(mut cell) = worksheet.cell(row, column).map(|c| c.into_owned()) else {
+            return Err("There is no formula in this cell".to_string());
+        };
+        let number = if (old_row, old_column) == (row, column) {
+            None
+        } else {
+            let context = CellReferenceRC {
+                sheet: worksheet.get_name(),
+                row: old_row,
+                column: old_column,
+            };
+            let node = self.parser.parse(formula, &context);
+            let result = run_static_analysis_on_node(&node);
+            Some(self.shared_formula_index(sheet, node, result)?)
+        };
+        match &mut cell {
+            Cell::CellFormula { f, .. } => *f = number.unwrap_or(*f),
+            Cell::ArrayFormula { f, r, kind, .. } => {
+                *f = number.unwrap_or(*f);
+                if matches!(kind, ArrayKind::Dynamic) {
+                    // It fills its cells anew.
+                    *r = (1, 1);
+                }
+            }
+            _ => {}
+        }
+        Ok(CutFormula {
+            sheet,
+            row: old_row,
+            column: old_column,
+            text: format!("={formula}"),
+            cell,
+        })
     }
 
     /// Empties the cells that a dynamic formula filled (Alephgrid patch): with another text it may
@@ -534,12 +610,20 @@ impl<'a> Model<'a> {
     /// # Arguments
     ///
     /// * `displace_data` - A reference to `DisplaceData` describing the displacement's direction and magnitude.
-    fn displace_cells(&mut self, displace_data: &DisplaceData) -> Result<(), String> {
+    ///
+    /// Gives the formulas that lost something with deleted lines (Alephgrid patch).
+    fn displace_cells(&mut self, displace_data: &DisplaceData) -> Result<Vec<CutFormula>, String> {
         let cells = self.get_all_cells();
+        let mut cut = Vec::new();
         for cell in cells {
-            self.shift_cell_formula(cell.index, cell.row, cell.column, displace_data)?;
+            cut.extend(self.shift_cell_formula(
+                cell.index,
+                cell.row,
+                cell.column,
+                displace_data,
+            )?);
         }
-        Ok(())
+        Ok(cut)
     }
 
     /// Updates the `range` field and formula fields of every CF rule on `sheet` according to `displace_data`.
@@ -887,6 +971,17 @@ impl<'a> Model<'a> {
         column: i32,
         column_count: i32,
     ) -> Result<(), String> {
+        self.delete_columns_telling(sheet, column, column_count)
+            .map(|_| ())
+    }
+
+    /// Like [Model::delete_columns], and gives the formulas that lost something (Alephgrid patch).
+    pub(crate) fn delete_columns_telling(
+        &mut self,
+        sheet: u32,
+        column: i32,
+        column_count: i32,
+    ) -> Result<Vec<CutFormula>, String> {
         if column_count <= 0 {
             return Err("Please use insert columns instead".to_string());
         }
@@ -970,7 +1065,7 @@ impl<'a> Model<'a> {
             column,
             delta: -column_count,
         };
-        self.displace_cells(&disp)?;
+        let cut = self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
         let worksheet = &mut self.workbook.worksheet_mut(sheet)?;
 
@@ -1031,7 +1126,7 @@ impl<'a> Model<'a> {
         }
         worksheet.cols = new_columns;
 
-        Ok(())
+        Ok(cut)
     }
 
     // Returns true if inserting rows at `row` would not split any array formula.
@@ -1256,6 +1351,16 @@ impl<'a> Model<'a> {
     /// * `row` - The index of the first row to delete.
     /// * `row_count` - The number of rows to delete.
     pub fn delete_rows(&mut self, sheet: u32, row: i32, row_count: i32) -> Result<(), String> {
+        self.delete_rows_telling(sheet, row, row_count).map(|_| ())
+    }
+
+    /// Like [Model::delete_rows], and gives the formulas that lost something (Alephgrid patch).
+    pub(crate) fn delete_rows_telling(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        row_count: i32,
+    ) -> Result<Vec<CutFormula>, String> {
         if row_count <= 0 {
             return Err("Please use insert rows instead".to_string());
         }
@@ -1347,9 +1452,9 @@ impl<'a> Model<'a> {
         );
 
         let disp = self.rows_displaced(sheet, row, -row_count);
-        self.displace_cells(&disp)?;
+        let cut = self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
-        Ok(())
+        Ok(cut)
     }
 
     // Inner column move: no boundary/can check, no spill reset.

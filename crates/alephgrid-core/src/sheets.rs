@@ -464,12 +464,23 @@ impl Sheets {
     /// Undo or redo a step of the log. `moves`: it moves rows, columns, cells or sheets, so
     /// addresses read before now name other content. `along` says for each name that it gives a sheet what
     /// goes along, and the result what said that name before (see [`UserModel::replay_step`]).
-    pub(crate) fn replay(&mut self, diffs: &StepDiffs, undo: bool, moves: bool, along: &[ironcalc::base::Along]) -> Result<Vec<ironcalc::base::NameGiven>> {
-        let given = self.model_mut()?.replay_step(diffs, undo, along).map_err(|e| anyhow!(crate::Conflict::moved(e)))?;
+    /// `follow`: names and addresses in Tables follow rows and columns (see `UserModel::replay_lines`).
+    pub(crate) fn replay(&mut self, diffs: &StepDiffs, undo: bool, moves: bool, along: &[ironcalc::base::Along], follow: bool) -> Result<ironcalc::base::StepReplayed> {
+        let replayed = self.model_mut()?.replay_lines(diffs, undo, along, follow).map_err(|e| anyhow!(crate::Conflict::moved(e)))?;
         if moves {
             self.moved_all();
         }
-        Ok(given)
+        Ok(replayed)
+    }
+
+    /// Marks of what these cells say, whatever they look like and show.
+    pub(crate) fn text_marks(&self, cells: &[Option<StepCell>]) -> Vec<u64> {
+        self.model.as_ref().map_or_else(|| vec![0; cells.len()], |m| m.text_marks(cells))
+    }
+
+    /// What a defined name says; `sheet`: the stable id of the sheet that it belongs to.
+    pub(crate) fn name_says(&self, sheet: Option<u32>, name: &str) -> Option<String> {
+        self.model.as_ref()?.name_says(sheet, name)
     }
 
     /// Marks of what cells hold now (see `UserModel::cell_marks`). A table cell has two forms

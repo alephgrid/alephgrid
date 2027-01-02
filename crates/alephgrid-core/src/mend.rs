@@ -157,7 +157,12 @@ impl Steps {
             };
             // Without its parts it is not known which cells moved, so any may have.
             let parts: Vec<serde_json::Value> = serde_json::from_str(&parts).unwrap_or_default();
-            let of = |what: &str| foot[what].as_array().into_iter().flatten().filter_map(|v| v.as_u64()).map(|v| v as u32).collect::<Vec<_>>();
+            // A step that keeps formulas tells earlier versions more than it did itself (`steps.rs`, `Follows`).
+            let says = |what: &str| match &foot["follows"][what] {
+                serde_json::Value::Null => &foot[what],
+                own => own,
+            };
+            let of = |what: &str| says(what).as_array().into_iter().flatten().filter_map(|v| v.as_u64()).map(|v| v as u32).collect::<Vec<_>>();
             if op == "sheet_hide" || op == "sheet_unhide" {
                 for sheet in of("settings") {
                     events.extend(flips.iter().enumerate().map(|(i, at)| (*at, sheet, (op == "sheet_hide") == (i % 2 == 0))));
@@ -176,7 +181,7 @@ impl Steps {
                     out.moves.extend(flips.iter().map(|at| CellsMoved { sheet, at: *at, step, lines: here.clone() }));
                 }
             }
-            if foot["formulas"] == true {
+            if *says("formulas") == true {
                 if let Some(at) = flips.last().filter(|_| flips.len() % 2 == 1) {
                     let cells = r.get::<_, Option<Vec<u8>>>(4)?.and_then(|c| crate::steps::unpack(&c).ok());
                     let wrote = |d: &ironcalc::base::StepDiffs| d.cells().into_iter().filter(|(_, content)| *content).map(|(c, _)| (c.sheet, c.row, c.column)).collect::<Vec<_>>();

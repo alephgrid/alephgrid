@@ -572,6 +572,24 @@ Regression: `test/user_model/test_waiting_names.rs`; alephgrid-core `tests::shee
 Regression: `test/test_actions.rs`, `test/user_model/test_defined_names.rs`; alephgrid-core `tests::refsfollow`,
 `tests::holdersfollow`.
 
+## What goes with deleted lines comes back with them (#455; 2 January 2027)
+
+- `expressions/parser/stringify.rs` (`cuts`), `actions.rs` (`CutFormula`, `delete_rows_telling`,
+  `delete_columns_telling`): the pass that rewrites formulas after a deletion tells which ones lost a cell or the
+  edge of a range, and what they were.
+- `user_model/common.rs`: the list of the deletion gets each of them as a `SetCellValue` in front of the
+  `DeleteRows` or `DeleteColumns`, with the whole formula on both sides. Undo puts the lines back and then the formula.
+- `user_model/steps.rs`: `cells`, `footprint` and the others do not count these, nor names that followed. `kept`,
+  `cells_kept` and `names_kept` give them. `StepFootprint` has `kept` and `followed`.
+- `user_model/steps.rs` (`replay_lines`): when lines go, by redo of a deletion or undo of an insertion, the list is
+  made anew, as others may have written formulas since. The result has the step as it is to be stored. When they
+  come, all names follow, also those that the step does not know. With `follow` false, names and addresses in
+  `guarded_columns` go by the old rules, to undo what an earlier version did.
+
+Not changed: the shape of the stored steps. An earlier version undoes them one by one, which gives the same.
+
+Regression: `test/user_model/test_taken_references.rs`; alephgrid-core `tests::refsfollow`.
+
 ## The engine's own suite (25 December 2026)
 
 Last rerun on 2 January 2027, with every patch above: 2807 pass, none fails, 8 ignored (as upstream).

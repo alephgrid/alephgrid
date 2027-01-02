@@ -94,6 +94,80 @@ impl DisplaceData {
             _ => None,
         }
     }
+
+    /// Whether deleted lines take something from a reference that putting lines in again does not
+    /// give back (Alephgrid patch): its cell, or the first or last line of a range.
+    pub(crate) fn cuts(&self, node: &Node, context: &CellReferenceRC) -> bool {
+        let base = |absolute: bool, of: i32| if absolute { 0 } else { of };
+        let (sheet, rows, columns, whole) = match node {
+            ReferenceKind {
+                sheet_index,
+                absolute_row,
+                absolute_column,
+                row,
+                column,
+                ..
+            } => {
+                let row = row + base(*absolute_row, context.row);
+                let column = column + base(*absolute_column, context.column);
+                (*sheet_index, (row, row), (column, column), (false, false))
+            }
+            RangeKind {
+                sheet_index,
+                absolute_row1,
+                absolute_column1,
+                row1,
+                column1,
+                absolute_row2,
+                absolute_column2,
+                row2,
+                column2,
+                ..
+            } => (
+                *sheet_index,
+                (
+                    row1 + base(*absolute_row1, context.row),
+                    row2 + base(*absolute_row2, context.row),
+                ),
+                (
+                    column1 + base(*absolute_column1, context.column),
+                    column2 + base(*absolute_column2, context.column),
+                ),
+                // Whole columns have all rows, and whole rows all columns.
+                (
+                    *absolute_row1 && *absolute_row2 && *row1 == 1 && *row2 == LAST_ROW,
+                    *absolute_column1
+                        && *absolute_column2
+                        && *column1 == 1
+                        && *column2 == LAST_COLUMN,
+                ),
+            ),
+            _ => return false,
+        };
+        let ends_in = |ends: (i32, i32), (start, count): (i32, i32)| {
+            let gone = start..start + count;
+            gone.contains(&ends.0) || gone.contains(&ends.1)
+        };
+        if let Some(gone) = self.deleted_rows(sheet) {
+            !whole.0 && !self.stays(sheet, columns.0, columns.1) && ends_in(rows, gone)
+        } else if let Some(gone) = self.deleted_columns(sheet) {
+            !whole.1 && ends_in(columns, gone)
+        } else {
+            false
+        }
+    }
+
+    /// Where a cell was before lines were deleted (Alephgrid patch).
+    pub(crate) fn before_deletion(&self, sheet: u32, row: i32, column: i32) -> (i32, i32) {
+        let back = |line: i32, gone: Option<(i32, i32)>| match gone {
+            Some((start, count)) if line >= start => line + count,
+            _ => line,
+        };
+        (
+            back(row, self.deleted_rows(sheet)),
+            back(column, self.deleted_columns(sheet)),
+        )
+    }
 }
 
 /// Where the two ends of a range are after `count` lines from `start` on were deleted
