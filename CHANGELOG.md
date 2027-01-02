@@ -14,6 +14,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   column of the file is named `file_row_number`. The step that reads an Arrow file first still uses one thread.
   An import that runs out of memory with every thread is tried once more with one. The first read of a linked Table
   and an agent's import from a data lake are not tried again: they are refused.
+  Measured is the step that makes the Table, the middle of three runs. On a laptop with 8 cores and 8 GB, in a
+  development build: 2 million rows of 7 columns took 0.43 s before and 0.10 s now with 8 threads, and 0.50 s and
+  0.16 s with 4. On a large machine, in the database's own command line and not in Alephgrid: 100 million rows took
+  129 s before, 38 s with 4 threads and 22 s with 8. A file with very many columns gains less, or nothing when the
+  memory limit is small.
 
 ### Fixed
 
