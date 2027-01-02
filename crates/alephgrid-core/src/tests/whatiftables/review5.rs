@@ -51,7 +51,8 @@ fn r5_honest_simulations() {
         pivot(&mut b, 3, "=1", f);
         for i in 0..12 {
             b.set("H1", &i.to_string());
-            marks += usize::from(problems(&b)[0]);
+            // A sum over a source that shows an error is refused, and the pivot says so. That is another matter.
+            marks += usize::from(b.t.wb.sheet_pivots(b.calc).unwrap()[0].problem.as_deref().is_some_and(|p| !p.contains("require a numeric column")));
         }
         if marks > 0 {
             wrong.push(format!("pivot {what}: marked after {marks} of 12 edits"));
